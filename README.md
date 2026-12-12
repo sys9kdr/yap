@@ -77,6 +77,11 @@ their lazy placement changed, and removes abandoned temporary directories. A plu
 already installed is not advanced to a newer revision; that is `update()`'s job. When the
 lockfile has a revision for a missing plugin, that revision is restored.
 
+yap never clones during startup: after `git clone`-ing yap and declaring specs, run
+`:Yap sync` (or `require("yap").sync()`) once to populate the package root. Startup then only
+warns about missing plugins instead of installing them, which keeps `setup()` free of network
+work and process spawning.
+
 Returns:
 
 ```lua

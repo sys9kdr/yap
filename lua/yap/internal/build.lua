@@ -12,6 +12,14 @@ function M.run_sync(build, plugin)
 	for i = 1, #items do
 		local item = items[i]
 		if type(item) == "function" then
+			-- Lua builds typically `require` the plugin itself; the checkout is only in a temporary directory, so it
+			-- must be made resolvable first (idempotent). A prepare failure is fatal: the build would misfire.
+			if plugin.prepare then
+				local prepared, prep_err = pcall(plugin.prepare)
+				if not prepared then
+					return false, ("could not prepare the plugin for its build: %s"):format(tostring(prep_err))
+				end
+			end
 			local ok, err = pcall(item, plugin)
 			if not ok then
 				return false, tostring(err)

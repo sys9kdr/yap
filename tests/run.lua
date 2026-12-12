@@ -238,6 +238,49 @@ test("installer: locked install, update, rollback, clean and lock determinism", 
 	assert(read(vim.fs.joinpath(pack_dir, "start/demo/lua/demo.lua")):find("two"), "installed the newest revision")
 end)
 
+test("install: a Lua build function sees the plugin on 'runtimepath'", function()
+	local repo = make_repo("demo", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-buildfn"), "pack", "yap")
+	local opts = setup_opts(pack_dir, vim.fs.joinpath(new_dir("lock-buildfn"), "yap-lock.json"))
+
+	yap.setup({
+		{
+			url = "file://" .. repo,
+			name = "demo",
+			lazy = true,
+			build = function()
+				vim.g.buildfn_main = require("demo").v
+				vim.g.buildfn_sourced = vim.g.demo_plugin
+			end,
+		},
+	}, opts)
+	local report = yap.sync()
+	assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+	assert(vim.g.buildfn_main == "one", "the build function could not require the plugin")
+	assert(vim.g.buildfn_sourced == 1, "the build did not source the plugin/ files")
+	assert(
+		not table.concat(vim.api.nvim_list_runtime_paths(), "\n"):find("yap%-tmp"),
+		"the temporary checkout stayed on runtimepath"
+	)
+	package.loaded["demo"] = nil
+
+	-- A failing Lua build must abort installation: nothing swapped in, nothing locked.
+	local pack2 = vim.fs.joinpath(new_dir("pack-buildfail"), "pack", "yap")
+	yap.setup({
+		{
+			url = "file://" .. repo,
+			name = "demo",
+			lazy = true,
+			build = function()
+				error("boom")
+			end,
+		},
+	}, setup_opts(pack2, vim.fs.joinpath(new_dir("lock-buildfail"), "yap-lock.json")))
+	local failed = yap.sync()
+	assert(#failed.failed == 1 and #failed.installed == 0, vim.inspect(failed))
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack2, "opt", "demo")) == 0, "a failed build must not swap in")
+end)
+
 test("installer: switching sources reinstalls from the new source", function()
 	local a = make_repo("source-a", { { tag = "v1.0.0", value = "alpha" } })
 	local b = make_repo("source-b", { { tag = "v1.0.0", value = "beta" } })
