@@ -2,7 +2,7 @@
 --- needs main-module resolution or after/plugin sourcing, avoiding runtime filesystem scans and globbing.
 local M = {}
 
-local uv = vim.uv or vim.loop
+local uv = vim.uv
 local MANIFEST_NAME = ".yap-manifest.json"
 local MANIFEST_VERSION = 1
 

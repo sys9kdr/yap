@@ -4,7 +4,7 @@
 local git = require("yap.git")
 local locklib = require("yap.lock")
 
-local uv = vim.uv or vim.loop
+local uv = vim.uv
 local M = {}
 
 local tmp_counter = 0

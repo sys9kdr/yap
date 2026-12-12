@@ -2,7 +2,7 @@
 --- Runtime startup never calls this module.
 local M = {}
 
-local uv = vim.uv or vim.loop
+local uv = vim.uv
 local git_version ---@type vim.Version?
 
 local function env()

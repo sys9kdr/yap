@@ -1,5 +1,5 @@
 local loader_lib = require("yap.internal.loader")
-local uv = vim.uv or vim.loop
+local uv = vim.uv
 
 -- Module-level so a rebuilt plan clears the previous plan's preload entries instead of stacking stale trigger closures.
 local installed_preloads = {}
@@ -336,7 +336,7 @@ local function build_plan(compiled, opts)
 		if entry.dir then
 			return entry.dir
 		end
-		if entry.install_dir and (vim.uv or vim.loop).fs_stat(entry.install_dir) then
+		if entry.install_dir and uv.fs_stat(entry.install_dir) then
 			return entry.install_dir
 		end
 		if not entry.pkg then
@@ -344,7 +344,7 @@ local function build_plan(compiled, opts)
 		end
 		for _, kind in ipairs({ "start", "opt" }) do
 			local path = pack_dir .. "/" .. kind .. "/" .. entry.pkg
-			if (vim.uv or vim.loop).fs_stat(path) then
+			if uv.fs_stat(path) then
 				return path
 			end
 		end

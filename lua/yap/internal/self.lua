@@ -3,7 +3,7 @@
 --- branch is ever touched; anything else is reported and skipped.
 local M = {}
 
-local uv = vim.uv or vim.loop
+local uv = vim.uv
 local git = require("yap.git")
 
 --- Directory of the yap repository this module was loaded from, or nil when running from a non-checkout source

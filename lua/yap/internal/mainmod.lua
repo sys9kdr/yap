@@ -16,7 +16,7 @@ local function get_main(plugin_dir, name)
 	if not plugin_dir then
 		return nil
 	end
-	local uv = vim.uv or vim.loop
+	local uv = vim.uv
 	local lua_dir = plugin_dir .. "/lua"
 	local handle = uv.fs_scandir(lua_dir)
 	if not handle then

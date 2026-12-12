@@ -2,7 +2,7 @@
 --- constraint that produced it. It never records runtime state.
 local M = {}
 
-local uv = vim.uv or vim.loop
+local uv = vim.uv
 
 ---@return string
 function M.default_path()
