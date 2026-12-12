@@ -9,8 +9,8 @@ local BOOLEAN_FIELDS = { "lazy", "submodules" }
 --- Copy so compile neither mutates nor shares input tables.
 local function copy_array(v)
 	local result = {}
-	for _, item in ipairs(v) do
-		table.insert(result, item)
+	for i = 1, #v do
+		result[i] = v[i]
 	end
 	return result
 end
@@ -95,25 +95,18 @@ local function is_local_src(src)
 	if type(src) ~= "string" or src == "" then
 		return false
 	end
-	if src:sub(1, 1) == "/" or src:sub(1, 1) == "~" then
+	local b1, b2, b3 = src:byte(1, 3)
+	if b1 == 47 or b1 == 126 then -- "/" or "~"
 		return true
 	end
-	if src:sub(1, 2) == "./" or src:sub(1, 3) == "../" then
+	if b1 == 46 and (b2 == 47 or (b2 == 46 and b3 == 47)) then -- "./" or "../"
 		return true
 	end
 	-- Windows drive paths (kept for completeness; yap targets Neovim's Unix-like environments).
-	if src:match("^%a:[/\\]") then
+	if b2 == 58 and ((b1 >= 65 and b1 <= 90) or (b1 >= 97 and b1 <= 122)) and (b3 == 47 or b3 == 92) then
 		return true
 	end
 	return false
-end
-
--- Vim's glob magic in a pack directory name: vim._core.packadd resolves `pack/*/opt/<pkg>` as a glob pattern, so a
--- directory containing any of these characters is unreachable through `:packadd` (E919). Same class plan.lua escapes.
----@param s string
----@return boolean
-local function has_glob_magic(s)
-	return s:find("[%[%]{}*?]") ~= nil
 end
 
 --- A plugin directory name must be addressable through `:packadd` and must not escape the package root.
@@ -123,17 +116,18 @@ local function invalid_pkg_name(name)
 	if type(name) ~= "string" or name == "" then
 		return "must be a non-empty string"
 	end
-	if name:find("[/\\]") then
-		return "must not contain path separators"
-	end
-	if name:find("[%s]") then
-		return "must not contain whitespace (`:packadd` cannot address it reliably)"
-	end
-	if has_glob_magic(name) then
-		return "must not contain Vim glob metacharacters ([]{}*?) because `:packadd` resolves package names as globs"
-	end
 	if name == "." or name == ".." then
 		return "must not be a relative path component"
+	end
+	for i = 1, #name do
+		local b = name:byte(i)
+		if b == 47 or b == 92 then
+			return "must not contain path separators"
+		elseif b == 32 or (b >= 9 and b <= 13) then
+			return "must not contain whitespace (`:packadd` cannot address it reliably)"
+		elseif b == 91 or b == 93 or b == 123 or b == 125 or b == 42 or b == 63 then
+			return "must not contain Vim glob metacharacters ([]{}*?) because `:packadd` resolves package names as globs"
+		end
 	end
 	return nil
 end
@@ -674,12 +668,14 @@ local function validate_spec(spec, idx, warned, notify, warn)
 
 	warn_unsupported(spec, idx, spec_id, warned, notify)
 
-	local dropped = dropped_key_options(spec.keys)
-	if dropped then
-		notify(
-			"yap-016",
-			("spec [%d] (%s): keys option(s) %s are dropped"):format(idx, spec_id, table.concat(dropped, ", "))
-		)
+	if type(spec.keys) == "table" then
+		local dropped = dropped_key_options(spec.keys)
+		if dropped then
+			notify(
+				"yap-016",
+				("spec [%d] (%s): keys option(s) %s are dropped"):format(idx, spec_id, table.concat(dropped, ", "))
+			)
+		end
 	end
 
 	if spec.dev == "" then
@@ -898,16 +894,23 @@ local function compile(specs, opts)
 	-- must not reappear as `baz` when another spec depends on `"foo/baz"`.
 	local spec_names = {}
 	local spec_srcs = {}
+	local cached_name = {}
+	local cached_src = {}
 	for _, spec in ipairs(specs) do
-		local base = spec[1] or spec.src or spec.dir or spec.url
+		local raw_src = spec[1] or spec.src
+		local base = raw_src or spec.dir or spec.url
 		local name = spec.name or (base and derive_name(base))
 		if name then
 			spec_names[name] = true
+			cached_name[spec] = name
 		end
 		if base then
-			local ok, resolved = pcall(resolve_src, spec[1] or spec.src, spec.dir, spec.url)
-			if ok and resolved and name then
-				spec_srcs[resolved] = name
+			local ok, resolved = pcall(resolve_src, raw_src, spec.dir, spec.url)
+			if ok and resolved then
+				cached_src[spec] = resolved
+				if name then
+					spec_srcs[resolved] = name
+				end
 			end
 		end
 	end
@@ -919,7 +922,7 @@ local function compile(specs, opts)
 	-- shell flushes the list after compile returns.
 	local diagnostics = {}
 	local function warn(message)
-		table.insert(diagnostics, { message = message })
+		diagnostics[#diagnostics + 1] = { message = message }
 	end
 	local kd_notified = {}
 	local function notify_kd(id, detail, key)
@@ -931,7 +934,7 @@ local function compile(specs, opts)
 			return
 		end
 		kd_notified[key] = true
-		table.insert(diagnostics, { id = id, detail = detail })
+		diagnostics[#diagnostics + 1] = { id = id, detail = detail }
 	end
 	-- `after` names derived from deps live here, not on user specs: a spec table may be passed to lazy.nvim later.
 	local dep_after = {}
@@ -959,11 +962,12 @@ local function compile(specs, opts)
 			end
 			local dep_spec = type(dep) == "string" and { dep } or dep
 			-- Same derivation as the compile loop, so dir/url-only inline deps resolve to the id the registry will use.
-			local dep_base = dep_spec[1] or dep_spec.src or dep_spec.dir or dep_spec.url
+			local dep_raw_src = dep_spec[1] or dep_spec.src
+			local dep_base = dep_raw_src or dep_spec.dir or dep_spec.url
 			local dep_name = dep_spec.name or derive_name(dep_base or "")
 			local dep_src
 			if dep_base then
-				local ok, resolved = pcall(resolve_src, dep_spec[1] or dep_spec.src, dep_spec.dir, dep_spec.url)
+				local ok, resolved = pcall(resolve_src, dep_raw_src, dep_spec.dir, dep_spec.url)
 				if ok then
 					dep_src = resolved
 				end
@@ -974,15 +978,17 @@ local function compile(specs, opts)
 			local existing_expanded = (dep_src and expanded_srcs[dep_src]) or (expanded_names[dep_name] and dep_name)
 			local target = existing_top or existing_expanded or dep_name
 			if not contains(dep_names, target) then
-				table.insert(dep_names, target)
+				dep_names[#dep_names + 1] = target
 				if not existing_top and not existing_expanded then
 					-- Mark before recursing so a cycle references the in-flight spec instead of recursing forever.
 					expanded_names[dep_name] = true
+					cached_name[dep_spec] = dep_name
 					if dep_src then
 						expanded_srcs[dep_src] = dep_name
+						cached_src[dep_spec] = dep_src
 					end
 					expand_dependencies(dep_spec, ("dependency %q"):format(dep_name))
-					table.insert(expanded, dep_spec)
+					expanded[#expanded + 1] = dep_spec
 				end
 			end
 		end
@@ -991,7 +997,7 @@ local function compile(specs, opts)
 
 	for idx, spec in ipairs(specs) do
 		expand_dependencies(spec, "spec [" .. idx .. "]")
-		table.insert(expanded, spec)
+		expanded[#expanded + 1] = spec
 	end
 
 	local registry = {}
@@ -1014,9 +1020,8 @@ local function compile(specs, opts)
 		local dir = spec.dir
 		local url = spec.url
 		local base_src = src or dir or url
-		local name = spec.name or derive_name(base_src)
-		-- Installation directory name; identity and directory are the same in yap.
-		local pkg = pkg_name(base_src or name, spec.name)
+		local name = cached_name[spec] or spec.name or derive_name(base_src)
+		local pkg = name
 
 		if registry[name] then
 			-- Same id twice would drop the first spec's init/config/after but
@@ -1046,7 +1051,7 @@ local function compile(specs, opts)
 			local merged = copy_array(spec.after)
 			for _, n in ipairs(after) do
 				if not contains(merged, n) then
-					table.insert(merged, n)
+					merged[#merged + 1] = n
 				end
 			end
 			after = merged
@@ -1070,7 +1075,9 @@ local function compile(specs, opts)
 			local explicit_main = spec.main
 			local plugin_name = name
 			config = function(plugin, config_opts)
-				local main = explicit_main or require("yap.internal.mainmod").get_main(plugin and plugin.dir, plugin_name)
+				local main = explicit_main
+					or (plugin and plugin.manifest_main)
+					or require("yap.internal.mainmod").get_main(plugin and plugin.dir, plugin_name)
 				if not main then
 					error(
 						("Lua module not found for config of %s. Please use a `config()` function instead"):format(plugin_name),
@@ -1085,46 +1092,28 @@ local function compile(specs, opts)
 			end
 		end
 
-		local norm = {
-			src = src,
-			name = name,
-			event = normalize_events(spec.event),
-			ft = normalize_array(spec.ft),
-			cmd = normalize_array(spec.cmd),
-			keys = normalize_keys(spec.keys),
-			dev = spec.dev,
-			dir = dir,
-			url = url,
-			init = spec.init,
-			config = config,
-			cond = spec.cond,
-			enabled = enabled,
-			after = after,
-			build = build,
-			module = spec.module,
-			main = spec.main,
-			opts = spec.opts,
-			dev_path = spec.dev_path,
-		}
-
-		local resolved_src = resolve_src(norm.src, norm.dir, norm.url)
+		local norm_event = normalize_events(spec.event)
+		local norm_ft = normalize_array(spec.ft)
+		local norm_cmd = normalize_array(spec.cmd)
+		local norm_keys = normalize_keys(spec.keys)
+		local resolved_src = cached_src[spec] or resolve_src(src, dir, url)
 
 		-- Module name(s) that trigger on require(). Explicit only: repo names
 		-- do not reliably match module names (cmp-buffer ships cmp_buffer).
-		local modname = norm.module
+		local modname = spec.module
 
 		-- Resolved once here. A non-nil dev_src also marks a local checkout, which changes version handling below.
 		local dev_src
 		local dev_from_root = false
-		if norm.dev == true then
+		if spec.dev == true then
 			dev_from_root = true
 			dev_src = vim.fn.expand(dev_root .. "/" .. name)
-		elseif type(norm.dev) == "string" and norm.dev ~= "" then
+		elseif type(spec.dev) == "string" and spec.dev ~= "" then
 			-- Per-plugin dev directory: ~ expands, absolute/relative stay verbatim.
-			dev_src = expand_home(norm.dev)
-		elseif norm.dev_path then
-			dev_src = expand_home(norm.dev_path)
-		elseif norm.dev == nil and norm.dir == nil and matches_dev_pattern(dev_patterns, resolved_src) then
+			dev_src = expand_home(spec.dev)
+		elseif spec.dev_path then
+			dev_src = expand_home(spec.dev_path)
+		elseif spec.dev == nil and dir == nil and matches_dev_pattern(dev_patterns, resolved_src) then
 			-- A URL substring match acts like `dev = true` (`<dev_root>/<name>`) when the spec neither opts in nor out.
 			-- selene: allow(if_same_then_else)
 			dev_from_root = true
@@ -1139,12 +1128,12 @@ local function compile(specs, opts)
 
 		-- `dir`, dev paths, and path-like `[1]` values are local checkouts: yap never installs or updates them. The plan
 		-- loads them by exact runtimepath path. Everything else is managed by the installer.
-		local is_local = norm.dir ~= nil or dev_src ~= nil or is_local_src(final_src)
+		local is_local = dir ~= nil or dev_src ~= nil or is_local_src(final_src)
 		local local_dir
 		if is_local then
 			-- Resolve once, here: the plan loads the exact path, and a later `:cd` must not retarget it. Absolute paths
 			-- (the normal case) need no Vimscript call, which is measurable at 300 local specs.
-			if final_src:sub(1, 1) == "/" then
+			if final_src:byte(1) == 47 then
 				local_dir = final_src:gsub("/+$", "")
 			else
 				local_dir = vim.fn.fnamemodify(vim.fn.expand(final_src), ":p"):gsub("[/\\]+$", "")
@@ -1161,26 +1150,32 @@ local function compile(specs, opts)
 			version_spec = spec.version
 		end
 
+		local has_route = #norm_event > 0
+			or #norm_ft > 0
+			or #norm_cmd > 0
+			or #norm_keys > 0
+			or (modname ~= nil and modname ~= false)
+
 		registry[name] = {
 			id = name,
 			src = final_src,
 			dir = local_dir,
 			local_plugin = is_local,
-			init = norm.init,
-			config = norm.config,
-			cond = norm.cond,
-			enabled = norm.enabled,
-			after = norm.after,
+			init = spec.init,
+			config = config,
+			cond = spec.cond,
+			enabled = enabled,
+			after = after,
 			silent = spec.silent == true,
-			build = norm.build,
+			build = build,
 			module = modname,
-			main = norm.main,
-			opts = norm.opts,
+			main = spec.main,
+			opts = spec.opts,
 			priority = type(spec.priority) == "number" and spec.priority or 50,
-			dev = norm.dev,
-			dev_path = norm.dev_path,
+			dev = spec.dev,
+			dev_path = spec.dev_path,
 			lazy = spec.lazy,
-			has_route = false,
+			has_route = has_route,
 			version = version_spec,
 			version_range = version_range,
 			branch = spec.branch,
@@ -1191,22 +1186,25 @@ local function compile(specs, opts)
 			pkg = (not is_local) and pkg or nil,
 		}
 
-		if is_local and norm.build ~= nil then
+		if is_local and build ~= nil then
 			warn("plugin '" .. name .. "' is a local directory; build is not run by the installer")
 		end
 
-		add_to_event_route(routes.events, norm.event, name)
-		add_to_route(routes.fts, norm.ft, name)
-		add_to_route(routes.cmds, norm.cmd, name)
-		add_to_key_route(routes.keys, norm.keys, name, warn)
-		if norm.module then
-			add_to_route(routes.modules, type(norm.module) == "table" and norm.module or { norm.module }, name)
+		if #norm_event > 0 then
+			add_to_event_route(routes.events, norm_event, name)
 		end
-		registry[name].has_route = #norm.event > 0
-			or #norm.ft > 0
-			or #norm.cmd > 0
-			or #norm.keys > 0
-			or (norm.module ~= nil and norm.module ~= false)
+		if #norm_ft > 0 then
+			add_to_route(routes.fts, norm_ft, name)
+		end
+		if #norm_cmd > 0 then
+			add_to_route(routes.cmds, norm_cmd, name)
+		end
+		if #norm_keys > 0 then
+			add_to_key_route(routes.keys, norm_keys, name, warn)
+		end
+		if modname then
+			add_to_route(routes.modules, type(modname) == "table" and modname or { modname }, name)
+		end
 	end
 
 	for id, entry in pairs(registry) do
@@ -1217,14 +1215,16 @@ local function compile(specs, opts)
 		end
 	end
 
-	-- `after` deps are never eager: they load via their parents (eager parents at startup, lazy parents at trigger time).
-	-- Shared by init.lua and plan.lua so both agree on "eager".
+	-- Dependencies of lazy plugins stay `opt` and load on trigger; dependencies of eager (`start`) plugins are
+	-- themselves eager (`start`) unless they opted into lazy loading (`lazy = true` or a trigger route), so Neovim's
+	-- native `packloadall` loads the entire eager tree without `:packadd!` at startup.
 	local is_dep = {}
 	for _, entry in pairs(registry) do
 		for _, dep_id in ipairs(entry.after or {}) do
 			is_dep[dep_id] = true
 		end
 	end
+	local eager_queue = {}
 	for id, entry in pairs(registry) do
 		entry.is_dep = is_dep[id] == true
 		-- lazy.nvim's `lazy` override:
@@ -1232,11 +1232,25 @@ local function compile(specs, opts)
 		--   true  -> never eager
 		--   nil   -> eager only without triggers and not a dep
 		entry.eager = entry.lazy == false or (entry.lazy ~= true and not entry.has_route and not entry.is_dep)
+		if entry.eager then
+			eager_queue[#eager_queue + 1] = id
+		end
+	end
+	local q = 1
+	while q <= #eager_queue do
+		local entry = registry[eager_queue[q]]
+		q = q + 1
+		for _, dep_id in ipairs(entry.after or {}) do
+			local dep = registry[dep_id]
+			if dep and not dep.eager and dep.lazy ~= true and not dep.has_route then
+				dep.eager = true
+				eager_queue[#eager_queue + 1] = dep_id
+			end
+		end
 	end
 
 	-- Package placement is the public native distinction from design.md: non-lazy plugins live under `start/` (Neovim
-	-- loads them during startup) and lazy plugins under `opt/` (yap activates them with `:packadd`). A lazy=false
-	-- dependency is installed under start too, even though it is referenced by `after`.
+	-- loads them during startup) and lazy plugins under `opt/` (yap activates them with `:packadd`).
 	for _, entry in pairs(registry) do
 		entry.pack_kind = entry.eager and "start" or "opt"
 	end

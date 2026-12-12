@@ -1,6 +1,5 @@
---- Git plumbing for the installer. All operations are synchronous on purpose: installation and update are explicit,
---- infrequent commands, and deterministic ordering is more valuable there than async complexity. Runtime startup never
---- calls this module.
+--- Git plumbing for the installer. Supports both synchronous calls and parallel coroutine workers via vim.system.
+--- Runtime startup never calls this module.
 local M = {}
 
 local uv = vim.uv or vim.loop
@@ -19,19 +18,81 @@ end
 function M.run(args, opts)
 	opts = opts or {}
 	local cmd = vim.list_extend({ "git", "-c", "gc.auto=0" }, args)
-	local res = vim
-		.system(cmd, {
-			cwd = opts.cwd,
-			text = true,
-			env = env(),
-			clear_env = true,
-		})
-		:wait()
+	local sys_opts = {
+		cwd = opts.cwd,
+		text = true,
+		env = env(),
+		clear_env = true,
+	}
+	local co = coroutine.running()
+	local res
+	if co then
+		local done = false
+		vim.system(cmd, sys_opts, function(completed)
+			res = completed
+			done = true
+			vim.schedule(function()
+				if coroutine.status(co) == "suspended" then
+					coroutine.resume(co)
+				end
+			end)
+		end)
+		if not done then
+			coroutine.yield()
+		end
+	else
+		res = vim.system(cmd, sys_opts):wait()
+	end
 	return {
 		code = res.code or 1,
 		stdout = (res.stdout or ""):gsub("\n+$", ""),
 		stderr = (res.stderr or ""):gsub("\n+$", ""),
 	}
+end
+
+--- Run zero-arg task functions concurrently across a bounded coroutine worker pool.
+---@param tasks fun()[]
+---@param limit? integer
+function M.run_parallel(tasks, limit)
+	local total = #tasks
+	if total == 0 then
+		return
+	end
+	local default_limit = math.min(16, math.max(4, 2 * (uv.available_parallelism() or 4)))
+	local workers = math.min(total, limit or default_limit)
+	local next_idx = 0
+	local remaining = workers
+	local first_err
+
+	for _ = 1, workers do
+		local co = coroutine.create(function()
+			while true do
+				next_idx = next_idx + 1
+				local idx = next_idx
+				if idx > total then
+					break
+				end
+				local ok, err = pcall(tasks[idx])
+				if not ok and not first_err then
+					first_err = err
+				end
+			end
+			remaining = remaining - 1
+		end)
+		local ok, err = coroutine.resume(co)
+		if not ok and not first_err then
+			first_err = err
+		end
+	end
+
+	if remaining > 0 then
+		vim.wait(300000, function()
+			return remaining == 0
+		end, 1)
+	end
+	if first_err then
+		error(first_err, 0)
+	end
 end
 
 ---@param args string[]
@@ -69,7 +130,9 @@ end
 
 ---@param src string
 ---@param dest string
----@param opts? { existing?: string } When set, clone locally from an existing checkout (no network).
+---@param opts? { existing?: string, worktree?: boolean } When `existing` is set, clone locally from an existing
+---checkout (no network). `worktree` checks the default branch out during the clone itself, saving the extra
+---server conversation a separate checkout costs on a blobless clone.
 function M.clone(src, dest, opts)
 	opts = opts or {}
 	if opts.existing then
@@ -82,7 +145,10 @@ function M.clone(src, dest, opts)
 	end
 
 	local v = M.version()
-	local cmd = { "clone", "--quiet", "--no-checkout" }
+	local cmd = { "clone", "--quiet" }
+	if not opts.worktree then
+		cmd[#cmd + 1] = "--no-checkout"
+	end
 	if vim.startswith(src, "file://") then
 		cmd[#cmd + 1] = "--no-hardlinks"
 	elseif v >= vim.version.parse("2.27") then
@@ -95,7 +161,12 @@ end
 
 ---@param cwd string
 function M.fetch(cwd)
-	M.ok({ "fetch", "--quiet", "--tags", "--force", "--prune", "--recurse-submodules=yes", "origin" }, { cwd = cwd })
+	local cmd = { "fetch", "--quiet", "--tags", "--force", "--prune" }
+	if uv.fs_stat(cwd .. "/.gitmodules") then
+		cmd[#cmd + 1] = "--recurse-submodules=yes"
+	end
+	cmd[#cmd + 1] = "origin"
+	M.ok(cmd, { cwd = cwd })
 end
 
 ---@param cwd string
@@ -118,6 +189,29 @@ local function read_file(path)
 	return data
 end
 
+---@param dotgit string
+---@param ref string
+---@return string?
+local function read_ref_sha(dotgit, ref)
+	local loose = read_file(dotgit .. "/" .. ref)
+	if loose then
+		local sha = loose:match("^(%x+)")
+		if sha and (#sha == 40 or #sha == 64) then
+			return sha
+		end
+	end
+	local packed = read_file(dotgit .. "/packed-refs")
+	if packed then
+		for line in packed:gmatch("[^\n]+") do
+			local hash, name = line:match("^(%x+)%s+(%S+)$")
+			if name == ref and (#hash == 40 or #hash == 64) then
+				return hash
+			end
+		end
+	end
+	return nil
+end
+
 --- HEAD without spawning git for the common case. `status()` and a no-op `sync()` call this once per installed plugin,
 --- where a subprocess each costs ~2-3 ms and dominates the operation. Ordinary checkouts store HEAD in `.git/HEAD`
 --- and a branch in a loose ref (or packed-refs, Git's own fallback order); worktrees/submodules use a `.git` file and
@@ -133,23 +227,11 @@ function M.head(cwd)
 			head = head:gsub("%s+$", "")
 			local ref = head:match("^ref:%s*(.+)$")
 			if ref then
-				local loose = read_file(dotgit .. "/" .. ref)
-				if loose then
-					local sha = loose:match("^(%x+)")
-					if sha and #sha == 40 then
-						return sha
-					end
+				local sha = read_ref_sha(dotgit, ref)
+				if sha then
+					return sha
 				end
-				local packed = read_file(dotgit .. "/packed-refs")
-				if packed then
-					for line in packed:gmatch("[^\n]+") do
-						local hash, name = line:match("^(%x+)%s+(%S+)$")
-						if name == ref and #hash == 40 then
-							return hash
-						end
-					end
-				end
-			elseif head:match("^%x+$") then
+			elseif head:match("^%x+$") and (#head == 40 or #head == 64) then
 				return head
 			end
 		end
@@ -158,8 +240,31 @@ function M.head(cwd)
 end
 
 ---@param cwd string
+---@return string? branch, string? sha
+local function read_origin_head(cwd)
+	local dotgit = cwd .. "/.git"
+	local stat = uv.fs_stat(dotgit)
+	if not (stat and stat.type == "directory") then
+		return nil, nil
+	end
+	local sym = read_file(dotgit .. "/refs/remotes/origin/HEAD")
+	if sym then
+		local ref = sym:gsub("%s+$", ""):match("^ref:%s*(.+)$")
+		local branch = ref and ref:match("^refs/remotes/origin/(.+)$")
+		if branch then
+			return branch, read_ref_sha(dotgit, ref)
+		end
+	end
+	return nil, nil
+end
+
+---@param cwd string
 ---@return string
 function M.default_branch(cwd)
+	local branch = read_origin_head(cwd)
+	if branch then
+		return branch
+	end
 	local res = M.run({ "rev-parse", "--abbrev-ref", "origin/HEAD" }, { cwd = cwd })
 	if res.code == 0 and res.stdout ~= "" and res.stdout ~= "origin/HEAD" then
 		return (res.stdout:gsub("^origin/", ""))
@@ -254,7 +359,8 @@ function M.resolve(entry, cwd, opts)
 	end
 	if entry.branch then
 		local ref = "origin/" .. entry.branch
-		if M.run({ "rev-parse", "--verify", "--quiet", ref }, { cwd = cwd }).code ~= 0 then
+		local res = M.run({ "rev-list", "-1", ref }, { cwd = cwd })
+		if res.code ~= 0 or res.stdout == "" then
 			local branches = M.branches(cwd)
 			error(
 				("plugin %s: branch %q not found; available branches: %s"):format(
@@ -265,30 +371,44 @@ function M.resolve(entry, cwd, opts)
 				0
 			)
 		end
-		return M.rev(cwd, ref), entry.branch
+		return res.stdout, entry.branch
 	end
 
-	local branch = M.default_branch(cwd)
-	if
-		branch ~= "HEAD" and M.run({ "rev-parse", "--verify", "--quiet", "origin/" .. branch }, { cwd = cwd }).code == 0
-	then
-		return M.rev(cwd, "origin/" .. branch), branch
+	local fast_branch, fast_sha = read_origin_head(cwd)
+	if fast_branch and fast_sha then
+		return fast_sha, fast_branch
+	end
+	local branch = fast_branch or M.default_branch(cwd)
+	if branch ~= "HEAD" then
+		local res = M.run({ "rev-list", "-1", "origin/" .. branch }, { cwd = cwd })
+		if res.code == 0 and res.stdout ~= "" then
+			return res.stdout, branch
+		end
 	end
 	-- Detached checkout with no usable remote default (a distributed fixture or a single-branch mirror): the current
 	-- HEAD is still a valid answer for "latest recorded state".
 	return M.head(cwd), "HEAD"
 end
 
+--- Submodule init + helptags for a checked-out repository. Also used directly after a clone that already
+--- materialized the working tree.
+---@param cwd string
+function M.post_checkout(cwd)
+	if uv.fs_stat(cwd .. "/.gitmodules") then
+		local sub = { "submodule", "update", "--init", "--recursive" }
+		if M.version() >= vim.version.parse("2.36") then
+			sub[#sub + 1] = "--filter=blob:none"
+		end
+		M.ok(sub, { cwd = cwd })
+	end
+	M.helptags(cwd)
+end
+
 ---@param cwd string
 ---@param rev string
 function M.checkout(cwd, rev)
 	M.ok({ "checkout", "--quiet", rev }, { cwd = cwd })
-	local sub = { "submodule", "update", "--init", "--recursive" }
-	if M.version() >= vim.version.parse("2.36") then
-		sub[#sub + 1] = "--filter=blob:none"
-	end
-	M.ok(sub, { cwd = cwd })
-	M.helptags(cwd)
+	M.post_checkout(cwd)
 end
 
 ---@param cwd string

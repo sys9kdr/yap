@@ -1,4 +1,5 @@
 local loader_lib = require("yap.internal.loader")
+local uv = vim.uv or vim.loop
 
 -- Module-level so a rebuilt plan clears the previous plan's preload entries instead of stacking stale trigger closures.
 local installed_preloads = {}
@@ -38,22 +39,40 @@ local function glob_escape(segment)
 	return (segment:gsub("[\\%[%]{}*?]", "\\%0"))
 end
 
----@param data_dir string
----@return table<string, string>
-local function build_rtp_index(data_dir)
-	local index = {}
-	local entries = vim.api.nvim_list_runtime_paths()
-	local suffix = "/site/pack/"
-	for i = 1, #entries do
-		local p = entries[i]
-		if p:sub(1, #data_dir) == data_dir then
-			local _pack_name, _kind, dir_pkg = p:match("^([^/]+)/(start|opt)/(.+)$", #data_dir + #suffix + 1)
-			if dir_pkg and (not index[dir_pkg] or p < index[dir_pkg]) then
-				index[dir_pkg] = p
-			end
+---@param path string
+---@return boolean
+local function in_rtp(path)
+	local paths = vim.api.nvim_list_runtime_paths()
+	for i = 1, #paths do
+		if paths[i] == path then
+			return true
 		end
 	end
-	return index
+	return false
+end
+
+---@param dir string
+---@return table<string, boolean>
+local function scan_dir_names(dir)
+	local set = {}
+	local handle = uv.fs_scandir(dir)
+	if not handle then
+		return set
+	end
+	while true do
+		local name, t = uv.fs_scandir_next(handle)
+		if not name then
+			break
+		end
+		if
+			(t == "directory" or t == "link" or t == nil)
+			and not name:find("%.yap%-tmp%-")
+			and not name:find("%.yap%-old%-")
+		then
+			set[name] = true
+		end
+	end
+	return set
 end
 
 --- The plugin table handed to `init` and `cond` (lazy.nvim passes its
@@ -98,8 +117,18 @@ local function resolve_verdicts(registry, pack_dir)
 
 	local enabled_ok, cond_ok = {}, {}
 	for id, entry in pairs(registry) do
-		enabled_ok[id] = verdict(entry.enabled, "enabled", id)
-		cond_ok[id] = verdict(entry.cond, "cond", id, entry)
+		local en = entry.enabled
+		if type(en) == "function" then
+			enabled_ok[id] = verdict(en, "enabled", id)
+		else
+			enabled_ok[id] = en ~= false
+		end
+		local cd = entry.cond
+		if type(cd) == "function" then
+			cond_ok[id] = verdict(cd, "cond", id, entry)
+		else
+			cond_ok[id] = cd ~= false
+		end
 	end
 	return enabled_ok, cond_ok
 end
@@ -115,7 +144,7 @@ local function modules_array(entry)
 end
 
 ---@param compiled YapCompiled
----@param opts? { on_load?: fun(id: string, time_ms: number), on_fail?: fun(id: string, err: string), enabled_ok?: table<string, boolean>, cond_ok?: table<string, boolean>, loader?: YapLoader }
+---@param opts? { pack_dir?: string, on_load?: fun(id: string, time_ms: number), on_fail?: fun(id: string, err: string), enabled_ok?: table<string, boolean>, cond_ok?: table<string, boolean>, loader?: YapLoader, packloadall_ran?: boolean }
 ---@return YapPlan
 local function build_plan(compiled, opts)
 	opts = opts or {}
@@ -128,52 +157,115 @@ local function build_plan(compiled, opts)
 	-- Load state lives in the loader, not in this closure: setup() passes the shared instance so a plan rebuild
 	-- (:Yap reload) keeps sourced plugins sourced; direct build_plan callers get a fresh one per plan.
 	local loader = opts.loader or loader_lib.new()
-	-- Lazy pkg -> opt dir cache. Invalidated by this plan's only 'runtimepath' mutations (the dir prepend and the
-	-- `:packadd!` fallback). A miss is always safe; closure-local because reload_all() rebuilds it.
 	local rtp_index = nil
 	local startup_cmd_calls = {}
 	-- Inside a startup plugin.load(), a dependency loads with its dependent instead of deferring to VimEnter: lazy.nvim
 	-- recurses into deps within load(), so a non-lazy dep is configured before the eager plugin (measured at 306a055).
 	local eager_depth = 0
 
-	-- Neovim sources every 'runtimepath' plugin/ dir when its startup phase begins. Packs activated before that are
-	-- sourced by Neovim; later ones by the VimEnter finalizer. The two rounds are `plugin/` then `after/plugin/`, so
-	-- track both plus whether a source is *currently* running: a load requested from inside the first round knows the
-	-- after round has not started yet (issue #96).
-	local startup_plugin_phase_started = false
-	local startup_after_phase_started = false
-	local plugin_round_depth = 0
-	if vim.v.vim_did_enter == 0 then
-		local group = vim.api.nvim_create_augroup("yap_startup_phase", { clear = true })
-		-- Plain finds keep this out of trace aborts: 286 -> 37 ns per
-		-- event (tests/benchmarks/jit_ab.lua WORKLOAD=probe).
+	local manifest_cache
+	local manifest_loaded = false
+	local function get_manifest_entry(id)
+		if not manifest_loaded then
+			manifest_loaded = true
+			manifest_cache = require("yap.internal.manifest").read(pack_dir)
+		end
+		return manifest_cache and manifest_cache.plugins and manifest_cache.plugins[id] or nil
+	end
+
+	-- Startup phase tracking:
+	--   1. `vim.v.vim_did_init == 0`: inside init.lua (before load_plugins()).
+	--   2. `vim.v.vim_did_init ~= 0` and `vim.v.vim_did_enter == 0`: either inside load_plugins() (`plugin_depth > 0`
+	--      or `after_depth > 0`) or after load_plugins() finished (e.g. CLI file BufRead/FileType, `-c`). Once neither
+	--      plugin/ nor after/plugin/ is currently sourcing, load_plugins() is guaranteed finished (`load_plugins_done`),
+	--      avoiding the bug where missing after/plugin/ files leave an "after started" flag false until VimEnter.
+	local load_plugins_done = vim.v.vim_did_enter ~= 0 or not vim.go.loadplugins
+	local plugin_depth = 0
+	local after_depth = 0
+	local after_started = false
+	local phase_group = nil
+
+	local function clear_phase_autocmds()
+		if phase_group then
+			pcall(vim.api.nvim_del_augroup_by_id, phase_group)
+			phase_group = nil
+		end
+	end
+
+	local function ensure_phase_autocmds()
+		if phase_group or load_plugins_done or vim.v.vim_did_enter ~= 0 or not vim.go.loadplugins then
+			return
+		end
+		phase_group = vim.api.nvim_create_augroup("yap_startup_phase", { clear = true })
+		-- Plain finds keep this out of trace aborts: 286 -> 37 ns per event.
 		local function is_after(m)
-			return m:find("/after/plugin/", 1, true) or m:find("\\after\\plugin\\", 1, true)
+			return m:find("/after/plugin/", 1, true) ~= nil or m:find("\\after\\plugin\\", 1, true) ~= nil
 		end
 		local function is_plugin(m)
-			return m:find("/plugin/", 1, true) or m:find("\\plugin\\", 1, true)
+			return m:find("/plugin/", 1, true) ~= nil or m:find("\\plugin\\", 1, true) ~= nil
 		end
 		vim.api.nvim_create_autocmd("SourcePre", {
-			group = group,
+			group = phase_group,
 			callback = function(ev)
+				if vim.v.vim_did_init == 0 or load_plugins_done then
+					return
+				end
 				local m = ev.match
 				if is_after(m) then
-					startup_after_phase_started = true
+					after_started = true
+					after_depth = after_depth + 1
 				elseif is_plugin(m) then
-					plugin_round_depth = plugin_round_depth + 1
-					startup_plugin_phase_started = true
+					plugin_depth = plugin_depth + 1
 				end
 			end,
 		})
 		vim.api.nvim_create_autocmd("SourcePost", {
-			group = group,
+			group = phase_group,
 			callback = function(ev)
+				if vim.v.vim_did_init == 0 or load_plugins_done then
+					return
+				end
 				local m = ev.match
-				if is_plugin(m) and not is_after(m) then
-					plugin_round_depth = plugin_round_depth - 1
+				if is_after(m) then
+					if after_depth > 0 then
+						after_depth = after_depth - 1
+					end
+				elseif is_plugin(m) then
+					if plugin_depth > 0 then
+						plugin_depth = plugin_depth - 1
+					end
 				end
 			end,
 		})
+		vim.api.nvim_create_autocmd("VimEnter", {
+			group = phase_group,
+			once = true,
+			callback = function()
+				load_plugins_done = true
+				clear_phase_autocmds()
+			end,
+		})
+	end
+
+	---@return "before"|"plugin_round"|"after_round"|"post"
+	local function current_phase()
+		if load_plugins_done or vim.v.vim_did_enter ~= 0 or not vim.go.loadplugins then
+			load_plugins_done = true
+			clear_phase_autocmds()
+			return "post"
+		end
+		if vim.v.vim_did_init == 0 then
+			return "before"
+		end
+		if after_started or after_depth > 0 then
+			return "after_round"
+		end
+		if plugin_depth > 0 then
+			return "plugin_round"
+		end
+		load_plugins_done = true
+		clear_phase_autocmds()
+		return "post"
 	end
 
 	-- Unresolved here for direct build_plan callers; setup() pre-resolves (see resolve_verdicts).
@@ -260,9 +352,23 @@ local function build_plan(compiled, opts)
 	end
 
 	-- `:packadd` sources plugin/ and ftdetect/ but not after/plugin (startup only), so post-startup loads need this.
-	-- Sorted to match the startup after/plugin phase. The dir is escaped: plugin dirs may contain glob magic.
-	-- `nosuf = true`: 'wildignore' and 'suffixes' must not hide a plugin's own files.
-	local function source_after_plugin(dir)
+	-- Uses the install-time manifest when available, falling back to an existence guard before glob().
+	local function source_after_plugin(dir, id)
+		if id then
+			local m = get_manifest_entry(id)
+			if m then
+				if not m.after_files then
+					return
+				end
+				for i = 1, #m.after_files do
+					pcall(vim.cmd.source, dir .. "/" .. m.after_files[i])
+				end
+				return
+			end
+		end
+		if not uv.fs_stat(dir .. "/after/plugin") then
+			return
+		end
 		local files = vim.fn.glob(glob_escape(dir) .. "/after/plugin/**/*.{lua,vim}", true, true)
 		table.sort(files)
 		for _, file in ipairs(files) do
@@ -270,18 +376,20 @@ local function build_plan(compiled, opts)
 		end
 	end
 
-	local function source_glob(dir, pattern)
+	local function source_glob(dir, subdir, pattern)
+		if not uv.fs_stat(dir .. subdir) then
+			return
+		end
 		for _, file in ipairs(vim.fn.glob(glob_escape(dir) .. pattern, true, true)) do
 			pcall(vim.cmd.source, file)
 		end
 	end
 
-	-- Post-startup sourcing when `:packadd` did not source anything: all three runtime dirs by hand,
-	-- matching the shapes `:packadd` and the dir branch of load_plugin use.
-	local function source_plugin_files(dir)
-		source_glob(dir, "/plugin/**/*.{lua,vim}")
-		source_glob(dir, "/ftdetect/*.{lua,vim}")
-		source_after_plugin(dir)
+	-- Post-startup sourcing when `:packadd` did not source anything: all three runtime dirs by hand.
+	local function source_plugin_files(dir, id)
+		source_glob(dir, "/plugin", "/plugin/**/*.{lua,vim}")
+		source_glob(dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+		source_after_plugin(dir, id)
 	end
 
 	--- lazy.nvim opts resolution at load time: a function gets the plugin and a mutable base; a table return replaces it,
@@ -321,12 +429,20 @@ local function build_plan(compiled, opts)
 				require("yap.internal.diag").warn("failed to load " .. id .. ": " .. tostring(err))
 			end
 		end
+		local manifest_main
+		if entry.config and not entry.main and not entry.local_plugin then
+			local m = get_manifest_entry(id)
+			if m and type(m.main) == "string" then
+				manifest_main = m.main
+			end
+		end
 		local plugin = {
 			name = id,
 			dir = plugin_dir or entry.dir,
 			url = entry.src,
 			pkg = entry.pkg,
 			main = entry.main,
+			manifest_main = manifest_main,
 			opts = entry.opts,
 			lazy = not entry.eager,
 		}
@@ -441,20 +557,15 @@ local function build_plan(compiled, opts)
 			local r = loader.by_id[id]
 			if waits_for_finalizer(r) then
 				local pending = r.pending
-				-- `:packadd!` left these unsourced. Packs present before Neovim's startup plugin/ phase are sourced by it; only
-				-- late additions need manual sourcing.
 				if pending.dir and pending.source_later then
-					source_glob(pending.dir, "/plugin/**/*.{lua,vim}")
-					source_glob(pending.dir, "/ftdetect/*.{lua,vim}")
-					-- The first round cannot see a dir added while it runs, but the after round starts afterwards and
-					-- does: a pack added mid-round had its after sibling on 'runtimepath' before that round began.
+					source_glob(pending.dir, "/plugin", "/plugin/**/*.{lua,vim}")
+					source_glob(pending.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
 					if not pending.after_via_phase then
-						source_after_plugin(pending.dir)
+						source_after_plugin(pending.dir, id)
 					end
 					r.sourced = true
 				elseif pending.dir and pending.after_later and not pending.after_via_phase then
-					-- plugin/ was sourced by the fallback above; after/plugin still needs its turn.
-					source_after_plugin(pending.dir)
+					source_after_plugin(pending.dir, id)
 				end
 				run_hooks(id, pending.entry, pending.start, pending.dir)
 				if ft_ids then
@@ -471,6 +582,25 @@ local function build_plan(compiled, opts)
 		if finalized_ft then
 			require("yap.internal.dispatch").refire("FileType", { buffer = vim.api.nvim_get_current_buf() })
 		end
+	end
+
+	local routes_finalizer_installed = false
+	local function ensure_finalizer()
+		if not routes_finalizer_installed and vim.v.vim_did_enter == 0 then
+			routes_finalizer_installed = true
+			vim.api.nvim_create_autocmd("VimEnter", {
+				group = vim.api.nvim_create_augroup("yap_startup_finalizer", { clear = true }),
+				once = true,
+				callback = finalize_startup_pending,
+			})
+		end
+	end
+
+	---@param pkg string
+	---@param bang boolean
+	local function exec_packadd(pkg, bang)
+		local arg = pkg:find(" ", 1, true) and vim.fn.escape(pkg, " ") or pkg
+		pcall(vim.cmd.packadd, { arg, bang = bang, magic = { file = false } })
 	end
 
 	---@param activate_only? boolean Pass 1 of a post-startup tree load: activate the dir, defer sourcing and hooks (see load_with_deps).
@@ -496,75 +626,60 @@ local function build_plan(compiled, opts)
 		r = loader:record(id)
 		r.processed = true
 
-		-- Activation: make plugin/, ftdetect/ and after/plugin/ reachable. During startup, Neovim's own phases source them,
-		-- so only add the dir to 'runtimepath' (`:packadd!`); a full `:packadd` would source plugin/ a second time. After
-		-- startup `:packadd` sources plugin/ and ftdetect/; after/plugin/ is sourced manually.
-		local during_startup = vim.v.vim_did_enter == 0
+		local phase = current_phase()
+		local defer_hooks = (phase == "before" or phase == "plugin_round")
 		local plugin_dir
-		local force_source_later
-		local packadd_failed
+		local force_source_later = false
+		local packadd_failed = false
 		local sourced_now = false
+
 		if entry.dir then
 			-- Add local dirs by exact path. Never `:packadd`: it resolves by basename across 'packpath', so a stale install
-			-- sharing the name wins and the user's dir is silently skipped (issue: module not found with no hint).
+			-- sharing the name wins and the user's dir is silently skipped.
 			vim.opt.rtp:prepend(entry.dir)
-			-- The startup after/plugin round only visits 'runtimepath' entries that are themselves `*/after` dirs
-			-- (`DIP_AFTER`, runtime.c), which `:packadd!` adds as a sibling for pack dirs. A bare prepend does not, so
-			-- after/plugin would never be sourced at startup (measured: plugins from `dir` specs). Add the sibling while
-			-- the phase can still see it; a dir added after the phase started is sourced by the VimEnter finalizer.
-			if during_startup and not startup_plugin_phase_started and vim.fn.isdirectory(entry.dir .. "/after") == 1 then
-				vim.opt.rtp:prepend(entry.dir .. "/after")
+			if phase == "before" or phase == "plugin_round" then
+				local after_dir = entry.dir .. "/after"
+				if uv.fs_stat(after_dir) then
+					vim.opt.rtp:prepend(after_dir)
+				end
 			end
-			rtp_index = nil -- rtp mutated: rebuild the fast-path index on next use
-			if not during_startup and not activate_only then
-				-- Nothing else sources these post-startup, so commands, maps and filetype detection would never exist.
-				source_glob(entry.dir, "/plugin/**/*.{lua,vim}")
-				source_glob(entry.dir, "/ftdetect/*.{lua,vim}")
+			rtp_index = nil
+			if not activate_only and phase ~= "before" then
+				source_glob(entry.dir, "/plugin", "/plugin/**/*.{lua,vim}")
+				source_glob(entry.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+				sourced_now = true
 			end
 			plugin_dir = entry.dir
 		else
-			-- Managed packs live in pack/yap/{start,opt}/<name>; `:packadd` addresses the directory name (entry.pkg).
-			local native_start = during_startup and entry.pack_kind == "start" and not startup_plugin_phase_started
+			local native_start = (phase == "before") and entry.pack_kind == "start" and not opts.packloadall_ran
 			if native_start then
 				-- `start/` belongs to Neovim: packloadall scans 'packpath' before the plugin round, adds the dir and its
-				-- after sibling to 'runtimepath', and sources plugin/. Calling `:packadd!` here would make that same scan
-				-- source plugin/ a second time (measured on 0.12.6 with a dynamically added packpath).
+				-- after sibling to 'runtimepath', and sources plugin/ and after/plugin/.
 				plugin_dir = find_plugin_dir(entry)
 			else
-				if during_startup then
-					rtp_index = rtp_index or build_rtp_index(data_dir)
+				if phase == "before" or phase == "plugin_round" then
+					if not rtp_index then
+						rtp_index = {}
+						for _, p in ipairs(vim.api.nvim_list_runtime_paths()) do
+							local _pn, _k, dir_pkg = p:match("^.-/site/pack/([^/]+)/(start|opt)/(.+)$")
+							if dir_pkg and (not rtp_index[dir_pkg] or p < rtp_index[dir_pkg]) then
+								rtp_index[dir_pkg] = p
+							end
+						end
+					end
 					plugin_dir = rtp_index[entry.pkg]
 				end
 				if not plugin_dir then
 					plugin_dir = find_plugin_dir(entry)
 					if plugin_dir then
-						-- `packadd!` for startup (Neovim's own phases source) and for the tree-load activation pass
-						-- (sourcing waits for finish_plugin); plain `:packadd` sources plugin/ right away. A `start`
-						-- package reached after packloadall already scanned 'packpath' was loaded then; if it is not on
-						-- 'runtimepath' (custom packpath added late), plain `:packadd` is the only way to source it.
-						local late_start = during_startup and entry.pack_kind == "start" and not activate_only
-						local full_packadd = (not activate_only) and (late_start or not during_startup)
-						local cmd = (full_packadd and "packadd ") or "packadd! "
-						-- LuaLS sees `vim.cmd` as a callable table, not a function.
-						---@diagnostic disable-next-line: param-type-mismatch
-						pcall(vim.cmd, cmd .. vim.fn.fnameescape(entry.pkg))
+						-- During `before` (init.lua), use `:packadd!` so load_plugins() sources plugin/ and after/plugin/
+						-- natively. During `plugin_round` or post-load_plugins(), use full `:packadd` so plugin/ runs now.
+						local full_packadd = (not activate_only) and (phase ~= "before")
+						exec_packadd(entry.pkg, not full_packadd)
 						rtp_index = nil
-						-- Activation must be verified by the resolved directory: vim._core.packadd resolves through a
-						-- vim.glob pattern that silently skips a pkg dir containing glob magic (the shell fallback only
-						-- turns that into a visible E919 for `:packadd`, not `:packadd!`). Miss it and the plugin "loads"
-						-- with nothing on 'runtimepath'.
-						local activated = false
-						for _, p in ipairs(vim.opt.rtp:get()) do
-							if p == plugin_dir then
-								activated = true
-								break
-							end
-						end
-						if not activated then
-							-- Fall back to the local-dir activation below: prepend the exact path.
+						if not in_rtp(plugin_dir) then
 							packadd_failed = true
-						elseif full_packadd and during_startup then
-							-- Plain `:packadd` already sourced plugin/ and ftdetect/; the finalizer must not repeat it.
+						elseif full_packadd then
 							sourced_now = true
 						end
 					end
@@ -572,30 +687,18 @@ local function build_plan(compiled, opts)
 				if packadd_failed and plugin_dir then
 					vim.opt.rtp:prepend(plugin_dir)
 					rtp_index = nil
-					if during_startup then
-						if not startup_plugin_phase_started then
-							-- The dir is now on 'runtimepath' before Neovim's plugin round begins, so that round sources
-							-- plugin/ and ftdetect/. A bare prepend has no after sibling (the after round only visits
-							-- `*/after` entries), so add it as well while the phase can still see it.
-							if vim.fn.isdirectory(plugin_dir .. "/after") == 1 then
-								vim.opt.rtp:prepend(plugin_dir .. "/after")
-							end
-							r.sourced = true
-						elseif eager_depth > 0 or entry.eager then
-							-- The round is already running: nothing will revisit this dir, so source it now. after/plugin
-							-- is handled by the VimEnter finalizer (after_later).
-							source_glob(plugin_dir, "/plugin/**/*.{lua,vim}")
-							source_glob(plugin_dir, "/ftdetect/*.{lua,vim}")
-							sourced_now = true
-						else
-							-- A late lazy addition: Neovim's plugin/ phases will never see it, the VimEnter finalizer must
-							-- source it.
-							force_source_later = true
+					if phase == "before" or phase == "plugin_round" then
+						local after_dir = plugin_dir .. "/after"
+						if uv.fs_stat(after_dir) then
+							vim.opt.rtp:prepend(after_dir)
 						end
+					end
+					if phase == "before" then
+						r.sourced = true
 					elseif not activate_only then
-						-- Nothing else sourced these: `:packadd` failed, so plain `:packadd` semantics have to be done by hand.
-						source_glob(plugin_dir, "/plugin/**/*.{lua,vim}")
-						source_glob(plugin_dir, "/ftdetect/*.{lua,vim}")
+						source_glob(plugin_dir, "/plugin", "/plugin/**/*.{lua,vim}")
+						source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+						sourced_now = true
 					end
 				end
 			end
@@ -617,59 +720,33 @@ local function build_plan(compiled, opts)
 			return true, { start = start, dir = plugin_dir }
 		end
 
-		-- Neovim's own startup phases source plugin/, ftdetect/ and after/plugin/ for dirs that are on 'runtimepath'
-		-- when a round begins. A dir added after that round started never gets picked up: the finalizer below sources it.
-		-- The pack fallback below prepends an exact path without its after sibling, so the phase misses that one file set.
-		if during_startup and plugin_dir and not startup_plugin_phase_started and not packadd_failed then
+		if phase == "before" and not packadd_failed then
 			r.sourced = true
 		end
 
-		-- Every startup load defers its hooks to VimEnter. During startup yap only puts the package on
-		-- 'runtimepath' (`:packadd!` or a prepend); Neovim's own plugin/ and after/plugin rounds source the files
-		-- afterwards. Running config before those files exist breaks plugins whose API lives in plugin/ — the one
-		-- place where native package semantics force yap to wait instead of configuring at setup time.
-		-- Dependencies are queued before their dependents, so the finalizer still runs config dep-first.
-		if during_startup then
-			-- r.sourced was set above when Neovim's plugin/ round will definitely source this dir. Otherwise either
-			-- the round already started (late addition) or a manual fallback sourced plugin/ now.
-			local source_later = (not sourced_now) and (force_source_later or startup_plugin_phase_started)
-			if source_later then
-				r.sourced = nil -- the finalizer sources it and sets this
-			end
-			-- Inside the first round the file list is already expanded, but the after round starts later and re-reads
-			-- 'runtimepath'. If the package's after sibling is already there (`:packadd!` adds it), that round sources
-			-- after/plugin/; sourcing it in the finalizer too would execute it twice (issue #96, measured on v0.12.6).
-			local after_via_phase = false
-			if (source_later or sourced_now) and plugin_dir and not startup_after_phase_started then
-				local after_dir = plugin_dir .. "/after"
-				for _, p in ipairs(vim.opt.rtp:get()) do
-					if p == after_dir then
-						after_via_phase = true
-						break
-					end
-				end
-			end
+		-- Only `before` (init.lua) and `plugin_round` still have Neovim's startup phase(s) ahead; defer hooks to
+		-- VimEnter so config() sees plugin/ and after/plugin/ already sourced.
+		if defer_hooks then
+			local source_later = (phase ~= "before") and not sourced_now and force_source_later
+			local after_via_phase = phase == "before" or (phase == "plugin_round" and in_rtp(plugin_dir .. "/after"))
 			r.pending = {
 				entry = entry,
 				dir = plugin_dir,
 				start = start,
 				hooks_ran = false,
 				source_later = source_later,
-				after_later = sourced_now and not source_later,
+				after_later = sourced_now and not after_via_phase,
 				after_via_phase = after_via_phase,
 			}
 			table.insert(loader.pending_order, id)
-			if not loader.finalizer_installed then
-				loader.finalizer_installed = true
-				vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = finalize_startup_pending })
-			end
+			ensure_finalizer()
 			return false
 		end
 
-		-- after/plugin/ never runs on `:packadd`: post-startup loads source it manually; startup loads get it from the
-		-- startup phase (sourcing it twice would double-execute).
-		if not during_startup and plugin_dir then
-			source_after_plugin(plugin_dir)
+		-- Post-load_plugins() (including `after_round`, `--noplugin`, CLI FileType/BufRead, `-c`, and post-VimEnter):
+		-- source after/plugin/ and run hooks immediately.
+		if plugin_dir then
+			source_after_plugin(plugin_dir, id)
 			r.sourced = true
 		end
 
@@ -681,7 +758,7 @@ local function build_plan(compiled, opts)
 	-- activate_only left on 'runtimepath' but untouched (see load_with_deps).
 	local function finish_plugin(id, entry, ctx)
 		if ctx.dir then
-			source_plugin_files(ctx.dir)
+			source_plugin_files(ctx.dir, id)
 			loader.by_id[id].sourced = true
 		end
 		run_hooks(id, entry, ctx.start, ctx.dir)
@@ -700,13 +777,11 @@ local function build_plan(compiled, opts)
 			return load_plugin(id)
 		end
 
-		-- Post-startup invariant (lazy.nvim's loader, and Neovim's own startup phases): every directory of the
-		-- dependency tree is on 'runtimepath' before any of it sources after/plugin. Deps whose after/plugin does
-		-- `require('cmp')`-style setup need the parent loaded first, and the source pcall would swallow that error.
-		-- So: pass 1 activates the whole tree (`packadd!` / rtp prepend only), pass 2 sources and runs hooks in the
-		-- same dep-first order the old single-pass DFS had. Startup keeps the single pass: sourcing is deferred to
-		-- Neovim's phases / the VimEnter finalizer anyway, which already respects the invariant.
-		local activate = vim.v.vim_did_enter ~= 0
+		-- Post-load_plugins() invariant: every directory of the dependency tree is on 'runtimepath' before any of it
+		-- sources after/plugin (or runs plugin/ when activate_only). During `before`/`plugin_round`, sourcing is
+		-- handled by Neovim's startup phases.
+		local phase = current_phase()
+		local activate = (phase == "post" or phase == "after_round")
 		local finish_queue
 
 		-- Iterative DFS; each level tracks a dependency cursor. A node is popped only after load_plugin runs, so
@@ -857,6 +932,18 @@ local function build_plan(compiled, opts)
 		-- own groups: they are registered earlier and must outlive this clear.
 		local routes_group = vim.api.nvim_create_augroup("yap_routes", { clear = true })
 
+		-- Register the VimEnter finalizer before any trigger/user VimEnter autocmds so deferred hooks run first.
+		ensure_finalizer()
+
+		local has_lazy = next(event_routes) ~= nil
+			or next(ft_routes) ~= nil
+			or next(cmd_routes) ~= nil
+			or next(module_routes) ~= nil
+			or next(routes.keys) ~= nil
+		if has_lazy then
+			ensure_phase_autocmds()
+		end
+
 		-- `User VeryLazy` fires unconditionally (lazy.nvim parity), so user autocmds keyed on it run even with no spec
 		-- declaring it — and exactly once: an emission that skipped UIEnter must not let a later UI re-fire it.
 		local verylazy_fired = false
@@ -946,8 +1033,14 @@ local function build_plan(compiled, opts)
 			local function load_current_ft()
 				local current_ids = ft_routes[vim.bo.filetype]
 				if current_ids then
+					local loaded_any = false
 					for _, id in ipairs(current_ids) do
-						load_with_deps(id)
+						if load_with_deps(id) then
+							loaded_any = true
+						end
+					end
+					if loaded_any then
+						require("yap.internal.dispatch").refire("FileType", { buffer = vim.api.nvim_get_current_buf() })
 					end
 				end
 			end
@@ -1097,10 +1190,47 @@ local function build_plan(compiled, opts)
 		end
 
 		-- Eager plugins load by `priority` (higher first, default 50), ties by id; spec order is not preserved.
+		-- Installed `start/` packages with no hooks or opt deps are owned entirely by Neovim's packloadall.
+		local native_start_ready = (vim.v.vim_did_init == 0 and vim.go.loadplugins and not opts.packloadall_ran)
+				and scan_dir_names(pack_dir .. "/start")
+			or nil
+
+		local function needs_runtime_load(entry, seen)
+			if entry.dir or entry.pack_kind ~= "start" or not native_start_ready or not native_start_ready[entry.pkg] then
+				return true
+			end
+			if entry.config ~= nil or entry.module ~= nil or on_load ~= nil then
+				return true
+			end
+			local after = entry.after
+			if after and after[1] then
+				seen = seen or {}
+				if seen[entry.id] then
+					return false
+				end
+				seen[entry.id] = true
+				for i = 1, #after do
+					local dep = registry[after[i]]
+					if dep and enabled_ok[dep.id] and cond_ok[dep.id] and needs_runtime_load(dep, seen) then
+						return true
+					end
+				end
+			end
+			return false
+		end
+
 		local eager = {}
 		for _, entry in pairs(registry) do
-			if enabled_ok[entry.id] and entry.eager then
-				table.insert(eager, entry)
+			if enabled_ok[entry.id] and cond_ok[entry.id] and entry.eager then
+				if needs_runtime_load(entry) then
+					eager[#eager + 1] = entry
+				else
+					local r = loader:record(entry.id)
+					r.processed = true
+					r.activated = true
+					r.sourced = true
+					r.hooks = true
+				end
 			end
 		end
 		if #eager > 1 then

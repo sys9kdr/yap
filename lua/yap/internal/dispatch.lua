@@ -164,8 +164,8 @@ function M.cmd(ev, ids, startup_cmd_calls, load)
 	for _, id in ipairs(ids) do
 		load(id)
 	end
-	if vim.v.vim_did_enter == 0 then
-		-- Cold: the proxy body is parsed only when a startup command actually misfires.
+	if vim.v.vim_did_enter == 0 and vim.fn.exists(":" .. ev.match) == 0 then
+		-- Cold: the proxy body is parsed only when a startup command was deferred until VimEnter.
 		require("yap.internal.cmdproxy").defer(startup_cmd_calls, ev.match)
 	end
 end
@@ -208,14 +208,13 @@ function M.install_cmd_stubs(cmds, startup_cmd_calls, load)
 					load(id)
 				end
 				local line = replay_line(cmd, command)
-				if vim.v.vim_did_enter == 0 then
-					-- A cmdline opened during startup (e.g. `nvim +"normal! :"`): plugin/ is not sourced yet, so replay
-					-- through the bridge the CmdUndefined route uses.
-					require("yap.internal.cmdproxy").defer(startup_cmd_calls, cmd)
-					vim.cmd(line)
-					return
-				end
 				if vim.fn.exists(":" .. cmd) == 0 then
+					if vim.v.vim_did_enter == 0 then
+						-- A cmdline opened before load_plugins() ran: plugin/ is not sourced yet, so replay at VimEnter.
+						require("yap.internal.cmdproxy").defer(startup_cmd_calls, cmd)
+						vim.cmd(line)
+						return
+					end
 					require("yap.internal.diag").warn(("command '%s' is not defined by the plugin(s) it loads"):format(cmd))
 					return
 				end

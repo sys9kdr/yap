@@ -11,7 +11,6 @@
 --- `setup()` call, which maintenance functions need to know what "declared" means.
 local spec_lib = require("yap.spec")
 local plan_lib = require("yap.plan")
-local diag = require("yap.internal.diag")
 
 local M = {}
 
@@ -69,16 +68,19 @@ end
 --- 'packpath'. The default root already sits under stdpath('data')/site, but a custom `pack_dir` does not; add its
 --- `site` directory before the startup package scan. Duplicate-free so a reload cannot grow 'packpath'.
 ---@param pack_dir string
+---@return boolean added
 local function ensure_packpath(pack_dir)
 	local site = vim.fs.dirname(vim.fs.dirname(pack_dir))
 	if vim.fs.basename(vim.fs.dirname(pack_dir)) ~= "pack" then
 		-- Unusual layout: adding the wrong directory would make every `:packadd` miss. Let the explicit error surface
 		-- instead of mutating 'packpath' with a guess.
-		return
+		return false
 	end
 	if not vim.tbl_contains(vim.opt.packpath:get(), site) then
 		vim.opt.packpath:prepend(site)
+		return true
 	end
+	return false
 end
 
 --- Attach the exact desired install path to every managed entry. The planner needs it for `cond`/`init` plugin views
@@ -100,7 +102,9 @@ end
 ---@return table
 function M.compile(specs, opts)
 	local compiled = spec_lib.compile(specs, opts or {})
-	diag.flush(compiled.diagnostics)
+	if #compiled.diagnostics > 0 then
+		require("yap.internal.diag").flush(compiled.diagnostics)
+	end
 	return compiled
 end
 
@@ -117,7 +121,12 @@ function M.setup(specs, opts)
 	end
 	local pack_dir = resolve_pack_dir(opts)
 	local lock_path = resolve_lock_path(opts)
-	ensure_packpath(pack_dir)
+	local added_packpath = ensure_packpath(pack_dir)
+	-- If user ran `:packloadall` before setup() and setup() added a new packpath, Neovim's load_plugins() will not
+	-- re-run pack_load_all() automatically; let the planner activate start/ packages via `:packadd!` in that case.
+	local packloadall_ran = added_packpath
+		and vim.v.vim_did_init == 0
+		and vim.o.runtimepath:find("/pack/", 1, true) ~= nil
 	local compiled = M.compile(specs, opts)
 	annotate(compiled, pack_dir)
 
@@ -134,6 +143,7 @@ function M.setup(specs, opts)
 		loader = loader,
 		enabled_ok = enabled_ok,
 		cond_ok = cond_ok,
+		packloadall_ran = packloadall_ran,
 	})
 	local ok, err = pcall(plan_fn)
 	if not ok then
@@ -150,7 +160,16 @@ function M.setup(specs, opts)
 	M._install_opts = install_opts(opts, pack_dir, lock_path)
 
 	if opts.commands ~= false then
-		require("yap.commands").register(M)
+		vim.api.nvim_create_user_command("Yap", function(cmd)
+			require("yap.commands").dispatch(M, cmd)
+		end, {
+			nargs = "*",
+			bang = true,
+			complete = function(arglead, cmdline)
+				return require("yap.commands").complete(arglead, cmdline)
+			end,
+			desc = "yap: native package manager (status/sync/update/clean/reload)",
+		})
 	end
 	return compiled
 end
@@ -219,7 +238,7 @@ end
 ---@return table?
 function M.reload(specs)
 	if not last and not specs then
-		diag.warn("reload: no setup has run yet")
+		require("yap.internal.diag").warn("reload: no setup has run yet")
 		return nil
 	end
 	if specs then

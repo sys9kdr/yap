@@ -142,10 +142,25 @@ local function prepare(entry, opts, o)
 		if o.existing then
 			git.clone(entry.src, temp, { existing = o.existing })
 		else
-			git.clone(entry.src, temp)
+			-- An unconstrained fresh install takes whatever the default branch points at, so let the clone itself
+			-- materialize that tree. On a blobless clone a separate `checkout` costs a second server conversation
+			-- for the blobs, which this path skips entirely.
+			local plain = not o.locked_rev
+				and not entry.commit
+				and not entry.tag
+				and not entry.version_range
+				and not entry.branch
+			git.clone(entry.src, temp, { worktree = plain })
 			rev, label = git.resolve(entry, temp, { locked_rev = o.locked_rev })
+			if plain then
+				git.post_checkout(temp)
+			else
+				git.checkout(temp, rev)
+			end
 		end
-		git.checkout(temp, rev)
+		if o.existing then
+			git.checkout(temp, rev)
+		end
 	end)
 	if not ok then
 		rm(temp)
@@ -190,9 +205,26 @@ local function update_lock_entry(entry, data, rev)
 	data.branch = entry.branch
 	data.tag = entry.tag
 	data.commit = entry.commit
-	if entry.pin then
-		data.pin = true
+	data.pin = entry.pin and true or nil
+end
+
+---@param entry table
+---@param data table?
+---@param rev string
+---@return boolean
+local function lock_entry_matches(entry, data, rev)
+	if not data then
+		return false
 	end
+	local want_version = entry.version and tostring(entry.version) or nil
+	local want_pin = entry.pin and true or nil
+	return data.src == entry.src
+		and data.rev == rev
+		and data.version == want_version
+		and data.branch == entry.branch
+		and data.tag == entry.tag
+		and data.commit == entry.commit
+		and data.pin == want_pin
 end
 
 ---@param entry table
@@ -276,12 +308,16 @@ end
 ---@return table report
 function M.sync(compiled, opts)
 	opts = opts or {}
+	local root = pack_dir(opts)
 	local lock = locklib.read(opts.lock_path)
+	local lock_dirty = not exists(opts.lock_path) and next(lock.plugins) ~= nil
+	local manifestlib = require("yap.internal.manifest")
+	local manifest_dirty = not exists(manifestlib.path(root))
 	local registry = compiled.registry
 	clean_temps(opts)
 
 	local installs = {} ---@type table[]
-	local repairs = {} ---@type table[]
+	local existing = {} ---@type table[]
 	local failures = {} ---@type table[]
 
 	local source_changed = {}
@@ -302,7 +338,9 @@ function M.sync(compiled, opts)
 			if not exists(path) and exists(other) and not changed and git.is_repo(other) then
 				vim.fn.mkdir(vim.fs.dirname(path), "p")
 				local ok, err = uv.fs_rename(other, path)
-				if not ok then
+				if ok then
+					manifest_dirty = true
+				else
 					failures[#failures + 1] = { id = id, err = ("move failed: %s"):format(tostring(err)) }
 				end
 				installed = installed_entry(entry, opts)
@@ -314,8 +352,8 @@ function M.sync(compiled, opts)
 			elseif not installed then
 				installs[#installs + 1] = entry
 			else
-				-- Existing install: repair missing lock metadata from its own HEAD; never reinstall just for metadata.
-				repairs[#repairs + 1] = entry
+				-- Existing install: check lock metadata against HEAD without reinstalling.
+				existing[#existing + 1] = entry
 			end
 		end
 	end
@@ -326,66 +364,102 @@ function M.sync(compiled, opts)
 	table.sort(installs, function(a, b)
 		return a.id < b.id
 	end)
+	local prep_results = {}
+	if #installs > 0 then
+		git.version()
+		local tasks = {}
+		for i, entry in ipairs(installs) do
+			local data = lock.plugins[entry.id] or {}
+			local locked_rev = (not source_changed[entry.id] and data.src == entry.src) and data.rev or nil
+			tasks[i] = function()
+				progress(("yap: installing %s"):format(entry.id))
+				local ok, prep = pcall(prepare, entry, opts, { locked_rev = locked_rev })
+				prep_results[i] = { ok = ok, res = prep }
+			end
+		end
+		git.run_parallel(tasks)
+	end
+
 	local installed = {}
-	for _, entry in ipairs(installs) do
-		local data = lock.plugins[entry.id] or {}
-		local locked_rev = (not source_changed[entry.id] and data.src == entry.src) and data.rev or nil
-		progress(("yap: installing %s"):format(entry.id))
-		local ok, prep = pcall(prepare, entry, opts, { locked_rev = locked_rev })
-		if ok then
+	for i, entry in ipairs(installs) do
+		local r = prep_results[i]
+		if r.ok then
+			local prep = r.res
 			local built, build_err = run_build(entry, prep.temp)
 			if built then
 				swap(prep.temp, M.install_path(entry, opts))
+				if source_changed[entry.id] then
+					local other = other_kind_path(entry, opts)
+					if exists(other) then
+						rm(other)
+					end
+				end
+				local data = lock.plugins[entry.id] or {}
 				update_lock_entry(entry, data, prep.rev)
 				lock.plugins[entry.id] = data
+				lock_dirty = true
+				manifest_dirty = true
 				installed[#installed + 1] = entry.id
 			else
 				rm(prep.temp)
 				failures[#failures + 1] = { id = entry.id, err = "build failed: " .. tostring(build_err) }
 			end
 		else
-			failures[#failures + 1] = { id = entry.id, err = tostring(prep) }
+			failures[#failures + 1] = { id = entry.id, err = tostring(r.res) }
 		end
 	end
 
-	-- Repair metadata for existing installs without touching their files.
-	for _, entry in ipairs(repairs) do
-		if installed_entry(entry, opts) then
-			local data = lock.plugins[entry.id] or {}
-			local path = M.install_path(entry, opts)
-			local ok, head = pcall(git.head, path)
-			if ok and head then
+	-- Verify existing installs and repair lock metadata only when missing or stale.
+	local repaired = {}
+	local broken
+	for _, entry in ipairs(existing) do
+		local path = M.install_path(entry, opts)
+		local ok, head = pcall(git.head, path)
+		if ok and head then
+			local data = lock.plugins[entry.id]
+			if not lock_entry_matches(entry, data, head) then
+				data = data or {}
 				update_lock_entry(entry, data, head)
 				lock.plugins[entry.id] = data
-			else
-				failures[#failures + 1] = { id = entry.id, err = tostring(head) }
+				lock_dirty = true
+				repaired[#repaired + 1] = entry.id
 			end
+		else
+			broken = broken or {}
+			broken[entry.id] = tostring(head)
+			manifest_dirty = true
+			failures[#failures + 1] = { id = entry.id, err = tostring(head) }
 		end
 	end
 
-	locklib.write(opts.lock_path, lock)
+	if manifest_dirty then
+		manifestlib.rebuild(root, broken)
+	end
+	if lock_dirty then
+		locklib.write(opts.lock_path, lock)
+	end
 	if #installed > 0 then
 		require("yap.internal.diag").info(("installed %d plugin(s)"):format(#installed))
 	end
 	for _, f in ipairs(failures) do
 		require("yap.internal.diag").warn(("install failed for %s: %s"):format(f.id, f.err))
 	end
-	return { installed = installed, repaired = vim.tbl_map(function(e)
-		return e.id
-	end, repairs), failed = failures }
+	return { installed = installed, repaired = repaired, failed = failures }
 end
 
---- Update plugins. Preparation is done for every plugin first (fetch + temporary checkout); the old directories are
---- replaced only after the user confirms (or immediately with `force`). `target = "lockfile"` pins to the recorded
---- revision, which is how you revert an update.
+--- Update plugins. Preparation is done in parallel first (fetch + resolve, plus temporary checkout only when a revision
+--- changed); the old directories are replaced only after the user confirms (or immediately with `force`).
+--- `target = "lockfile"` pins to the recorded revision, which is how you revert an update.
 ---@param compiled table
 ---@param names string[]?
 ---@param opts table
 ---@return table report
 function M.update(compiled, names, opts)
 	opts = opts or {}
+	local root = pack_dir(opts)
 	local filter = name_filter(names)
 	local lock = locklib.read(opts.lock_path)
+	local manifestlib = require("yap.internal.manifest")
 	local registry = compiled.registry
 	if filter then
 		local unknown = {}
@@ -399,84 +473,121 @@ function M.update(compiled, names, opts)
 			error("yap.update: unknown plugin(s): " .. table.concat(unknown, ", "), 0)
 		end
 	end
-	local changes = {} ---@type table[]
-	local unchanged = {}
-	local failures = {} ---@type table[]
 
+	local candidates = {} ---@type table[]
+	local unchanged = {}
 	for _, id in ipairs(compiled.order or {}) do
 		local entry = registry[id]
 		if entry and not entry.local_plugin and active(compiled, id) and (not filter or filter[id]) then
 			if entry.pin and not opts.force_pin then
 				unchanged[#unchanged + 1] = id
 			else
-				local path = M.install_path(entry, opts)
-				local data = lock.plugins[id] or {}
-				local function locked_rev()
-					local locked = opts.target == "lockfile" and data.rev or nil
-					if opts.target == "lockfile" and not locked then
-						error(("plugin %s has no lockfile revision to revert to"):format(id), 0)
-					end
-					return locked
-				end
-				if not installed_entry(entry, opts) then
-					-- Not installed: update is often the first command on a fresh machine, so install it at the declared
-					-- constraint (or the lockfile revision when reverting) instead of reporting it as unchanged.
-					local ok, prep = pcall(function()
-						return prepare(entry, opts, { offline = opts.offline, locked_rev = locked_rev() })
-					end)
-					if ok then
-						changes[#changes + 1] = {
-							entry = entry,
-							temp = prep.temp,
-							new_rev = prep.rev,
-							label = prep.label,
-							install = true,
-						}
-					else
-						failures[#failures + 1] = { id = id, err = tostring(prep) }
-					end
-				else
-					local ok, err = pcall(function()
-						if data.src ~= entry.src then
-							-- Switching sources: point the existing checkout at the new remote, then resolve from a clone.
-							git.ok({ "remote", "set-url", "origin", entry.src }, { cwd = path })
-						end
-						if not opts.offline then
-							progress(("yap: fetching %s"):format(id))
-							git.fetch(path)
-						end
-						local old_rev = git.head(path)
-						local prep = prepare(entry, opts, {
-							existing = path,
-							offline = opts.offline,
-							locked_rev = locked_rev(),
-						})
-						if prep.rev == git.head(path) then
-							rm(prep.temp)
-							unchanged[#unchanged + 1] = id
-						else
-							changes[#changes + 1] = {
-								entry = entry,
-								temp = prep.temp,
-								old_rev = old_rev,
-								new_rev = prep.rev,
-								label = prep.label,
-							}
-						end
-					end)
-					if not ok then
-						if err and tostring(err):find("no tag matches") then
-							progress(("yap: skipping %s (%s)"):format(id, tostring(err)))
-						end
-						failures[#failures + 1] = { id = id, err = tostring(err) }
-					end
-				end
+				candidates[#candidates + 1] = entry
 			end
 		end
 	end
 
+	local results = {}
+	if #candidates > 0 then
+		git.version()
+		local tasks = {}
+		for i, entry in ipairs(candidates) do
+			local id = entry.id
+			local data = lock.plugins[id] or {}
+			local locked
+			local missing_lock = false
+			if opts.target == "lockfile" then
+				locked = data.rev
+				if not locked then
+					missing_lock = true
+				end
+			end
+			local is_installed = installed_entry(entry, opts)
+			local path = M.install_path(entry, opts)
+			local source_switched = is_installed and data.src ~= nil and data.src ~= entry.src
+
+			tasks[i] = function()
+				if missing_lock then
+					results[i] = { kind = "fail", err = ("plugin %s has no lockfile revision to revert to"):format(id) }
+					return
+				end
+				if not is_installed or source_switched then
+					local ok, prep = pcall(prepare, entry, opts, { offline = opts.offline, locked_rev = locked })
+					if ok then
+						results[i] = {
+							kind = "change",
+							entry = entry,
+							temp = prep.temp,
+							new_rev = prep.rev,
+							label = prep.label,
+							install = not is_installed,
+							old_rev = source_switched and select(2, pcall(git.head, path)) or nil,
+						}
+					else
+						results[i] = { kind = "fail", err = tostring(prep) }
+					end
+					return
+				end
+
+				local ok, res_or_err = pcall(function()
+					if not opts.offline then
+						progress(("yap: fetching %s"):format(id))
+						git.fetch(path)
+					end
+					local old_rev = git.head(path)
+					local new_rev, label = git.resolve(entry, path, { locked_rev = locked })
+					if new_rev == old_rev then
+						return { kind = "unchanged" }
+					end
+					local temp = temp_path(entry, opts)
+					rm(temp)
+					local clone_ok, clone_err = pcall(function()
+						git.clone(entry.src, temp, { existing = path })
+						git.checkout(temp, new_rev)
+					end)
+					if not clone_ok then
+						rm(temp)
+						error(clone_err, 0)
+					end
+					return {
+						kind = "change",
+						entry = entry,
+						temp = temp,
+						old_rev = old_rev,
+						new_rev = new_rev,
+						label = label,
+					}
+				end)
+				if ok then
+					results[i] = res_or_err
+				else
+					if res_or_err and tostring(res_or_err):find("no tag matches") then
+						progress(("yap: skipping %s (%s)"):format(id, tostring(res_or_err)))
+					end
+					results[i] = { kind = "fail", err = tostring(res_or_err) }
+				end
+			end
+		end
+		git.run_parallel(tasks)
+	end
+
+	local changes = {} ---@type table[]
+	local failures = {} ---@type table[]
+	for i, entry in ipairs(candidates) do
+		local r = results[i]
+		if r.kind == "unchanged" then
+			unchanged[#unchanged + 1] = entry.id
+		elseif r.kind == "change" then
+			changes[#changes + 1] = r
+		else
+			failures[#failures + 1] = { id = entry.id, err = r.err }
+		end
+	end
+
 	if #changes == 0 then
-		locklib.write(opts.lock_path, lock)
+		if not exists(manifestlib.path(root)) then
+			manifestlib.rebuild(root)
+		end
 		for _, f in ipairs(failures) do
 			require("yap.internal.diag").warn(("update failed for %s: %s"):format(f.id, f.err))
 		end
@@ -509,6 +620,7 @@ function M.update(compiled, names, opts)
 
 	local updated = {}
 	local installed = {}
+	local dirty = false
 	for _, c in ipairs(changes) do
 		local built, build_err = run_build(c.entry, c.temp)
 		if not built then
@@ -523,6 +635,7 @@ function M.update(compiled, names, opts)
 				lock.plugins[c.entry.id] = data
 			end)
 			if ok then
+				dirty = true
 				if c.install then
 					installed[#installed + 1] = c.entry.id
 				else
@@ -535,7 +648,12 @@ function M.update(compiled, names, opts)
 		end
 	end
 
-	locklib.write(opts.lock_path, lock)
+	if dirty then
+		manifestlib.rebuild(root)
+		locklib.write(opts.lock_path, lock)
+	elseif not exists(manifestlib.path(root)) then
+		manifestlib.rebuild(root)
+	end
 	for _, f in ipairs(failures) do
 		require("yap.internal.diag").warn(("update failed for %s: %s"):format(f.id, f.err))
 	end
@@ -554,6 +672,7 @@ end
 ---@param opts table
 ---@return table report
 function M.clean(compiled, opts)
+	local root = pack_dir(opts)
 	local lock = locklib.read(opts.lock_path)
 	local wanted = {}
 	for id, entry in pairs(compiled.registry) do
@@ -577,7 +696,10 @@ function M.clean(compiled, opts)
 			removed[#removed + 1] = id
 		end
 	end
-	locklib.write(opts.lock_path, lock)
+	if #removed > 0 then
+		locklib.write(opts.lock_path, lock)
+		require("yap.internal.manifest").rebuild(root)
+	end
 	return { removed = removed }
 end
 

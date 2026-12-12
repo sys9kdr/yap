@@ -34,7 +34,7 @@ end
 ---@param arglead string
 ---@param cmdline string
 ---@return string[]
-local function complete(arglead, cmdline)
+function M.complete(arglead, cmdline)
 	local args = vim.split(cmdline, "%s+", { trimempty = true })
 	local trailing = cmdline:match("%s$") ~= nil
 	if #args < 2 or (not trailing and #args == 2) then
@@ -112,8 +112,9 @@ local function notify_status(status)
 	vim.notify("yap status\n" .. table.concat(lines, "\n"), vim.log.levels.INFO)
 end
 
----@param api table The public `yap` module (avoid a require cycle at registration time).
-function M.register(api)
+---@param api table
+---@param cmd table
+function M.dispatch(api, cmd)
 	local function run(fn, ...)
 		local ok, err = pcall(fn, ...)
 		if not ok then
@@ -121,49 +122,54 @@ function M.register(api)
 		end
 	end
 
+	local sub = cmd.fargs[1]
+	if sub == nil then
+		vim.notify("yap: expected one of: " .. table.concat(SUBCOMMANDS, " "), vim.log.levels.WARN)
+		return
+	end
+	if sub == "status" then
+		run(function()
+			notify_status(api.status())
+		end)
+	elseif sub == "sync" then
+		run(function()
+			local report = api.sync({ confirm = true })
+			notify_report(report, vim.log.levels.INFO)
+		end)
+	elseif sub == "update" then
+		run(function()
+			local names = vim.list_slice(cmd.fargs, 2)
+			local report = api.update(#names > 0 and names or nil, {
+				confirm = not cmd.bang,
+				force = cmd.bang,
+			})
+			notify_report(report, vim.log.levels.INFO)
+		end)
+	elseif sub == "clean" then
+		run(function()
+			local report = api.clean()
+			notify_report(report, vim.log.levels.INFO)
+		end)
+	elseif sub == "reload" then
+		run(function()
+			local report = api.reload()
+			if report then
+				vim.notify("yap: reloaded the plan", vim.log.levels.INFO)
+			end
+		end)
+	else
+		vim.notify("yap: unknown subcommand '" .. sub .. "'", vim.log.levels.WARN)
+	end
+end
+
+---@param api table The public `yap` module (avoid a require cycle at registration time).
+function M.register(api)
 	vim.api.nvim_create_user_command("Yap", function(cmd)
-		local sub = cmd.fargs[1]
-		if sub == nil then
-			vim.notify("yap: expected one of: " .. table.concat(SUBCOMMANDS, " "), vim.log.levels.WARN)
-			return
-		end
-		if sub == "status" then
-			run(function()
-				notify_status(api.status())
-			end)
-		elseif sub == "sync" then
-			run(function()
-				local report = api.sync({ confirm = true })
-				notify_report(report, vim.log.levels.INFO)
-			end)
-		elseif sub == "update" then
-			run(function()
-				local names = vim.list_slice(cmd.fargs, 2)
-				local report = api.update(#names > 0 and names or nil, {
-					confirm = not cmd.bang,
-					force = cmd.bang,
-				})
-				notify_report(report, vim.log.levels.INFO)
-			end)
-		elseif sub == "clean" then
-			run(function()
-				local report = api.clean()
-				notify_report(report, vim.log.levels.INFO)
-			end)
-		elseif sub == "reload" then
-			run(function()
-				local report = api.reload()
-				if report then
-					vim.notify("yap: reloaded the plan", vim.log.levels.INFO)
-				end
-			end)
-		else
-			vim.notify("yap: unknown subcommand '" .. sub .. "'", vim.log.levels.WARN)
-		end
+		M.dispatch(api, cmd)
 	end, {
 		nargs = "*",
 		bang = true,
-		complete = complete,
+		complete = M.complete,
 		desc = "yap: native package manager (status/sync/update/clean/reload)",
 	})
 end
