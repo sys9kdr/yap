@@ -206,7 +206,7 @@ test("installer: locked install, update, rollback, clean and lock determinism", 
 
 	-- Relax the constraint; update advances to the default branch.
 	yap.setup({ { url = "file://" .. repo, name = "demo", lazy = true } }, opts)
-	local updated = yap.update(nil, { force = true })
+	local updated = yap.update(nil, { force = true, self = false })
 	assert(#updated.updated == 1, vim.inspect(updated))
 	assert(read(vim.fs.joinpath(install_dir, "lua/demo.lua")):find("two"), "update advanced the checkout")
 	local rev_after_update = yap.status().plugins[1].rev
@@ -215,7 +215,7 @@ test("installer: locked install, update, rollback, clean and lock determinism", 
 
 	-- A failing build must not replace the previous installation.
 	yap.setup({ { url = "file://" .. repo, name = "demo", version = "1.0.0", build = "exit 7", lazy = true } }, opts)
-	local failed = yap.update(nil, { force = true })
+	local failed = yap.update(nil, { force = true, self = false })
 	assert(#failed.failed == 1 and #failed.updated == 0, vim.inspect(failed))
 	assert(read(vim.fs.joinpath(install_dir, "lua/demo.lua")):find("two"), "failed update preserved the old checkout")
 	assert(yap.status().plugins[1].rev == rev_after_update, "failed update kept the old HEAD")
@@ -233,7 +233,7 @@ test("installer: locked install, update, rollback, clean and lock determinism", 
 
 	-- update() on a missing plugin installs it at the declared constraint instead of skipping it.
 	yap.setup({ { url = "file://" .. repo, name = "demo" } }, opts)
-	local reinstalled = yap.update(nil, { force = true })
+	local reinstalled = yap.update(nil, { force = true, self = false })
 	assert(vim.tbl_contains(reinstalled.installed, "demo"), vim.inspect(reinstalled))
 	assert(read(vim.fs.joinpath(pack_dir, "start/demo/lua/demo.lua")):find("two"), "installed the newest revision")
 end)
@@ -287,7 +287,7 @@ test("installer: start/opt relocation and lockfile-target revert", function()
 
 	-- Update to the newest revision, then restore the old lockfile and revert to it.
 	yap.setup({ { url = "file://" .. repo, name = "demo" } }, opts)
-	assert(#yap.update(nil, { force = true }).updated == 1, "update did not advance")
+	assert(#yap.update(nil, { force = true, self = false }).updated == 1, "update did not advance")
 	assert(read(vim.fs.joinpath(start_dir, "lua/demo.lua")):find("three"))
 	local rev_latest = yap.status().plugins[1].rev
 
@@ -645,6 +645,69 @@ test("startup: packloadall before setup() still loads opt/ plugin/ and after/plu
 			"assert(vim.g.demo_config == 1, 'demo config count ' .. tostring(vim.g.demo_config))",
 		}, "\n")
 	)
+end)
+
+test("self: detect_dir locates the checkout the modules were loaded from", function()
+	local selfmod = require("yap.internal.self")
+	assert(selfmod.detect_dir() == ROOT, "detect_dir: " .. tostring(selfmod.detect_dir()))
+end)
+
+test("update: self-update fast-forwards a clean default-branch clone only", function()
+	local upstream = new_dir("self-upstream")
+	sh({ "git", "init", "-q", "-b", "main" }, upstream)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, upstream)
+	sh({ "git", "config", "user.name", "yap tests" }, upstream)
+	write(vim.fs.joinpath(upstream, "lua/yap/init.lua"), "return {}\n")
+	sh({ "git", "add", "-A" }, upstream)
+	sh({ "git", "commit", "-qm", "one" }, upstream)
+	local clone = vim.fs.joinpath(TMP, "self-checkout")
+	sh({ "git", "clone", "-q", upstream, clone })
+
+	local function advance_upstream(msg)
+		write(vim.fs.joinpath(upstream, "lua/yap/init.lua"), ("return { %q }\n"):format(msg))
+		sh({ "git", "commit", "-qam", msg }, upstream)
+		return sh({ "git", "rev-parse", "HEAD" }, upstream):gsub("%s+$", "")
+	end
+
+	local inst = require("yap.installer")
+	local base = { lock_path = vim.fs.joinpath(TMP, "self-lock.json"), pack_dir = new_dir("self-pack"), force = true }
+	local function run(extra, names)
+		local opts = vim.tbl_extend("force", base, extra or {})
+		return inst.update({ registry = {}, order = {} }, names, opts)
+	end
+
+	assert(run({ self = false }).self == nil, "self=false must skip self-update")
+	assert(run({ self_dir = clone, self_src = upstream }).self.state == "up-to-date", "fresh clone is current")
+
+	local tip = advance_upstream("two")
+	local report = run({ self_dir = clone, self_src = upstream })
+	assert(report.self.state == "updated", "expected updated, got " .. report.self.state)
+	assert(report.self.new == tip, "reported new rev mismatch")
+	assert(sh({ "git", "rev-parse", "HEAD" }, clone):gsub("%s+$", "") == tip, "clone HEAD did not move")
+
+	assert(run({ self_dir = clone, self_src = upstream }).self.state == "up-to-date", "second run is current")
+
+	advance_upstream("three")
+	write(vim.fs.joinpath(clone, "lua/yap/init.lua"), "return { local = true }\n")
+	assert(run({ self_dir = clone, self_src = upstream }).self.state == "skipped-dirty", "dirty tree must not move")
+	sh({ "git", "checkout", "-q", "--", "lua/yap/init.lua" }, clone)
+
+	sh({ "git", "checkout", "-qb", "feature" }, clone)
+	assert(run({ self_dir = clone, self_src = upstream }).self.state == "skipped-off-branch", "off-branch must not move")
+	sh({ "git", "checkout", "-q", "main" }, clone)
+
+	-- A diverged clone (local commit on top) is never merged; only true fast-forwards apply.
+	write(vim.fs.joinpath(clone, "local-note.lua"), "local\n")
+	sh({ "git", "add", "-A" }, clone)
+	sh({ "git", "commit", "-qm", "local" }, clone)
+	local diverged = run({ self_dir = clone, self_src = upstream }).self.state
+	assert(diverged == "skipped-diverged" or diverged == "skipped-dirty", "diverged: " .. diverged)
+	sh({ "git", "reset", "-q", "--hard", "origin/main" }, clone)
+
+	-- Name filter: `yap` addresses the self-update target.
+	advance_upstream("four")
+	report = run({ self_dir = clone, self_src = upstream }, { "yap" })
+	assert(report.self.state == "updated", "named self update failed: " .. report.self.state)
 end)
 
 ---------------------------------------------------------------------------

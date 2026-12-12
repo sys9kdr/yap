@@ -461,10 +461,14 @@ function M.update(compiled, names, opts)
 	local lock = locklib.read(opts.lock_path)
 	local manifestlib = require("yap.internal.manifest")
 	local registry = compiled.registry
+	local selflib = require("yap.internal.self")
+	-- yap itself, when installed as a git clone, is updated in place alongside the plugins (disable with `self = false`).
+	-- Skipped for `target = "lockfile"`: a revert run must not advance anything.
+	local self_entry = opts.self ~= false and opts.target ~= "lockfile" and selflib.detect(opts) or nil
 	if filter then
 		local unknown = {}
 		for id in pairs(filter) do
-			if not registry[id] then
+			if not registry[id] and not (self_entry and id == "yap") then
 				unknown[#unknown + 1] = id
 			end
 		end
@@ -488,9 +492,12 @@ function M.update(compiled, names, opts)
 	end
 
 	local results = {}
-	if #candidates > 0 then
+	local self_result ---@type table?
+	local tasks = {}
+	if #candidates > 0 or (self_entry and (not filter or filter["yap"])) then
 		git.version()
-		local tasks = {}
+	end
+	if #candidates > 0 then
 		for i, entry in ipairs(candidates) do
 			local id = entry.id
 			local data = lock.plugins[id] or {}
@@ -568,7 +575,20 @@ function M.update(compiled, names, opts)
 				end
 			end
 		end
+	end
+	if self_entry and (not filter or filter["yap"]) then
+		tasks[#tasks + 1] = function()
+			progress("yap: checking yap itself")
+			-- A failed self-check must not abort the plugin updates running in the same pool.
+			local ok, res = pcall(selflib.check, self_entry.dir, opts)
+			self_result = ok and res or { state = "failed", err = tostring(res) }
+		end
+	end
+	if #tasks > 0 then
 		git.run_parallel(tasks)
+	end
+	if self_result and self_result.state == "failed" then
+		require("yap.internal.diag").warn(("yap self-update check failed: %s"):format(tostring(self_result.err)))
 	end
 
 	local changes = {} ---@type table[]
@@ -584,14 +604,17 @@ function M.update(compiled, names, opts)
 		end
 	end
 
-	if #changes == 0 then
+	local self_change = self_result ~= nil and self_result.state == "update-available" and self_result or nil
+	local self_report = self_result
+
+	if #changes == 0 and not self_change then
 		if not exists(manifestlib.path(root)) then
 			manifestlib.rebuild(root)
 		end
 		for _, f in ipairs(failures) do
 			require("yap.internal.diag").warn(("update failed for %s: %s"):format(f.id, f.err))
 		end
-		return { updated = {}, unchanged = unchanged, failed = failures, installed = {} }
+		return { updated = {}, unchanged = unchanged, failed = failures, installed = {}, self = self_report }
 	end
 
 	if opts.force ~= true and opts.confirm ~= false then
@@ -603,18 +626,25 @@ function M.update(compiled, names, opts)
 			end
 			action = "Install"
 		end
-		local ok = confirm(
-			vim.tbl_map(function(c)
-				return { id = c.entry.id, old_rev = c.old_rev, new_rev = c.new_rev }
-			end, changes),
-			("%s %d plugin(s)"):format(action, #changes),
-			{ confirm = true }
-		)
+		local items = vim.tbl_map(function(c)
+			return { id = c.entry.id, old_rev = c.old_rev, new_rev = c.new_rev }
+		end, changes)
+		if self_change then
+			items[#items + 1] = { id = "yap (itself)", old_rev = self_change.old, new_rev = self_change.new }
+		end
+		local ok = confirm(items, ("%s %d plugin(s)"):format(action, #items), { confirm = true })
 		if not ok then
 			for _, c in ipairs(changes) do
 				rm(c.temp)
 			end
-			return { updated = {}, unchanged = unchanged, failed = failures, installed = {}, cancelled = true }
+			return {
+				updated = {},
+				unchanged = unchanged,
+				failed = failures,
+				installed = {},
+				cancelled = true,
+				self = self_report and { state = "cancelled" } or nil,
+			}
 		end
 	end
 
@@ -648,6 +678,22 @@ function M.update(compiled, names, opts)
 		end
 	end
 
+	if self_change then
+		local ok, old_or_err, new = pcall(selflib.apply, self_entry.dir, self_change.branch)
+		if ok then
+			self_report = { state = "updated", old = old_or_err, new = new }
+			require("yap.internal.diag").info(
+				("yap updated itself %s..%s; restart Neovim to apply"):format(
+					tostring(old_or_err):sub(1, 8),
+					tostring(new):sub(1, 8)
+				)
+			)
+		else
+			self_report = { state = "failed", err = tostring(old_or_err) }
+			require("yap.internal.diag").warn(("yap self-update failed: %s"):format(tostring(old_or_err)))
+		end
+	end
+
 	if dirty then
 		manifestlib.rebuild(root)
 		locklib.write(opts.lock_path, lock)
@@ -663,7 +709,7 @@ function M.update(compiled, names, opts)
 	if #updated > 0 then
 		require("yap.internal.diag").info(("updated %d plugin(s)"):format(#updated))
 	end
-	return { updated = updated, unchanged = unchanged, failed = failures, installed = installed }
+	return { updated = updated, unchanged = unchanged, failed = failures, installed = installed, self = self_report }
 end
 
 --- Remove managed plugins that are no longer declared. Only lockfile entries are eligible; arbitrary directories under
@@ -775,6 +821,10 @@ function M.status(compiled, opts)
 		return a.id < b.id
 	end)
 
+	-- yap itself as an ordinary checkout: report (offline) so `:Yap status` shows whether an update is pending.
+	local selflib = require("yap.internal.self")
+	local self_entry = opts.self ~= false and selflib.detect(opts) or nil
+
 	return {
 		plugins = plugins,
 		missing = missing,
@@ -782,6 +832,7 @@ function M.status(compiled, opts)
 		unmanaged = unmanaged,
 		errors = errors,
 		stale = stale,
+		self = self_entry and selflib.state(self_entry.dir) or nil,
 		summary = {
 			total = #plugins,
 			installed = #vim.tbl_filter(function(p)

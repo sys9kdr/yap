@@ -133,6 +133,10 @@ Update installed plugins according to their declared revision constraints.
 
 The operation should preserve the previous working installation when an update fails.
 
+When yap itself was installed as a git clone (the documented layout), `update()`
+also fast-forwards yap's own checkout, but only from a clean tree on the default
+branch and only when the move is a true fast-forward. `self = false` opts out.
+
 ### `clean()`
 
 Remove installed plugins no longer present in the desired specification.

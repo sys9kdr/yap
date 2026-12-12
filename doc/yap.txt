@@ -55,7 +55,10 @@ Put yap on 'runtimepath' like any plugin. For example: >
   git clone https://github.com/<you>/yap \
     "${XDG_DATA_HOME:-$HOME/.local/share}/nvim/site/pack/yap/start/yap"
 <
-There is no bootstrap step.
+There is no bootstrap step. That layout also makes yap self-hosting: because
+the clone is an ordinary git checkout, |yap.update()| fast-forwards yap
+itself alongside your plugins whenever its tree is clean and on the default
+branch. Opt out with the `self = false` option.
 
 ==============================================================================
 4. QUICK START                                         *yap-quick-start*
@@ -123,6 +126,14 @@ update({names}?, {opts}?)
                   lockfile; restore an old lockfile (for example from version
                   control) first, then run this to revert an update
     `force_pin`   update plugins declared with `pin = true` too
+    `self`        `false` skips updating yap itself (see below)
+
+  When yap was installed with a plain `git clone` that has an `origin`,
+  `update()` also fast-forwards yap itself, but only when its tree is clean
+  and checked out on the default branch and the move is a true fast-forward.
+  Dirty, off-branch or diverged checkouts are reported and skipped. The
+  report gains a `self` field, e.g. `{ state = "updated", old = "...",
+  new = "..." }` or `{ state = "skipped-dirty" }`.
 
   Returns: >
     {
@@ -130,6 +141,7 @@ update({names}?, {opts}?)
       unchanged = { "plugin-b" },
       failed    = { { id = "plugin-c", err = "..." } },
       installed = { "plugin-d" },
+      self      = { state = "up-to-date" },
     }
 <
                                                               *yap.clean()*

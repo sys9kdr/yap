@@ -101,6 +101,20 @@ local function notify_status(status)
 	for _, item in ipairs(status.stale or {}) do
 		lines[#lines + 1] = ("%-24s %-8s stale (not declared)"):format(item.id, "lock")
 	end
+	local self_info = status.self
+	if self_info then
+		local extra = ""
+		if self_info.rev or self_info.remote_rev then
+			extra = (" (head %s, remote %s)"):format(
+				self_info.rev and self_info.rev:sub(1, 8) or "-",
+				self_info.remote_rev and self_info.remote_rev:sub(1, 8) or "-"
+			)
+		end
+		if self_info.state == "behind" then
+			extra = extra .. " — run :Yap update"
+		end
+		lines[#lines + 1] = ("%-24s %-8s %s%s"):format("yap (itself)", "self", self_info.state, extra)
+	end
 	local summary = status.summary or {}
 	lines[#lines + 1] = ("total %d, installed %d, missing %d, mismatch %d, stale %d"):format(
 		summary.total or 0,

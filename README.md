@@ -23,6 +23,10 @@ git clone https://github.com/<you>/yap \
   "${XDG_DATA_HOME:-$HOME/.local/share}/nvim/site/pack/yap/start/yap"
 ```
 
+That layout makes yap itself an ordinary git checkout, so `:Yap update` fast-forwards yap along
+with your plugins whenever its tree is clean and on the default branch (opt out with
+`self = false`). Other states — dirty, off-branch, diverged — are reported and skipped.
+
 Then call `setup()` from `init.lua`:
 
 ```lua
@@ -104,6 +108,11 @@ Useful options:
 - `target = "lockfile"` — check out the revision already recorded in the lockfile. Restore an old
   lockfile (from version control) first, then run this to revert an update.
 - `force_pin = true` — update plugins declared with `pin = true` too.
+- `self = false` — skip the self-update check described under [Installation](#installation).
+
+The report gains a `self` field describing what happened to yap itself (`up-to-date`, `updated`,
+`skipped-dirty`, `skipped-off-branch`, `skipped-diverged`, `failed`, or absent when yap was not
+cloned from a remote).
 
 ### `clean()`
 
@@ -136,6 +145,7 @@ Returns structured data without network access or `git fetch`:
   unmanaged = {},
   errors = {},
   stale = {}, -- lockfile entries no longer declared
+  self = { state = "up-to-date", branch = "main", rev = "…" }, -- yap's own checkout, when it is one
   summary = { total = 1, installed = 1, missing = 0, mismatch = 0, errors = 0, stale = 0 },
 }
 ```

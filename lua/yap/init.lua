@@ -61,6 +61,7 @@ local function install_opts(opts, pack_dir, lock_path)
 		force = opts.force == true,
 		force_pin = opts.force_pin == true,
 		target = opts.target,
+		self = opts.self,
 	}
 end
 
