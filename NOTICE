@@ -1,0 +1,16 @@
+yap
+Copyright 2026 yap contributors
+
+This product includes software derived from Laze.nvim
+(https://github.com/sys9kdr/laze), Copyright 2026 Daiki Noda
+<sys9kdr@users.noreply.github.com>, licensed under the Apache License,
+Version 2.0. The specification normalization, lazy-trigger dispatch, load
+state, and parts of the planning machinery in lua/yap/ originate there and
+have been adapted for yap's own installer and lockfile.
+
+Portions of the activation and package semantics follow Neovim's vim.pack
+implementation (https://github.com/neovim/neovim), Copyright the Neovim
+contributors, licensed under the Apache License, Version 2.0.
+
+Both upstream works are distributed under the Apache License, Version 2.0.
+A copy of that license is in LICENSE.

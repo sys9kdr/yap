@@ -1,0 +1,620 @@
+# yap — Yet Another Packadd
+
+**Design Document**
+
+> Native semantics. Lazy loading. Minimal runtime overhead.
+
+## 1. Philosophy
+
+yap is a minimal Neovim plugin manager built around Neovim's native package mechanism.
+
+It provides a declarative interface for installing, updating, organizing, and lazily loading plugins while preserving the semantics of Neovim's `start`, `opt`, and `:packadd`.
+
+yap is not an alternative plugin runtime or a replacement for Neovim's package loader.
+
+### Design principles
+
+1. **Native semantics first.** Use Neovim's package mechanism instead of reimplementing it.
+2. **Installation-time maximalism, runtime minimalism.** Do expensive work during installation and synchronization, not during startup.
+3. **Small surface area.** Prefer a small, comprehensible API over a large compatibility layer.
+4. **Explicit behavior.** Do not infer undocumented startup state or silently introduce complex lifecycle management.
+5. **No unnecessary abstractions.** Do not introduce caches, serialization, or runtime planners without measured justification.
+
+### Non-goals
+
+- Reimplementing `packadd`.
+- Reimplementing Neovim's runtime loader.
+- Full compatibility with lazy.nvim's plugin specification.
+- Guaranteeing a globally deterministic order between independently lazy-loaded plugins.
+- Guaranteeing exactly-once execution of arbitrary plugin scripts.
+- Providing a plugin configuration framework.
+- Introducing a custom runtimepath management system.
+
+---
+
+## 2. Architecture
+
+The implementation is conceptually divided into three areas.
+
+### Installer
+
+Responsible for acquiring and updating plugin repositories.
+
+Responsibilities:
+
+- Clone repositories.
+- Checkout revisions.
+- Resolve branches, tags, and commits.
+- Perform installation and update operations safely.
+- Maintain the lockfile.
+- Remove unused managed plugins.
+
+Installation should be transactional where practical: a failed update must not destroy the previously installed version.
+
+### Planner
+
+Responsible for interpreting plugin specifications.
+
+Responsibilities:
+
+- Normalize specifications.
+- Resolve plugin names and installation directories.
+- Resolve dependencies.
+- Determine `start` versus `opt`.
+- Construct the desired installation state.
+- Register lazy-loading triggers.
+
+The planner should not perform filesystem discovery during normal startup unless strictly necessary.
+
+### Loader
+
+Responsible for activating `opt` plugins.
+
+Its fundamental rule is:
+
+**Use `:packadd` for activation.**
+
+The loader does not implement its own `plugin/` loader, runtimepath manager, or general-purpose script sourcing mechanism.
+
+The only special handling is the `after/plugin` compatibility issue described in section 7.
+
+---
+
+## 3. Public API
+
+The public interface consists of Lua functions.
+
+No user-facing command interface is required.
+
+### `setup(specs)`
+
+Register plugin specifications and configure the runtime.
+
+```lua
+require("yap").setup({
+  { "nvim-lua/plenary.nvim" },
+  {
+    "nvim-telescope/telescope.nvim",
+    dependencies = {
+      "nvim-lua/plenary.nvim",
+    },
+    cmd = "Telescope",
+  },
+})
+```
+
+Responsibilities:
+
+- Normalize specifications.
+- Determine installation names and package types.
+- Register lazy-loading triggers.
+- Make installed `start` and `opt` packages available through Neovim's package mechanism.
+- Avoid unnecessary network and filesystem operations.
+
+`setup()` should be safe to call during ordinary Neovim startup.
+
+It should not perform remote Git operations.
+
+### `sync()`
+
+Synchronize the installed plugins with the declared specifications.
+
+Responsibilities:
+
+- Install missing plugins.
+- Resolve dependencies.
+- Update installation metadata.
+- Update the lockfile.
+- Remove stale temporary installation directories.
+
+### `update()`
+
+Update installed plugins according to their declared revision constraints.
+
+The operation should preserve the previous working installation when an update fails.
+
+### `clean()`
+
+Remove installed plugins no longer present in the desired specification.
+
+Only yap-managed installations are eligible for removal.
+
+### `status()`
+
+Return information about the current installation state.
+
+Possible information:
+
+- Installed plugins.
+- Missing plugins.
+- Revision mismatches.
+- Pending updates.
+- Invalid specifications.
+- Failed installations.
+
+The API should return structured Lua data rather than requiring users to parse command output.
+
+---
+
+## 4. Plugin Specifications
+
+The specification is a Lua table.
+
+The first positional value is the repository identifier.
+
+```lua
+{
+  "author/repository",
+  name = "optional-name",
+  dir = "optional-install-directory",
+}
+```
+
+### Supported fields
+
+| Field | Purpose |
+|---|---|
+| `[1]` | Repository URL or identifier |
+| `url` | Explicit repository URL |
+| `name` | Plugin identity |
+| `dir` | Installation directory override |
+| `branch` | Git branch |
+| `tag` | Git tag |
+| `commit` | Specific commit |
+| `lazy` | Whether the plugin is lazy-loaded |
+| `dependencies` | Plugin dependencies |
+| `event` | Event triggers |
+| `cmd` | Command triggers |
+| `ft` | Filetype triggers |
+| `keys` | Keymap triggers |
+| `init` | Initialization callback |
+| `opts` | Configuration options |
+| `config` | Configuration callback |
+
+This is a deliberately limited subset inspired by common plugin manager specifications.
+
+It is not intended to be a drop-in replacement for lazy.nvim.
+
+### Specification policy
+
+- Unknown fields should be handled consistently and preferably reported.
+- Names must be stable and unique.
+- Installation identity must not depend on the current directory layout.
+- `opts` merging and implicit configuration conventions are not required.
+- Function serialization is not supported.
+
+---
+
+## 5. Package Layout and Native Semantics
+
+yap uses Neovim's native package layout.
+
+```text
+pack/
+  yap/
+    start/
+      plugin-a/
+      plugin-b/
+    opt/
+      plugin-c/
+      plugin-d/
+```
+
+### `start`
+
+Non-lazy plugins are installed under `start`.
+
+Neovim handles their normal startup loading.
+
+yap does not manually source their `plugin/` or `after/plugin/` files.
+
+### `opt`
+
+Lazy plugins are installed under `opt`.
+
+They are activated using Neovim's `:packadd`.
+
+```lua
+vim.cmd.packadd("plugin-c")
+```
+
+The loader must not replace this with manual runtimepath manipulation or a custom plugin loader.
+
+### Why this distinction matters
+
+Neovim already provides:
+
+- Package discovery.
+- Runtimepath registration.
+- `plugin/` loading.
+- `ftdetect/` handling.
+- Startup `after/plugin` processing.
+- Optional package activation.
+
+yap should preserve these existing semantics rather than creating another implementation.
+
+---
+
+## 6. Lazy Loading
+
+Lazy loading is implemented by registering triggers that activate an `opt` package.
+
+Supported trigger types:
+
+- Events.
+- Commands.
+- Filetypes.
+- Keymaps.
+
+A trigger should activate the plugin and then allow the original operation to proceed.
+
+### Activation sequence
+
+1. Resolve the requested plugin.
+2. Activate its dependencies first.
+3. Execute `:packadd` for the target plugin.
+4. Apply the `after/plugin` handling described below.
+5. Mark the activation request as completed within yap's own runtime state.
+
+The runtime state is only for yap's trigger and dependency management.
+
+It must not attempt to reconstruct Neovim's internal package-loading state.
+
+### Dependencies
+
+Dependencies are activated before their dependents.
+
+Circular dependencies should be detected and reported.
+
+The manager should not silently accept dependency cycles.
+
+### Ordering
+
+Dependency ordering is guaranteed.
+
+The relative ordering of independently triggered optional plugins is not globally guaranteed.
+
+yap does not promise a deterministic ordering between unrelated lazy-loading events.
+
+---
+
+## 7. `after/plugin` Handling
+
+This is the one deliberate exception to the otherwise native loading model.
+
+### Background
+
+Neovim treats `plugin/` and `after/plugin/` as separate loading phases.
+
+`packadd` activates an optional package and loads its normal plugin scripts, but does not provide a general guarantee that the package's `after/plugin` scripts will be executed immediately.
+
+The normal startup after-pass is a separate mechanism.
+
+Consequently, an optional plugin activated after that pass may have its `plugin/` scripts loaded without its corresponding `after/plugin` scripts being executed.
+
+This is the behavior yap needs to account for.
+
+### Policy
+
+**`start` packages are entirely delegated to Neovim.**
+
+**`opt` packages receive per-plugin `after/plugin` handling when activated.**
+
+The loader should:
+
+1. Execute normal `:packadd`.
+2. Handle the activated plugin's own `after/plugin` scripts.
+3. Complete the activation request.
+
+The implementation must not replace `packadd` or implement a general-purpose plugin loader.
+
+### Exactly-once execution is not guaranteed
+
+yap does not attempt to determine whether Neovim's startup after-pass has already executed a particular script.
+
+It does not introduce a global startup-phase variable or infer the state from unrelated events.
+
+An optional package's `after/plugin` script may therefore execute more than once in some startup sequences.
+
+This is an intentional trade-off.
+
+Reasons:
+
+- Plugin scripts can and often do provide their own `g:loaded_*` guards.
+- Arbitrary script side effects cannot be reliably analyzed by a plugin manager.
+- Tracking Neovim's internal loading state introduces complexity and fragile assumptions.
+- Exact coordination with the startup after-pass is not worth expanding the manager's responsibilities.
+
+### Ordering guarantees
+
+yap guarantees neither:
+
+- A global ordering among unrelated optional plugins' `after/plugin` scripts.
+- A particular interleaving of `plugin/` and `after/plugin/` scripts across independently activated optional plugins.
+- Exactly-once execution of `after/plugin` scripts.
+
+Dependencies are activated before dependents, but this does not imply a global after-script ordering guarantee.
+
+### Implementation constraint
+
+The implementation must avoid accidentally re-running every installed plugin's `after/plugin` scripts when activating one optional plugin.
+
+The handling should be scoped to the activated package.
+
+The exact mechanism must be validated against Neovim's runtime and command semantics before implementation is finalized.
+
+---
+
+## 8. Lockfile
+
+yap maintains its own lockfile.
+
+The lockfile records the desired reproducible installation state.
+
+It should be independent of the runtime package state.
+
+### Stored information
+
+At minimum:
+
+- Plugin identity.
+- Repository URL.
+- Resolved revision.
+- Relevant revision constraints.
+- Installation metadata required for reproducible synchronization.
+
+The lockfile should not store:
+
+- Runtime loaded state.
+- Whether a plugin's `after/plugin` scripts have executed.
+- Serialized Lua functions.
+- Runtime trigger state.
+
+### Principles
+
+- Lockfile changes should be deterministic.
+- Updates should only modify relevant entries.
+- The lockfile should be suitable for version control.
+- Runtime state must never be inferred from lockfile contents.
+
+---
+
+## 9. Installation and Update Behavior
+
+Installation should be robust without complicating the runtime path.
+
+A typical installation:
+
+1. Clone into a temporary directory.
+2. Checkout the requested revision.
+3. Run any explicitly supported installation preparation.
+4. Verify the resulting repository state.
+5. Move the completed directory into its final location.
+6. Update the lockfile.
+
+A failed operation should leave the previous installation intact.
+
+### Git behavior
+
+- Prefer shallow clones when possible.
+- Avoid unnecessary network operations.
+- Do not fetch remote state during ordinary startup.
+- Resolve the final revision during synchronization.
+- Keep Git operations independent of plugin activation.
+
+Parallel Git operations can be added later if measurements justify the complexity.
+
+---
+
+## 10. Performance
+
+Runtime performance is a primary design constraint.
+
+### Startup path
+
+Avoid:
+
+- Network operations.
+- Git revision checks.
+- Recursive repository scans.
+- Runtime-plan serialization.
+- Persistent runtime caches.
+- Unnecessary filesystem metadata checks.
+- Repeated specification normalization.
+- General-purpose compatibility layers.
+
+The startup path should primarily consist of:
+
+- Loading yap.
+- Reading the declared specifications.
+- Registering triggers.
+- Allowing Neovim to handle native packages.
+
+### Caching
+
+No runtime cache is required initially.
+
+In particular, do not introduce:
+
+- Serialized Lua callbacks.
+- `string.dump()`-based caches.
+- Persistent runtime plans.
+- Partial specification caches.
+
+Caching should only be introduced after profiling demonstrates a meaningful benefit.
+
+`vim.loader` is an independent Neovim facility and is not a dependency of yap.
+
+---
+
+## 11. Error Handling
+
+Errors should be explicit and actionable.
+
+Examples:
+
+- Invalid repository specification.
+- Duplicate plugin identity.
+- Missing dependency.
+- Circular dependency.
+- Clone failure.
+- Checkout failure.
+- Invalid lockfile.
+- Missing installation directory.
+- Failed activation.
+
+An activation failure should not silently mark a plugin as successfully loaded.
+
+The manager should distinguish:
+
+- Installed.
+- Missing.
+- Activation requested.
+- Activation completed.
+- Activation failed.
+
+These are yap's own operational states, not claims about Neovim's internal loader state.
+
+---
+
+## 12. Testing
+
+Testing should focus on observable behavior and native integration.
+
+### Package semantics
+
+- `start` plugins are discovered and loaded by Neovim.
+- `opt` plugins are activated through `packadd`.
+- `packadd!` behavior is not accidentally replaced.
+- Runtimepath behavior remains consistent with Neovim.
+
+### `after/plugin`
+
+Test:
+
+- An optional plugin activated before the normal startup after-pass.
+- An optional plugin activated after the normal startup after-pass.
+- An optional plugin activated during startup callbacks.
+- Multiple optional plugins activated independently.
+- Plugins with and without `g:loaded_*` guards.
+- Repeated activation requests.
+- A plugin whose `after/plugin` scripts depend on another plugin.
+
+Tests should document the intentionally unspecified ordering and duplicate-execution behavior.
+
+### Lazy triggers
+
+- Event activation.
+- Command activation.
+- Filetype activation.
+- Keymap activation.
+- Dependency activation.
+- Circular dependency detection.
+- Repeated trigger invocation.
+
+### Installation
+
+- Fresh installation.
+- Update.
+- Failed clone.
+- Failed checkout.
+- Interrupted installation.
+- Cleanup.
+- Lockfile consistency.
+
+### Performance
+
+Measure:
+
+- `require("yap")` cost.
+- `setup()` cost.
+- Trigger registration cost.
+- First activation cost.
+- Repeated activation cost.
+
+Performance regressions should be measured rather than addressed with speculative caching.
+
+---
+
+## 13. Development Priorities
+
+Implementation should proceed in this order.
+
+1. Specification normalization.
+2. Installation directory and identity handling.
+3. Installer and lockfile.
+4. Native `start` / `opt` placement.
+5. `packadd`-based activation.
+6. `after/plugin` compatibility handling.
+7. Dependencies.
+8. Lazy triggers.
+9. Status reporting.
+10. Performance measurement and optimization.
+
+Avoid implementing advanced features before the basic package semantics are reliable.
+
+---
+
+## 14. Summary
+
+yap is a thin declarative wrapper around Neovim's native package system.
+
+Its most important architectural decision is to preserve the distinction between `start` and `opt`:
+
+- `start` belongs to Neovim.
+- `opt` is activated through `packadd`.
+- Lazy loading is trigger registration around `packadd`.
+- `after/plugin` receives limited, per-optional-plugin compatibility handling.
+- Exact-once execution and global ordering are deliberately not guaranteed.
+
+The guiding principle remains:
+
+**Use the existing machinery. Add only the minimum coordination needed to make it practical.**
+
+## 15. Future Work: Installation-Time Maximalism
+
+The installation and synchronization path is allowed to be substantially more complex and expensive than the runtime path.
+
+**Runtime simplicity takes priority over installation simplicity.**
+
+The goal is to move as much work as possible out of Neovim startup and plugin activation.
+
+Potential future improvements:
+
+- Precompute plugin metadata and package layout.
+- Validate plugin specifications and repository structure during installation.
+- Detect incompatible or conflicting plugin layouts.
+- Resolve and record dependency information ahead of time.
+- Generate manifests for files and directories that would otherwise require runtime discovery.
+- Perform expensive filesystem inspection and validation during synchronization.
+- Precompute information required for efficient activation.
+- Detect broken installations before Neovim starts.
+- Optimize package placement and metadata for minimal runtime filesystem operations.
+
+These are future optimization opportunities, not requirements for the initial implementation.
+
+There is no strict limit on installation-time CPU usage, I/O, filesystem operations, or implementation complexity when they produce a meaningful improvement in runtime simplicity, predictability, or performance.
+
+The guiding principle:
+
+**Spend complexity during installation so that runtime execution has as little work and as few decisions as possible.**

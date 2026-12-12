@@ -1,0 +1,407 @@
+*yap.txt*  Yet Another Packadd — native packages with lazy loading
+
+==============================================================================
+CONTENTS                                                     *yap-contents*
+
+  1. Introduction ..................................... |yap-introduction|
+  2. Requirements ..................................... |yap-requirements|
+  3. Installation ....................................... |yap-install|
+  4. Quick start ..................................... |yap-quick-start|
+  5. API ..................................................... |yap-api|
+  6. Options ............................................. |yap-options|
+  7. Specifications ................................... |yap-specs|
+  8. Identity and layout ............................. |yap-identity|
+  9. Loading model ..................................... |yap-loading|
+ 10. after/plugin handling ....................... |yap-after-plugin|
+ 11. Lockfile ......................................... |yap-lockfile|
+ 12. Commands ......................................... |yap-commands|
+ 13. Status data ....................................... |yap-status|
+ 14. Errors ............................................. |yap-errors|
+ 15. Development ................................... |yap-development|
+ 16. License ............................................. |yap-license|
+
+==============================================================================
+1. INTRODUCTION                                         *yap-introduction*
+
+yap is a small Neovim package manager built on the native package mechanism.
+It keeps Neovim's start/opt split, activates lazy plugins with :packadd, and
+maintains its own lockfile.
+
+It performs no network or Git work during startup. It accepts a deliberately
+limited subset of lazy.nvim's specification syntax rather than acting as a
+compatibility layer.
+
+Design principles:
+  - Native semantics first: use Neovim's package mechanism.
+  - Installation-time maximalism, runtime minimalism.
+  - A small API instead of a large compatibility layer.
+  - Explicit operations for network access and filesystem changes.
+
+See |yap-loading| for the runtime model and |yap-lockfile| for reproducible
+installs.
+
+==============================================================================
+2. REQUIREMENTS                                         *yap-requirements*
+
+  - Neovim 0.12 or newer.
+  - `git` in `$PATH` for installation and updates. Runtime loading never
+    needs it.
+
+==============================================================================
+3. INSTALLATION                                             *yap-install*
+
+Put yap on 'runtimepath' like any plugin. For example: >
+
+  git clone https://github.com/<you>/yap \
+    "${XDG_DATA_HOME:-$HOME/.local/share}/nvim/site/pack/yap/start/yap"
+<
+There is no bootstrap step.
+
+==============================================================================
+4. QUICK START                                         *yap-quick-start*
+
+Call `setup()` from your `init.lua`: >
+
+  require("yap").setup({
+    { "nvim-lua/plenary.nvim" },
+    {
+      "nvim-telescope/telescope.nvim",
+      dependencies = { "nvim-lua/plenary.nvim" },
+      cmd = "Telescope",
+      config = function()
+        require("telescope").setup({})
+      end,
+    },
+  })
+<
+`setup()` only plans and registers triggers. Install missing plugins with
+`:Yap sync` or `require("yap").sync()`.
+
+==============================================================================
+5. API                                                         *yap-api*
+
+                                                              *yap.setup()*
+setup({specs}, {opts}?)
+  Normalize the specifications, resolve `enabled`/`cond`, register triggers,
+  and make installed packages available.
+
+  Called during startup, eager `init`/`config` callbacks are deferred to
+  |VimEnter| so Neovim's plugin phase sources `plugin/` first. Called after
+  startup, matching plugins load and configure immediately.
+
+  Returns the compiled plan (mostly useful for debugging).
+
+                                                               *yap.sync()*
+sync({opts}?)
+  Install missing plugins, repair lock metadata, move packages between
+  `start/` and `opt/` when their lazy placement changed, and remove stale
+  temporary directories.
+
+  Existing revisions are not advanced; use |yap.update()| for that. When the
+  lockfile records a revision for a missing plugin, that revision is restored.
+
+  Returns: >
+    {
+      installed = { "plugin-a" },
+      repaired  = { "plugin-b" },
+      failed    = { { id = "plugin-c", err = "..." } },
+    }
+<
+                                                             *yap.update()*
+update({names}?, {opts}?)
+  Fetch and advance installed plugins according to their constraints:
+  `commit`, `tag`, `version`, `branch`, or the remote default branch.
+
+  Each plugin is prepared in a temporary sibling directory. The old checkout
+  is replaced only after a successful checkout and build, so a failed update
+  preserves the previous installation.
+
+  `names` restricts the update to those plugin ids. Options:
+    `force`       do not ask for confirmation
+    `offline`     never fetch
+    `target`      `"lockfile"` checks out the revision recorded in the
+                  lockfile; restore an old lockfile (for example from version
+                  control) first, then run this to revert an update
+    `force_pin`   update plugins declared with `pin = true` too
+
+  Returns: >
+    {
+      updated   = { { id = "plugin-a", rev = "...", label = "v1.2.0" } },
+      unchanged = { "plugin-b" },
+      failed    = { { id = "plugin-c", err = "..." } },
+      installed = { "plugin-d" },
+    }
+<
+                                                              *yap.clean()*
+clean()
+  Remove installations recorded in yap's lockfile that are no longer
+  declared. Directories yap did not install are never touched, even under
+  the same package root.
+
+  Returns: `{ removed = { "plugin-a" } }`.
+
+                                                             *yap.status()*
+status()
+  Return structured installation state. Performs no network access and no
+  git fetch; only filesystem metadata and local HEADs are read. See
+  |yap-status|.
+
+                                                             *yap.reload()*
+reload({specs}?)
+  Re-run the last `setup()` (or the given specs) to rebuild triggers and the
+  plan. Loaded plugins stay loaded; removing a spec here does not unload it.
+
+==============================================================================
+6. OPTIONS                                                 *yap-options*
+
+Options are the second argument to |yap.setup()|: >
+
+  require("yap").setup(specs, {
+    pack_dir = vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap"),
+    lock_path = vim.fs.joinpath(vim.fn.stdpath("config"), "yap-lock.json"),
+    commands = true,
+    confirm = false,
+    offline = false,
+    force = false,
+    dev = { path = "~/projects", patterns = { "my-org/" }, fallback = false },
+    known_differences = true,
+  })
+<
+  `pack_dir`    Package root. Its parent layout must be `.../pack/<name>` so
+                that the corresponding `site` directory can be put on
+                'packpath' for :packadd.
+  `lock_path`   Lockfile path. See |yap-lockfile|.
+  `commands`    Register the optional |:Yap| command (default true).
+  `confirm`     Ask before installing or replacing (requires a UI).
+  `offline`     Never touch the network.
+  `force`       Skip update confirmation.
+  `dev`         Development-checkout probing: `path` is the root, `patterns`
+                are plain substrings matched against the URL, and `fallback`
+                falls back to the remote when the root-derived clone is
+                missing.
+  `known_differences`  Emit compatibility warnings for unsupported fields.
+
+==============================================================================
+7. SPECIFICATIONS                                           *yap-specs*
+
+A specification is a Lua table. The first positional value is the
+repository identifier: >
+
+  { "author/repository", name = "optional-name", dir = "optional-path" }
+<
+A bare `author/repo` becomes `https://github.com/author/repo`.
+
+Supported fields:~
+
+  `[1]`, `url`        Repository URL or identifier. A value starting with
+                      `/`, `~`, `./` or `../` is a local checkout.
+  `name`              Plugin identity, lockfile key and directory name.
+  `dir`               Local checkout loaded in place; never installed or
+                      updated.
+  `branch`            Git branch.
+  `tag`               Git tag.
+  `commit`            Specific commit.
+  `version`           Semver range; the greatest matching tag is chosen.
+  `pin`               Exclude from |yap.update()| unless `force_pin`.
+  `lazy`              `false` forces eagerness. A trigger also makes the
+                      plugin lazy.
+  `dependencies`      Plugin ids activated before this plugin.
+  `after`             Additional load-ordering dependencies.
+  `event`             Event trigger(s). Strings, lists, or
+                      `{ event = ..., pattern = ... }` tables.
+  `cmd`               Command trigger(s).
+  `ft`                Filetype trigger(s).
+  `keys`              Keymap trigger(s). Entries may set `lhs`, `rhs`,
+                      `mode`, `desc`, `silent` and `ft`.
+  `init`              Function run before the plugin is loaded.
+  `opts`              Passed to `require(main).setup(opts)`.
+  `config`            `function`, or `true` for the default setup(opts).
+  `main`              Module for `opts`/`config = true` (default: the id).
+  `build`             String, list, or function run in the checkout before
+                      the install is committed. A `:` item runs as an Ex
+                      command; a shell item runs with `sh -c`; a function
+                      receives `{ name, dir, spec }`.
+  `dev`, `dev_path`   Use a local development checkout.
+  `enabled`, `cond`   Boolean or function. A false verdict skips both
+                      loading and installation.
+  `priority`          Eager load order, higher first (default 50).
+  `silent`            Suppress yap's warnings for this plugin.
+
+A spec without a trigger is eager; one with a trigger is lazy.
+
+Unsupported lazy.nvim fields: `optional`, `import` and `specs` are reported.
+`submodules = false` cannot be honored because yap always fetches
+submodules. `config` given as a table (the removed lazy.nvim alias for
+`opts`) is rejected with a migration hint.
+
+==============================================================================
+8. IDENTITY AND LAYOUT                                   *yap-identity*
+
+The default identity is the repository basename with a trailing `.git`
+removed, but `.nvim` and `.lua` are kept: >
+
+  nvim-telescope/telescope.nvim  ->  telescope.nvim
+<
+That name is simultaneously the plugin id, the lockfile key, and the
+directory under `pack/yap/{start,opt}/`. `:packadd` and the lockfile
+therefore cannot disagree. Set `name` to choose a different stable id.
+
+Names must be unique and must not contain path separators, whitespace, or
+Vim glob metacharacters (`[]{}*?`), because :packadd resolves package names
+as globs.
+
+Package layout: >
+
+  pack/yap/start/<name>   eager plugins, sourced by Neovim's startup phases
+  pack/yap/opt/<name>     lazy plugins, activated with :packadd
+<
+==============================================================================
+9. LOADING MODEL                                           *yap-loading*
+
+`start` packages are delegated entirely to Neovim: yap does not source their
+`plugin/` or `after/plugin/` files.
+
+`opt` packages are activated with :packadd. Activation order:
+  1. Resolve the requested plugin.
+  2. Activate its dependencies first.
+  3. :packadd the target plugin.
+  4. Handle its `after/plugin` scripts (see |yap-after-plugin|).
+  5. Record completion in yap's own runtime state.
+
+Triggers are registered by |yap.setup()|. During startup, a plugin activated
+after Neovim's plugin phase has its `plugin/` files sourced by yap's
+|VimEnter| finalizer instead, so loading does not depend on where in startup
+the trigger fired.
+
+Dependency ordering is guaranteed. The relative order of independently
+triggered plugins is not.
+
+==============================================================================
+10. AFTER/PLUGIN HANDLING                             *yap-after-plugin*
+
+This is the one deliberate exception to the native loading model.
+
+`:packadd` does not guarantee that an optional package's `after/plugin`
+scripts run immediately; Neovim's startup after-pass is a separate phase.
+For an activated `opt` package, yap therefore runs that package's own
+`after/plugin` scripts after activation.
+
+The handling is scoped to the activated package. It never re-runs every
+installed plugin's `after/plugin` scripts.
+
+Exactly-once execution across every possible startup sequence is not
+promised, and neither is a global ordering between unrelated plugins'
+after-scripts. Plugins commonly guard their scripts with `g:loaded_*`; yap
+does not try to analyze arbitrary side effects.
+
+==============================================================================
+11. LOCKFILE                                             *yap-lockfile*
+
+yap maintains its own lockfile, by default
+`stdpath("config")/yap-lock.json`: >
+
+  {
+    "plugins": {
+      "telescope.nvim": {
+        "rev": "e5f3...",
+        "src": "https://github.com/nvim-telescope/telescope.nvim"
+      }
+    },
+    "version": 1
+  }
+<
+It records only reproducible install state: identity, source, resolved
+revision, and the revision constraint that produced it. It never records
+loaded plugins, trigger state, or serialized Lua functions.
+
+Writes are deterministic (sorted keys) and atomic (write to a temporary file
+then rename), so the lockfile is suitable for version control.
+
+==============================================================================
+12. COMMANDS                                             *yap-commands*
+
+The Lua API is the real interface. `setup()` also registers a convenience
+`:Yap` command unless `commands = false`.
+
+                                                                    *:Yap*
+:Yap status             Print a summary table.
+:Yap sync               Install missing plugins.
+:Yap update [name ...]  Update all or named plugins. A `!` skips
+                        confirmation.
+:Yap clean              Remove undeclared managed plugins.
+:Yap reload             Rebuild the plan from the last setup().
+
+==============================================================================
+13. STATUS DATA                                           *yap-status*
+
+|yap.status()| returns: >
+
+  {
+    plugins = {
+      {
+        id = "telescope.nvim",
+        src = "https://...",
+        dir = ".../site/pack/yap/opt/telescope.nvim",
+        lazy = true,
+        kind = "opt",
+        installed = true,
+        rev = "...",
+        locked_rev = "...",
+        state = "ok",
+      },
+    },
+    missing = {},
+    mismatch = {},
+    unmanaged = {},
+    errors = {},
+    stale = {},
+    summary = {
+      total = 1, installed = 1, missing = 0,
+      mismatch = 0, errors = 0, stale = 0,
+    },
+  }
+<
+`state` is one of:
+  `ok`          HEAD matches the lockfile revision
+  `mismatch`    HEAD differs from the lockfile revision
+  `missing`     declared but not installed
+  `unmanaged`   installed but absent from the lockfile
+  `unlocked`    installed with no recorded revision
+  `error`       present but not a readable git checkout
+  `local`       local source loaded in place
+
+`stale` lists lockfile entries that are no longer declared; |yap.clean()|
+removes them.
+
+==============================================================================
+14. ERRORS                                                 *yap-errors*
+
+Invalid specifications, duplicate identities, missing dependencies and
+dependency cycles are rejected during |yap.setup()|. A cycle is reported as
+`circular dependency: a -> b -> a`.
+
+A missing installation is a warning, not a setup failure: run `:Yap sync`.
+An activation failure does not mark the plugin as loaded. yap distinguishes
+installed, missing, activation requested, activation completed, and
+activation failed in its own state; these are not claims about Neovim's
+internal loader state.
+
+==============================================================================
+15. DEVELOPMENT                                       *yap-development*
+
+Run the self-contained test suite: >
+
+  nvim -l tests/run.lua
+<
+It creates local Git fixtures in a temporary directory and exercises
+startup/lazy behaviour in child Neovim processes. It never touches the
+network.
+
+==============================================================================
+16. LICENSE                                               *yap-license*
+
+Apache License 2.0. yap is derived in part from Laze.nvim
+(https://github.com/sys9kdr/laze) and follows Neovim's `vim.pack`
+semantics. See `NOTICE` in the repository for attribution.
+
+vim:tw=78:ts=8:noet:ft=help:norl:
