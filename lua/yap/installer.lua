@@ -98,7 +98,7 @@ local function clean_temps(opts)
 				if not name then
 					break
 				end
-				if name:find("%.yap%-tmp%-") or name:find("%.yap%-old%-") then
+				if name:find(".yap-tmp-", 1, true) or name:find(".yap-old-", 1, true) then
 					rm(vim.fs.joinpath(dir, name))
 				end
 			end

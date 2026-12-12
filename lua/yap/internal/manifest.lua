@@ -97,7 +97,7 @@ function M.build(pack_dir, broken)
 				if not name then
 					break
 				end
-				if not name:find("%.yap%-tmp%-") and not name:find("%.yap%-old%-") then
+				if not name:find(".yap-tmp-", 1, true) and not name:find(".yap-old-", 1, true) then
 					local full = root .. "/" .. name
 					if t == nil then
 						local st = uv.fs_stat(full)

@@ -112,6 +112,10 @@ function M.ok(args, opts)
 	return res.stdout
 end
 
+-- Parsed once: `vim.version.parse` allocates, and these floors are compared on every clone/submodule run.
+local GIT_2_27 = vim.version.parse("2.27")
+local GIT_2_36 = vim.version.parse("2.36")
+
 ---@return vim.Version
 function M.version()
 	if git_version then
@@ -151,7 +155,7 @@ function M.clone(src, dest, opts)
 	end
 	if vim.startswith(src, "file://") then
 		cmd[#cmd + 1] = "--no-hardlinks"
-	elseif v >= vim.version.parse("2.27") then
+	elseif v >= GIT_2_27 then
 		-- Blobless clone: commit/tag metadata is complete (needed for semver resolution), file contents arrive lazily.
 		cmd[#cmd + 1] = "--filter=blob:none"
 	end
@@ -396,7 +400,7 @@ end
 function M.post_checkout(cwd)
 	if uv.fs_stat(cwd .. "/.gitmodules") then
 		local sub = { "submodule", "update", "--init", "--recursive" }
-		if M.version() >= vim.version.parse("2.36") then
+		if M.version() >= GIT_2_36 then
 			sub[#sub + 1] = "--filter=blob:none"
 		end
 		M.ok(sub, { cwd = cwd })

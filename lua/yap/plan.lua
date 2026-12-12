@@ -66,8 +66,8 @@ local function scan_dir_names(dir)
 		end
 		if
 			(t == "directory" or t == "link" or t == nil)
-			and not name:find("%.yap%-tmp%-")
-			and not name:find("%.yap%-old%-")
+			and not name:find(".yap-tmp-", 1, true)
+			and not name:find(".yap-old-", 1, true)
 		then
 			set[name] = true
 		end
