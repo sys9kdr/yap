@@ -708,7 +708,9 @@ local function build_plan(compiled, opts)
 		if not plugin_dir then
 			-- Not installed. setup() deliberately does no network work; `:Yap sync` is the explicit install step.
 			if not entry.silent then
-				require("yap.internal.diag").warn(("plugin %s is not installed; run :Yap sync"):format(id))
+				require("yap.internal.diag").warn(
+					("plugin %s is not installed; run require('yap').sync() or :Yap sync"):format(id)
+				)
 			end
 			r.failed = true
 			return false

@@ -76,6 +76,7 @@ Call `setup()` from your `init.lua`: >
       end,
     },
   })
+  require("yap.extras").setup() -- optional :Yap command
 <
 `setup()` only plans and registers triggers. Install missing plugins with
 `:Yap sync` or `require("yap").sync()`.
@@ -171,7 +172,6 @@ Options are the second argument to |yap.setup()|: >
   require("yap").setup(specs, {
     pack_dir = vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap"),
     lock_path = vim.fs.joinpath(vim.fn.stdpath("config"), "yap-lock.json"),
-    commands = true,
     confirm = false,
     offline = false,
     force = false,
@@ -183,7 +183,6 @@ Options are the second argument to |yap.setup()|: >
                 that the corresponding `site` directory can be put on
                 'packpath' for :packadd.
   `lock_path`   Lockfile path. See |yap-lockfile|.
-  `commands`    Register the optional |:Yap| command (default true).
   `confirm`     Ask before installing or replacing (requires a UI).
   `offline`     Never touch the network.
   `force`       Skip update confirmation.
@@ -332,9 +331,11 @@ then rename), so the lockfile is suitable for version control.
 ==============================================================================
 12. COMMANDS                                             *yap-commands*
 
-The Lua API is the real interface. `setup()` also registers a convenience
-`:Yap` command unless `commands = false`.
+The Lua API is the real interface and |yap.setup()| registers no user
+commands. Opt in to a `:Yap` command with: >
 
+    require("yap.extras").setup() -- after setup(); idempotent
+<
                                                                     *:Yap*
 :Yap status             Print a summary table.
 :Yap sync               Install missing plugins.
@@ -392,7 +393,8 @@ Invalid specifications, duplicate identities, missing dependencies and
 dependency cycles are rejected during |yap.setup()|. A cycle is reported as
 `circular dependency: a -> b -> a`.
 
-A missing installation is a warning, not a setup failure: run `:Yap sync`.
+A missing installation is a warning, not a setup failure: run
+`require("yap").sync()` (or `:Yap sync`).
 An activation failure does not mark the plugin as loaded. yap distinguishes
 installed, missing, activation requested, activation completed, and
 activation failed in its own state; these are not claims about Neovim's

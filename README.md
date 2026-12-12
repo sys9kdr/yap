@@ -41,25 +41,25 @@ require("yap").setup({
     end,
   },
 })
+
+-- Optional: the :Yap user command
+require("yap.extras").setup()
 ```
 
 `setup()` only plans and registers triggers. It never clones, fetches or writes the lockfile.
 Install missing plugins explicitly:
 
-```vim
-:Yap sync
-```
-
-or from Lua:
-
 ```lua
 require("yap").sync()
 ```
 
+The `:Yap sync` command does the same once you have registered the optional command (see
+[Commands](#commands)).
+
 ## Public API
 
-The Lua API is the real interface. A convenience `:Yap` command is registered unless
-`commands = false` is passed to `setup()`.
+The Lua API is the real interface; `setup()` registers no user commands. Opt in to a `:Yap`
+command with `require("yap.extras").setup()`.
 
 ### `setup(specs, opts?)`
 
@@ -78,7 +78,8 @@ already installed is not advanced to a newer revision; that is `update()`'s job.
 lockfile has a revision for a missing plugin, that revision is restored.
 
 yap never clones during startup: after `git clone`-ing yap and declaring specs, run
-`:Yap sync` (or `require("yap").sync()`) once to populate the package root. Startup then only
+`require("yap").sync()` (or `:Yap sync` with the optional command) once to populate the package
+root. Startup then only
 warns about missing plugins instead of installing them, which keeps `setup()` free of network
 work and process spawning.
 
@@ -166,7 +167,6 @@ loaded; a spec removed here is not unloaded.
 require("yap").setup(specs, {
   pack_dir = vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap"),
   lock_path = vim.fs.joinpath(vim.fn.stdpath("config"), "yap-lock.json"),
-  commands = true,     -- register :Yap
   confirm = false,     -- ask before replacing installations (requires a UI)
   offline = false,     -- never touch the network
   force = false,       -- skip update confirmation
@@ -264,7 +264,12 @@ functions. Writes are deterministic (sorted keys, atomic rename), suitable for v
 
 ## Commands
 
-`:Yap` is optional and can be disabled with `commands = false`.
+`:Yap` is not registered by default; the Lua API is the interface. To get the command, opt in
+after `setup()`:
+
+```lua
+require("yap.extras").setup() -- registers :Yap; idempotent
+```
 
 ```vim
 :Yap status             " print a summary table

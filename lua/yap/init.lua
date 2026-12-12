@@ -20,7 +20,6 @@ local M = {}
 ---@field confirm? boolean Ask before replacing installations (needs a UI)
 ---@field offline? boolean Never touch the network
 ---@field force? boolean Update even when the resolved revision is unchanged
----@field commands? boolean Register the optional :Yap command (default true)
 ---@field dev_root? string
 ---@field dev? { path?: string, patterns?: string[], fallback?: boolean }
 ---@field known_differences? boolean
@@ -159,19 +158,7 @@ function M.setup(specs, opts)
 		lock_path = lock_path,
 	}
 	M._install_opts = install_opts(opts, pack_dir, lock_path)
-
-	if opts.commands ~= false then
-		vim.api.nvim_create_user_command("Yap", function(cmd)
-			require("yap.commands").dispatch(M, cmd)
-		end, {
-			nargs = "*",
-			bang = true,
-			complete = function(arglead, cmdline)
-				return require("yap.commands").complete(arglead, cmdline)
-			end,
-			desc = "yap: native package manager (status/sync/update/clean/reload)",
-		})
-	end
+	-- No user command is registered here on purpose; require("yap.extras").setup() opts in to `:Yap`.
 	return compiled
 end
 
