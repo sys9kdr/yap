@@ -1142,7 +1142,13 @@ local function compile(specs, opts)
 		local is_local = norm.dir ~= nil or dev_src ~= nil or is_local_src(final_src)
 		local local_dir
 		if is_local then
-			local_dir = vim.fn.fnamemodify(vim.fn.expand(final_src), ":p"):gsub("[/\\]+$", "")
+			-- Resolve once, here: the plan loads the exact path, and a later `:cd` must not retarget it. Absolute paths
+			-- (the normal case) need no Vimscript call, which is measurable at 300 local specs.
+			if final_src:sub(1, 1) == "/" then
+				local_dir = final_src:gsub("/+$", "")
+			else
+				local_dir = vim.fn.fnamemodify(vim.fn.expand(final_src), ":p"):gsub("[/\\]+$", "")
+			end
 		end
 
 		local name_reason = invalid_pkg_name(name)

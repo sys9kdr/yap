@@ -291,13 +291,10 @@ function M.sync(compiled, opts)
 			local path = M.install_path(entry, opts)
 			local data = lock.plugins[id]
 			local installed = installed_entry(entry, opts)
+			-- A matching lock entry is the record that this checkout came from this source. Trust it here: probing
+			-- the remote would add a Git subprocess per plugin to every no-op sync, and a checkout whose origin was
+			-- rewritten behind yap's back is what update()'s source-change path handles.
 			local changed = data ~= nil and data.src ~= entry.src
-			if installed and not changed and data then
-				local ok_remote, remote = pcall(git.remote_url, path)
-				if ok_remote and remote ~= entry.src then
-					changed = true
-				end
-			end
 			local other = other_kind_path(entry, opts)
 
 			-- A plugin that changed start/opt placement can be moved without a network round trip. Only when its

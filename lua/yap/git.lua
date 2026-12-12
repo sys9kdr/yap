@@ -105,16 +105,56 @@ function M.rev(cwd, ref)
 	return M.ok({ "rev-list", "-1", ref }, { cwd = cwd })
 end
 
+---@param path string
+---@return string?
+local function read_file(path)
+	local fd = uv.fs_open(path, "r", 438)
+	if not fd then
+		return nil
+	end
+	local stat = uv.fs_fstat(fd)
+	local data = stat and uv.fs_read(fd, stat.size, 0)
+	uv.fs_close(fd)
+	return data
+end
+
+--- HEAD without spawning git for the common case. `status()` and a no-op `sync()` call this once per installed plugin,
+--- where a subprocess each costs ~2-3 ms and dominates the operation. Ordinary checkouts store HEAD in `.git/HEAD`
+--- and a branch in a loose ref (or packed-refs, Git's own fallback order); worktrees/submodules use a `.git` file and
+--- fall back to `git rev-parse`. A missing/corrupt ref also falls back so the error stays Git's.
 ---@param cwd string
 ---@return string
 function M.head(cwd)
+	local dotgit = cwd .. "/.git"
+	local stat = uv.fs_stat(dotgit)
+	if stat and stat.type == "directory" then
+		local head = read_file(dotgit .. "/HEAD")
+		if head then
+			head = head:gsub("%s+$", "")
+			local ref = head:match("^ref:%s*(.+)$")
+			if ref then
+				local loose = read_file(dotgit .. "/" .. ref)
+				if loose then
+					local sha = loose:match("^(%x+)")
+					if sha and #sha == 40 then
+						return sha
+					end
+				end
+				local packed = read_file(dotgit .. "/packed-refs")
+				if packed then
+					for line in packed:gmatch("[^\n]+") do
+						local hash, name = line:match("^(%x+)%s+(%S+)$")
+						if name == ref and #hash == 40 then
+							return hash
+						end
+					end
+				end
+			elseif head:match("^%x+$") then
+				return head
+			end
+		end
+	end
 	return M.rev(cwd, "HEAD")
-end
-
----@param cwd string
----@return string
-function M.remote_url(cwd)
-	return M.ok({ "remote", "get-url", "origin" }, { cwd = cwd })
 end
 
 ---@param cwd string
@@ -261,10 +301,13 @@ function M.helptags(cwd)
 	pcall(vim.cmd.helptags, { doc, magic = { file = false } })
 end
 
+--- A worktree or checkout always has `.git` (a directory, or a file pointing at the real git dir). Checking it is
+--- enough to distinguish "previous install" from an unrelated directory, and avoids one subprocess per plugin in the
+--- no-op sync path. HEAD readability is reported separately by `status()`.
 ---@param cwd string
 ---@return boolean
 function M.is_repo(cwd)
-	return M.run({ "rev-parse", "--git-dir" }, { cwd = cwd }).code == 0
+	return uv.fs_stat(cwd .. "/.git") ~= nil
 end
 
 return M
