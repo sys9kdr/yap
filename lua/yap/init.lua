@@ -1,5 +1,8 @@
 --- yap: a small declarative layer over Neovim's native package mechanism.
 ---
+--- EXPERIMENTAL: the public API and the spec format are not stable yet and may change between commits without a
+--- deprecation cycle. Pin a revision if you depend on one.
+---
 --- Runtime contract (design.md):
 ---   * `start` packages belong to Neovim; yap never sources their files by hand.
 ---   * `opt` packages are activated with `:packadd`.

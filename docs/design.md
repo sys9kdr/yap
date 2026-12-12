@@ -3,6 +3,8 @@
 **Design Document**
 
 > Native semantics. Lazy loading. Minimal runtime overhead.
+>
+> **Status: experimental.** The public API and spec format may change without a deprecation cycle.
 
 ## 1. Philosophy
 

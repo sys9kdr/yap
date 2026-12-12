@@ -27,6 +27,10 @@ yap is a small Neovim package manager built on the native package mechanism.
 It keeps Neovim's start/opt split, activates lazy plugins with :packadd, and
 maintains its own lockfile.
 
+ EXPERIMENTAL: the public API and the spec format are not stable yet and may
+ change between commits without a deprecation cycle. Pin a revision if you
+ depend on one.
+
 It performs no network or Git work during startup. It accepts a deliberately
 limited subset of lazy.nvim's specification syntax rather than acting as a
 compatibility layer.

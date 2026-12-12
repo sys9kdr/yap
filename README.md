@@ -9,6 +9,9 @@ compatibility layer.
 
 Requires **Neovim 0.12+** (developed and tested on 0.12.6).
 
+> **Experimental.** The public API and the spec format are not stable yet: they may change
+> between commits without a deprecation cycle. Pin a revision if you depend on one.
+
 - `start` packages belong to Neovim; yap never sources their files by hand.
 - `opt` packages are activated with `:packadd`; `after/plugin` is the only manual sourcing step.
 - Installation, updates and the lockfile are explicit operations.
