@@ -59,15 +59,17 @@ pre-seeded by copy; no network allowed in any timed round.
   21 rounds each column, report median and min. Report the `--startuptime`
   self-time table for the wrapper file too (the manager's own line item).
   *Done; see the S1 result section.*
-- **S2 config-changed** — `touch` the init/spec file before each round;
-  forces plan recompute on both sides (yap cache invalidation cost vs
-  vim.pack's always-recompute).
+- **S2 config-changed** — *moot as a comparison, kept as a regression note.*
+  Touching the spec file used to separate "cache invalidation" from "always
+  recompute"; with the plan snapshot reverted (below) yap has no persistent
+  plan cache, so both managers recompute from the spec tables every startup and
+  the scenario measures nothing. It does pin that compile stays ~0.5ms cold.
 - **S3 removed install** — delete one `opt/<name>` directory in each tree;
   yap must warn once and start at warm cost; stock vim.pack will try to
-  re-install synchronously at startup (the 532ms failure mode we actually
-  observed with unreachable/private sources). Same for a *corrupt* install
-  (e.g. nuked `.git`). This is where yap's design (manifest check, warn, keep
-  booting) should dominate, and it must be shown, not asserted.
+  re-install synchronously at startup. Same for a *corrupt* install
+  (e.g. nuked `.git`). *Done, including the offline variant (network blocked
+  by `https_proxy`): see the S3 result section — the synchronous-install
+  timeout is the headline, and it reproduces on every startup.*
 - **S3b offline** — no network route (`GIT_PROXY_COMMAND=/bin/false` or
   `GIT_ALLOW_PROTOCOL=file`): vim.pack still probes/installs depending on
   lock state; yap reads lock+manifest only. Startup delta expected ~0 for
@@ -200,6 +202,35 @@ compile-time win and not advertised as a startup win. Semantics pinned by a
 differential fuzz of 111,111 adversarial inputs (every string ≤ 5 chars over
 `/ : \ space . * a` plus `.git` fragments) against the old
 strip→segment→validate pipeline: zero mismatches in name or reason string.
+
+## Result: S3 missing install (measured; blocking failure mode)
+
+One lazy package (`cmp-buffer`) deleted from each tree before every round,
+restored from a backup copy afterwards, `https_proxy` pointed at a dead port
+for the unreachable-source variant. Controls (install present) measured in the
+same session, because this box drifts ~1.5ms between sessions:
+
+| condition                     | yap                    | vim.pack 0.12.6                                    |
+|-------------------------------|------------------------|----------------------------------------------------|
+| control (installed), n=11/3   | 9.98ms med / 9.45 min  | 14.72ms med / 14.45 (n=3)                           |
+| missing, source reachable, n=2| 10.27ms med (n=11)     | **1421ms, 1944ms** (synchronous install at startup) |
+| missing, source unreachable   | 10.27ms med, boots fine| **120,214ms then `E5113: _async.lua:53: timeout`** |
+
+yap does not notice at startup: `setup()` performs no filesystem install and
+no network work, so the deleted directory costs +0.3ms (inside noise) and the
+missing plugin reports itself at activation (`plugin cmp-buffer is not
+installed; run require('yap').sync() or :Yap sync`) or via `:Yap status`.
+
+`vim.pack.add()` goes the other way. Its call chain is
+`add → lock_read → lock_sync → install_list → run_list → async_join_run_wait`:
+the install runs *synchronously inside the config file*, which is fine when the
+source answers (1.4–1.9s of blocked startup, once) and is a hard failure when
+it does not — the wait asserts after 120s and the exception propagates out of
+`vim.pack.add`, aborting the rest of the user's config, on **every** subsequent
+startup because the lock entry stays unfulfilled. That is the difference this
+scenario exists to measure: 20 rounds produced it deterministically, no
+network outage or special timing required. (The 532ms number in the older
+notes was a partial-clone case; the clean unreachable-source case is worse.)
 
 ## Negative result: plan snapshot (implemented, measured, reverted)
 
