@@ -236,6 +236,47 @@ n=21, min 9.14 → 8.88): noise in both directions, kept as a compile-time win
 only. Validation semantics are unchanged (the guard fires exactly when every
 inner check would skip), covered by the existing validator tests.
 
+## Measured win: every surviving per-spec validation loop inlined
+
+Culling rule adopted for the next round of trims: cut code that runs on the
+path every startup takes, because only that deletion is paid back every start.
+Auditing the always-run compile loop this way inlined the last generic
+iterator walks that execute for specs that do not use the feature:
+
+- `warn_unsupported` iterated the four unsupported lazy.nvim fields with
+  `pairs` per spec — replaced by four direct probes (its warning dedupe is
+  unchanged; the iteration order of `pairs` was never deterministic anyway).
+- The `SOURCE_FIELDS` (`dir`/`url`/`name`), `FUNCTION_OR_BOOLEAN_FIELDS`
+  (`cond`/`enabled`), `BOOLEAN_FIELDS` (`lazy`/`submodules`) and
+  `VERSION_REF_FIELDS` (`branch`/`tag`/`commit`) `ipairs` checks in
+  `validate_spec` — each runs once per spec and matches on no field in the
+  common case; all four are inlined to direct typed tests with byte-identical
+  messages.
+- The `TRIGGER_FIELDS`/`ARRAY_TRIGGER_FIELDS` walks inside `validate_triggers`
+  (paid by the specs that *do* have triggers, which the earlier guard cannot
+  skip) — inlined to per-field probes.
+- `dev` URL-pattern matching: `matches_dev_pattern` was *called* per spec even
+  when no patterns are configured (the default). A compile-time flag now skips
+  the call when `dev_patterns` is empty.
+
+Features whose code is lazily required (`semver` only for `version`,
+`mainmod` only for `config = true`) were deliberately *not* deleted for
+performance: their deletion would save zero startup time, so whether to keep
+them is an API question, not a speed one.
+
+A/B — same interleaved cold-compile protocol, µs of `compile`, n=31: baseline
+343.8 med / 275.2 min → inlined 267.6 med / 209.9 min: **-22.2% median,
+-23.7% min**. At full startup, n=21: 8.01 med / 7.34 min ms → 7.74 med / 7.08
+min ms (-3.4%); the compile difference explains only about a quarter of the
+startup delta, so the honest claim remains the compile number — startup is
+consistent with it and clearly not worse.
+
+Semantics equivalence is machine-checked beyond the test suite: 26 adversarial
+specs (empty strings, wrong types, unsupported fields, nested event tables,
+array triggers, bad refs, local dirs, `dev = true`) compiled under baseline
+and variant in separate processes; diagnostics and every scalar entry field
+compared sorted-dump **identical**.
+
 ## Result: S3 missing install (measured; blocking failure mode)
 
 One lazy package (`cmp-buffer`) deleted from each tree and left deleted for

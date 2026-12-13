@@ -1,11 +1,3 @@
-local TRIGGER_FIELDS = { "event", "ft", "cmd", "keys" }
-local ARRAY_TRIGGER_FIELDS = { "ft", "cmd" }
-local SOURCE_FIELDS = { "dir", "url", "name" }
-local VERSION_REF_FIELDS = { "branch", "tag", "commit" }
--- lazy.nvim accepts boolean or function for both cond and enabled; lazy and submodules are boolean-only.
-local FUNCTION_OR_BOOLEAN_FIELDS = { "cond", "enabled" }
-local BOOLEAN_FIELDS = { "lazy", "submodules" }
-
 --- Copy so compile neither mutates nor shares input tables.
 local function copy_array(v)
 	local result = {}
@@ -508,18 +500,33 @@ local function dropped_key_options(keys)
 	return names
 end
 
+local function report_unsupported(field, idx, spec_id, warned, notify)
+	if warned[field] then
+		return
+	end
+	warned[field] = true
+	notify(
+		"yap-020",
+		("spec [%d] (%s): '%s' is not supported by yap (%s)"):format(idx, spec_id, field, UNSUPPORTED_FIELDS[field]),
+		"yap-020:" .. field
+	)
+end
+
+-- Probed by name instead of iterating UNSUPPORTED_FIELDS: every spec passes through here and the common case
+-- supports everything, so a pairs iterator over the table is pure cost unless a field actually fires.
 local function warn_unsupported(spec, idx, spec_id, warned, notify)
-	for field, reason in pairs(UNSUPPORTED_FIELDS) do
-		-- `submodules = true` (and the default) already matches yap; only the opt-out is a real difference.
-		local differs = field ~= "submodules" or spec.submodules == false
-		if spec[field] ~= nil and differs and not warned[field] then
-			warned[field] = true
-			notify(
-				"yap-020",
-				("spec [%d] (%s): '%s' is not supported by yap (%s)"):format(idx, spec_id, field, reason),
-				"yap-020:" .. field
-			)
-		end
+	if spec.optional ~= nil then
+		report_unsupported("optional", idx, spec_id, warned, notify)
+	end
+	if spec["import"] ~= nil then
+		report_unsupported("import", idx, spec_id, warned, notify)
+	end
+	if spec.specs ~= nil then
+		report_unsupported("specs", idx, spec_id, warned, notify)
+	end
+	-- `submodules = true` (and the default) already matches yap; only the opt-out is a real difference.
+	if spec.submodules == false then
+		report_unsupported("submodules", idx, spec_id, warned, notify)
 	end
 end
 
@@ -548,16 +555,37 @@ local function validate_triggers(spec, idx, spec_id)
 		require("yap.internal.diag").bad(idx, spec_id, field, msg)
 	end
 
-	for _, field in ipairs(TRIGGER_FIELDS) do
-		local value = spec[field]
-		if type(value) == "function" then
-			bad(field, "must be a string or array — function triggers are not supported by yap")
-		elseif value ~= nil and type(value) ~= "string" and type(value) ~= "table" then
-			bad(field, "must be a string or array")
-		elseif value == "" then
-			-- Would match everything (FileType "") or raise at plan time.
-			bad(field, "must not be empty")
-		end
+	-- Probed field by field instead of iterating TRIGGER_FIELDS: the iterator machinery is paid per triggered
+	-- spec and used by none of the four checks in the common case.
+	local event, ft_value, cmd_value, keys_value = spec.event, spec.ft, spec.cmd, spec.keys
+	if type(event) == "function" then
+		bad("event", "must be a string or array — function triggers are not supported by yap")
+	elseif event ~= nil and type(event) ~= "string" and type(event) ~= "table" then
+		bad("event", "must be a string or array")
+	elseif event == "" then
+		-- Would match everything (FileType "") or raise at plan time.
+		bad("event", "must not be empty")
+	end
+	if type(ft_value) == "function" then
+		bad("ft", "must be a string or array — function triggers are not supported by yap")
+	elseif ft_value ~= nil and type(ft_value) ~= "string" and type(ft_value) ~= "table" then
+		bad("ft", "must be a string or array")
+	elseif ft_value == "" then
+		bad("ft", "must not be empty")
+	end
+	if type(cmd_value) == "function" then
+		bad("cmd", "must be a string or array — function triggers are not supported by yap")
+	elseif cmd_value ~= nil and type(cmd_value) ~= "string" and type(cmd_value) ~= "table" then
+		bad("cmd", "must be a string or array")
+	elseif cmd_value == "" then
+		bad("cmd", "must not be empty")
+	end
+	if type(keys_value) == "function" then
+		bad("keys", "must be a string or array — function triggers are not supported by yap")
+	elseif keys_value ~= nil and type(keys_value) ~= "string" and type(keys_value) ~= "table" then
+		bad("keys", "must be a string or array")
+	elseif keys_value == "" then
+		bad("keys", "must not be empty")
 	end
 
 	if type(spec.event) == "table" then
@@ -597,15 +625,21 @@ local function validate_triggers(spec, idx, spec_id)
 		end
 	end
 
-	for _, field in ipairs(ARRAY_TRIGGER_FIELDS) do
-		local value = spec[field]
-		if type(value) == "table" then
-			for i, item in ipairs(value) do
-				if type(item) ~= "string" then
-					bad(field .. "[" .. i .. "]", "must be a string")
-				elseif item == "" then
-					bad(field .. "[" .. i .. "]", "must not be empty")
-				end
+	if type(ft_value) == "table" then
+		for i, item in ipairs(ft_value) do
+			if type(item) ~= "string" then
+				bad("ft[" .. i .. "]", "must be a string")
+			elseif item == "" then
+				bad("ft[" .. i .. "]", "must not be empty")
+			end
+		end
+	end
+	if type(cmd_value) == "table" then
+		for i, item in ipairs(cmd_value) do
+			if type(item) ~= "string" then
+				bad("cmd[" .. i .. "]", "must be a string")
+			elseif item == "" then
+				bad("cmd[" .. i .. "]", "must not be empty")
 			end
 		end
 	end
@@ -701,11 +735,16 @@ local function validate_spec(spec, idx, warned, notify, warn)
 	if src ~= nil and (type(src) ~= "string" or src == "") then
 		require("yap.internal.diag").spec_at(idx, "[1]/src must be a non-empty string")
 	end
-	for _, f in ipairs(SOURCE_FIELDS) do
-		local value = spec[f]
-		if value ~= nil and (type(value) ~= "string" or value == "") then
-			require("yap.internal.diag").spec_at(idx, f .. " must be a non-empty string")
-		end
+	-- Probed by name instead of iterating SOURCE_FIELDS: this runs once per spec and the common case has none of
+	-- them set, so the loop machinery would be paid for on every spec and used on none.
+	if spec.dir ~= nil and (type(spec.dir) ~= "string" or spec.dir == "") then
+		require("yap.internal.diag").spec_at(idx, "dir must be a non-empty string")
+	end
+	if spec.url ~= nil and (type(spec.url) ~= "string" or spec.url == "") then
+		require("yap.internal.diag").spec_at(idx, "url must be a non-empty string")
+	end
+	if spec.name ~= nil and (type(spec.name) ~= "string" or spec.name == "") then
+		require("yap.internal.diag").spec_at(idx, "name must be a non-empty string")
 	end
 
 	local spec_id = tostring(src or spec.dir or spec.url)
@@ -751,17 +790,18 @@ local function validate_spec(spec, idx, warned, notify, warn)
 	if spec.main ~= nil and (type(spec.main) ~= "string" or spec.main == "") then
 		err("main must be a non-empty string")
 	end
-	for _, field in ipairs(FUNCTION_OR_BOOLEAN_FIELDS) do
-		local value = spec[field]
-		if value ~= nil and type(value) ~= "function" and type(value) ~= "boolean" then
-			err(field .. " must be a function or boolean")
-		end
+	-- lazy.nvim accepts boolean or function for both cond and enabled; lazy and submodules are boolean-only.
+	if spec.cond ~= nil and type(spec.cond) ~= "function" and type(spec.cond) ~= "boolean" then
+		err("cond must be a function or boolean")
 	end
-	for _, field in ipairs(BOOLEAN_FIELDS) do
-		local value = spec[field]
-		if value ~= nil and type(value) ~= "boolean" then
-			err(field .. " must be a boolean")
-		end
+	if spec.enabled ~= nil and type(spec.enabled) ~= "function" and type(spec.enabled) ~= "boolean" then
+		err("enabled must be a function or boolean")
+	end
+	if spec.lazy ~= nil and type(spec.lazy) ~= "boolean" then
+		err("lazy must be a boolean")
+	end
+	if spec.submodules ~= nil and type(spec.submodules) ~= "boolean" then
+		err("submodules must be a boolean")
 	end
 	if spec.after ~= nil then
 		if type(spec.after) ~= "table" then
@@ -828,11 +868,14 @@ local function validate_spec(spec, idx, warned, notify, warn)
 			require("yap.internal.semver").to_semver_range(version, idx, spec_id)
 		end
 	end
-	for _, f in ipairs(VERSION_REF_FIELDS) do
-		local value = spec[f]
-		if value ~= nil and (type(value) ~= "string" or value == "") then
-			err(f .. " must be a non-empty string")
-		end
+	if spec.branch ~= nil and (type(spec.branch) ~= "string" or spec.branch == "") then
+		err("branch must be a non-empty string")
+	end
+	if spec.tag ~= nil and (type(spec.tag) ~= "string" or spec.tag == "") then
+		err("tag must be a non-empty string")
+	end
+	if spec.commit ~= nil and (type(spec.commit) ~= "string" or spec.commit == "") then
+		err("commit must be a non-empty string")
 	end
 
 	validate_triggers(spec, idx, spec_id)
@@ -937,6 +980,8 @@ local function compile(specs, opts)
 			dev_patterns[i] = pattern
 		end
 	end
+	-- When no patterns are configured (the default), the per-spec pattern match below can never fire: skip the call.
+	local dev_may_match = dev_patterns[1] ~= nil
 
 	-- Index top-level names and resolved sources first so dependency expansion
 	-- references them instead of re-registering: `{ "foo/baz", name = "bar" }`
@@ -1178,7 +1223,7 @@ local function compile(specs, opts)
 			dev_src = expand_home(spec.dev)
 		elseif spec.dev_path then
 			dev_src = expand_home(spec.dev_path)
-		elseif spec.dev == nil and dir == nil and matches_dev_pattern(dev_patterns, resolved_src) then
+		elseif dev_may_match and spec.dev == nil and dir == nil and matches_dev_pattern(dev_patterns, resolved_src) then
 			-- A URL substring match acts like `dev = true` (`<dev_root>/<name>`) when the spec neither opts in nor out.
 			-- selene: allow(if_same_then_else)
 			dev_from_root = true
