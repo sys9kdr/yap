@@ -538,6 +538,12 @@ end
 --- Function-shaped triggers are valid in lazy.nvim but rejected here: yap has no runtime evaluation, and normalizing
 --- them to "no trigger" would silently make the plugin eager.
 local function validate_triggers(spec, idx, spec_id)
+	-- A spec with no trigger fields has nothing to validate: every check below is guarded by a non-nil field. Testing the
+	-- four fields directly skips the two iterator loops (six field checks) and the `bad` closure for the trigger-free spec.
+	if spec.event == nil and spec.ft == nil and spec.cmd == nil and spec.keys == nil then
+		return
+	end
+
 	local function bad(field, msg)
 		require("yap.internal.diag").bad(idx, spec_id, field, msg)
 	end

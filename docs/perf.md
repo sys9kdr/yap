@@ -203,6 +203,39 @@ differential fuzz of 111,111 adversarial inputs (every string ≤ 5 chars over
 `/ : \ space . * a` plus `.git` fragments) against the old
 strip→segment→validate pipeline: zero mismatches in name or reason string.
 
+## Measured win: trigger-free specs skip `validate_triggers` entirely
+
+`validate_triggers` unconditionally ran two generic-`for`/`ipairs` walks (four
+field checks over the trigger fields, two over the array-trigger fields) and
+allocated the
+`bad` closure before looking at the spec. Every check it contains is guarded
+by a non-nil field, so
+for a spec where `event`, `ft`, `cmd` and `keys` are all nil the walks cannot
+find anything: the function now returns after four direct field tests. In the
+bench config 11 of the 21 validated entries (all seven inline deps plus three
+trigger-free top-level specs) take that exit, at ≈4µs each while the config is
+still cold-interpreted — LuaJIT has not warmed this single-shot path, so
+iterator machinery and closure allocation are at full interpreter cost.
+
+A/B — same interleaved cold-compile protocol, µs of `compile`:
+
+| batch                        | baseline              | guard                   | delta      |
+|------------------------------|-----------------------|-------------------------|------------|
+| n=31 (guard + pcall removal) | 418.1 med / 356.0 min | 372.5 med / 310.5 min   | **-10.9%** |
+| n=31 (guard + pcall removal) | 437.6 med / 317.8 min | 376.0 med / 308.3 min   | **-14.1%** |
+| n=31 (guard only, shipped)   | 425.7 med / 337.4 min | 383.4 med / 286.8 min   | **-9.9%**  |
+
+Median *and* min win in all three batches. Attribution batches split the two
+changes of the first variant: the guard carries the entire effect; dropping
+the two protective `pcall`s around `resolve_src` (provably redundant — the
+call sites already hold the non-nil source that `resolve_src` requires, and
+`vim.fn.expand` returns unknown `~user` strings unchanged rather than
+throwing) measured +4.1% median against the same baseline, i.e. no win, so it
+was not shipped. At full startup the shipped guard is +0.7% (9.70 → 9.77ms,
+n=21, min 9.14 → 8.88): noise in both directions, kept as a compile-time win
+only. Validation semantics are unchanged (the guard fires exactly when every
+inner check would skip), covered by the existing validator tests.
+
 ## Result: S3 missing install (measured; blocking failure mode)
 
 One lazy package (`cmp-buffer`) deleted from each tree and left deleted for
