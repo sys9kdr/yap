@@ -180,6 +180,8 @@ function M.rev(cwd, ref)
 	return M.ok({ "rev-list", "-1", ref }, { cwd = cwd })
 end
 
+--- Read a small metadata file without a stat: one bounded read is enough for HEAD/refs, and `fstat` only re-checks
+--- the size for a file that filled the first chunk (packed-refs can be larger). Saves one syscall per read.
 ---@param path string
 ---@return string?
 local function read_file(path)
@@ -187,8 +189,14 @@ local function read_file(path)
 	if not fd then
 		return nil
 	end
-	local stat = uv.fs_fstat(fd)
-	local data = stat and uv.fs_read(fd, stat.size, 0)
+	local chunk = 4096
+	local data = uv.fs_read(fd, chunk, 0)
+	if data and #data == chunk then
+		local stat = uv.fs_fstat(fd)
+		if stat and stat.size > chunk then
+			data = uv.fs_read(fd, stat.size, 0)
+		end
+	end
 	uv.fs_close(fd)
 	return data
 end
@@ -220,24 +228,24 @@ end
 --- where a subprocess each costs ~2-3 ms and dominates the operation. Ordinary checkouts store HEAD in `.git/HEAD`
 --- and a branch in a loose ref (or packed-refs, Git's own fallback order); worktrees/submodules use a `.git` file and
 --- fall back to `git rev-parse`. A missing/corrupt ref also falls back so the error stays Git's.
+---
+--- The expected-layout probe is the open itself: a `.git` file makes `.git/HEAD` unreadable (ENOTDIR), which is
+--- exactly when the `git rev-parse` fallback is needed, so a separate `fs_stat(".git")` would only repeat the check.
 ---@param cwd string
 ---@return string
 function M.head(cwd)
 	local dotgit = cwd .. "/.git"
-	local stat = uv.fs_stat(dotgit)
-	if stat and stat.type == "directory" then
-		local head = read_file(dotgit .. "/HEAD")
-		if head then
-			head = head:gsub("%s+$", "")
-			local ref = head:match("^ref:%s*(.+)$")
-			if ref then
-				local sha = read_ref_sha(dotgit, ref)
-				if sha then
-					return sha
-				end
-			elseif head:match("^%x+$") and (#head == 40 or #head == 64) then
-				return head
+	local head = read_file(dotgit .. "/HEAD")
+	if head then
+		head = head:gsub("%s+$", "")
+		local ref = head:match("^ref:%s*(.+)$")
+		if ref then
+			local sha = read_ref_sha(dotgit, ref)
+			if sha then
+				return sha
 			end
+		elseif head:match("^%x+$") and (#head == 40 or #head == 64) then
+			return head
 		end
 	end
 	return M.rev(cwd, "HEAD")
@@ -247,10 +255,6 @@ end
 ---@return string? branch, string? sha
 local function read_origin_head(cwd)
 	local dotgit = cwd .. "/.git"
-	local stat = uv.fs_stat(dotgit)
-	if not (stat and stat.type == "directory") then
-		return nil, nil
-	end
 	local sym = read_file(dotgit .. "/refs/remotes/origin/HEAD")
 	if sym then
 		local ref = sym:gsub("%s+$", ""):match("^ref:%s*(.+)$")
@@ -345,10 +349,12 @@ function M.resolve(entry, cwd, opts)
 	if entry.tag then
 		return M.rev(cwd, entry.tag), entry.tag
 	end
-	if entry.version_range then
-		local tag = M.best_tag(M.tags(cwd), entry.version_range)
+	if entry.version then
+		-- Compiled entries carry the raw range, not a parsed object: only resolution (installer/update) needs it.
+		local range = require("yap.internal.semver").to_semver_range(entry.version, nil, entry.id)
+		local tags = M.tags(cwd)
+		local tag = M.best_tag(tags, range)
 		if not tag then
-			local tags = M.tags(cwd)
 			local available = #tags == 0 and "(none)" or table.concat(tags, ", ")
 			error(
 				("plugin %s: no tag matches version %q; available tags: %s"):format(

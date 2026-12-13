@@ -152,8 +152,7 @@ local function build_plan(compiled, opts)
 	local on_fail = opts.on_fail
 	local registry = compiled.registry
 	local routes = compiled.routes
-	local data_dir = vim.fn.stdpath("data")
-	local pack_dir = opts.pack_dir or (data_dir .. "/site/pack/yap")
+	local pack_dir = opts.pack_dir or (vim.fn.stdpath("data") .. "/site/pack/yap")
 	-- Load state lives in the loader, not in this closure: setup() passes the shared instance so a plan rebuild
 	-- (:Yap reload) keeps sourced plugins sourced; direct build_plan callers get a fresh one per plan.
 	local loader = opts.loader or loader_lib.new()
@@ -336,8 +335,18 @@ local function build_plan(compiled, opts)
 		if entry.dir then
 			return entry.dir
 		end
-		if entry.install_dir and uv.fs_stat(entry.install_dir) then
-			return entry.install_dir
+		-- `annotate()` derives install_dir from pack_kind, so the current kind is the only path worth probing first and
+		-- the other kind is the only fallback: probing both kinds again after a miss re-stat'ed the same path.
+		if entry.install_dir then
+			if uv.fs_stat(entry.install_dir) then
+				return entry.install_dir
+			end
+			if not entry.pkg then
+				return nil
+			end
+			local other = entry.pack_kind == "start" and "opt" or "start"
+			local path = pack_dir .. "/" .. other .. "/" .. entry.pkg
+			return uv.fs_stat(path) and path or nil
 		end
 		if not entry.pkg then
 			return nil
@@ -1192,13 +1201,27 @@ local function build_plan(compiled, opts)
 		end
 
 		-- Eager plugins load by `priority` (higher first, default 50), ties by id; spec order is not preserved.
-		-- Installed `start/` packages with no hooks or opt deps are owned entirely by Neovim's packloadall.
-		local native_start_ready = (vim.v.vim_did_init == 0 and vim.go.loadplugins and not opts.packloadall_ran)
-				and scan_dir_names(pack_dir .. "/start")
-			or nil
+		-- Installed `start/` packages with no hooks or opt deps are owned entirely by Neovim's packloadall. The scan is
+		-- deferred until an eager entry asks for it: an all-lazy config never pays for it, and the answer cannot change
+		-- between the first ask and the eager loop below (same tick, same vim state).
+		local native_start_ready
+		local function native_start_set()
+			if native_start_ready == nil then
+				if vim.v.vim_did_init == 0 and vim.go.loadplugins and not opts.packloadall_ran then
+					native_start_ready = scan_dir_names(pack_dir .. "/start")
+				else
+					native_start_ready = false
+				end
+			end
+			return native_start_ready
+		end
 
 		local function needs_runtime_load(entry, seen)
-			if entry.dir or entry.pack_kind ~= "start" or not native_start_ready or not native_start_ready[entry.pkg] then
+			if entry.dir or entry.pack_kind ~= "start" then
+				return true
+			end
+			local ready = native_start_set()
+			if not ready or not ready[entry.pkg] then
 				return true
 			end
 			if entry.config ~= nil or entry.module ~= nil or on_load ~= nil then

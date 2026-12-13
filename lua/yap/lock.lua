@@ -14,6 +14,22 @@ function M.empty()
 	return { version = 1, plugins = {} }
 end
 
+--- Read a small metadata file without a stat: one bounded read covers it, and only a file that filled the first
+--- chunk pays for an `fstat` + full re-read. Saves one syscall per read on the normal path.
+---@param fd integer
+---@return string?
+local function read_all(fd)
+	local chunk = 4096
+	local data = uv.fs_read(fd, chunk, 0)
+	if data and #data == chunk then
+		local stat = uv.fs_fstat(fd)
+		if stat and stat.size > chunk then
+			data = uv.fs_read(fd, stat.size, 0)
+		end
+	end
+	return data
+end
+
 ---@param path string
 ---@return table
 function M.read(path)
@@ -21,8 +37,7 @@ function M.read(path)
 	if not fd then
 		return M.empty()
 	end
-	local stat = uv.fs_fstat(fd)
-	local raw = stat and uv.fs_read(fd, stat.size, 0)
+	local raw = read_all(fd)
 	uv.fs_close(fd)
 	if not raw or raw == "" then
 		return M.empty()

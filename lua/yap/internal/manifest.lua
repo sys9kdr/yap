@@ -117,6 +117,22 @@ function M.build(pack_dir, broken)
 	return { version = MANIFEST_VERSION, plugins = plugins }
 end
 
+--- Read a small metadata file without a stat: one bounded read covers it, and only a file that filled the first
+--- chunk pays for an `fstat` + full re-read. Saves one syscall per read on the normal path.
+---@param fd integer
+---@return string?
+local function read_all(fd)
+	local chunk = 4096
+	local raw = uv.fs_read(fd, chunk, 0)
+	if raw and #raw == chunk then
+		local stat = uv.fs_fstat(fd)
+		if stat and stat.size > chunk then
+			raw = uv.fs_read(fd, stat.size, 0)
+		end
+	end
+	return raw
+end
+
 ---@param pack_dir string
 ---@return table?
 function M.read(pack_dir)
@@ -124,8 +140,7 @@ function M.read(pack_dir)
 	if not fd then
 		return nil
 	end
-	local stat = uv.fs_fstat(fd)
-	local raw = stat and uv.fs_read(fd, stat.size, 0)
+	local raw = read_all(fd)
 	uv.fs_close(fd)
 	if not raw or raw == "" then
 		return nil

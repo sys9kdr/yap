@@ -136,7 +136,9 @@ test("compile: identity, package kind and routes", function()
 	assert(compiled.registry["forced-opt-dep"].pack_kind == "opt", "lazy=true dep stays opt/")
 	assert(vim.tbl_contains(compiled.routes.cmds.LazyCmd, "lazy"))
 	assert(vim.tbl_contains(compiled.routes.fts.lua, "lazy"))
-	assert(#compiled.order == 5 and compiled.order[1] < compiled.order[2], "order is sorted")
+	-- compile exposes no sorted `order` anymore: only the installer sorts (for lockfile/install order), asserted by
+	-- the lock-determinism test. compile keeps spec insertion order.
+	assert(vim.tbl_count(compiled.registry) == 5, "registry holds every spec")
 end)
 
 test("compile: duplicate identity is rejected", function()

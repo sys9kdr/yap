@@ -9,6 +9,26 @@ local M = {}
 
 local tmp_counter = 0
 
+--- Plugin ids in deterministic sorted order, computed here (and cached per compiled plan) because only the
+--- installer, status and clean consume it — compile must not sort on the startup path.
+local order_cache = setmetatable({}, { __mode = "k" })
+
+---@param compiled table
+---@return string[]
+local function ordered_ids(compiled)
+	local cached = order_cache[compiled]
+	if cached then
+		return cached
+	end
+	local ids = {}
+	for id in pairs(compiled.registry) do
+		ids[#ids + 1] = id
+	end
+	table.sort(ids)
+	order_cache[compiled] = ids
+	return ids
+end
+
 --- Installation follows the same enabled/cond verdicts as loading: an inert plugin is neither fetched nor updated.
 ---@param compiled table
 ---@param id string
@@ -145,11 +165,7 @@ local function prepare(entry, opts, o)
 			-- An unconstrained fresh install takes whatever the default branch points at, so let the clone itself
 			-- materialize that tree. On a blobless clone a separate `checkout` costs a second server conversation
 			-- for the blobs, which this path skips entirely.
-			local plain = not o.locked_rev
-				and not entry.commit
-				and not entry.tag
-				and not entry.version_range
-				and not entry.branch
+			local plain = not o.locked_rev and not entry.commit and not entry.tag and not entry.version and not entry.branch
 			git.clone(entry.src, temp, { worktree = plain })
 			rev, label = git.resolve(entry, temp, { locked_rev = o.locked_rev })
 			if plain then
@@ -276,15 +292,12 @@ local function run_build(entry, temp)
 	return true
 end
 
+--- `.git` can only exist inside the directory, so probing it also answers the former `exists(path)` check.
 ---@param entry table
 ---@param opts table
 ---@return boolean installed
 local function installed_entry(entry, opts)
-	local path = M.install_path(entry, opts)
-	if not exists(path) then
-		return false
-	end
-	return git.is_repo(path)
+	return git.is_repo(M.install_path(entry, opts))
 end
 
 ---@param names? string[]
@@ -310,7 +323,9 @@ function M.sync(compiled, opts)
 	opts = opts or {}
 	local root = pack_dir(opts)
 	local lock = locklib.read(opts.lock_path)
-	local lock_dirty = not exists(opts.lock_path) and next(lock.plugins) ~= nil
+	-- A missing or unreadable lockfile reads as an empty table, so nothing can be pending a write before an entry is
+	-- updated; the former `not exists(lock_path) and ...` could therefore never be true.
+	local lock_dirty = false
 	local manifestlib = require("yap.internal.manifest")
 	local manifest_dirty = not exists(manifestlib.path(root))
 	local registry = compiled.registry
@@ -321,12 +336,13 @@ function M.sync(compiled, opts)
 	local failures = {} ---@type table[]
 
 	local source_changed = {}
-	for _, id in ipairs(compiled.order or {}) do
+	for _, id in ipairs(ordered_ids(compiled)) do
 		local entry = registry[id]
 		if entry and not entry.local_plugin and active(compiled, id) then
 			local path = M.install_path(entry, opts)
+			local path_exists = exists(path)
 			local data = lock.plugins[id]
-			local installed = installed_entry(entry, opts)
+			local installed = path_exists and git.is_repo(path)
 			-- A matching lock entry is the record that this checkout came from this source. Trust it here: probing
 			-- the remote would add a Git subprocess per plugin to every no-op sync, and a checkout whose origin was
 			-- rewritten behind yap's back is what update()'s source-change path handles.
@@ -335,7 +351,7 @@ function M.sync(compiled, opts)
 
 			-- A plugin that changed start/opt placement can be moved without a network round trip. Only when its
 			-- source did not change: a stale checkout of another repository is not a valid install of this spec.
-			if not exists(path) and exists(other) and not changed and git.is_repo(other) then
+			if not path_exists and exists(other) and not changed and git.is_repo(other) then
 				vim.fn.mkdir(vim.fs.dirname(path), "p")
 				local ok, err = uv.fs_rename(other, path)
 				if ok then
@@ -480,7 +496,7 @@ function M.update(compiled, names, opts)
 
 	local candidates = {} ---@type table[]
 	local unchanged = {}
-	for _, id in ipairs(compiled.order or {}) do
+	for _, id in ipairs(ordered_ids(compiled)) do
 		local entry = registry[id]
 		if entry and not entry.local_plugin and active(compiled, id) and (not filter or filter[id]) then
 			if entry.pin and not opts.force_pin then
@@ -759,7 +775,7 @@ function M.status(compiled, opts)
 	local missing, mismatch, unmanaged, errors = {}, {}, {}, {}
 	local wanted = {}
 
-	for _, id in ipairs(compiled.order or {}) do
+	for _, id in ipairs(ordered_ids(compiled)) do
 		local entry = compiled.registry[id]
 		if entry and not entry.local_plugin then
 			wanted[id] = true
@@ -799,14 +815,15 @@ function M.status(compiled, opts)
 			end
 			plugins[#plugins + 1] = info
 		elseif entry then
+			local installed = exists(entry.dir)
 			plugins[#plugins + 1] = {
 				id = id,
 				src = entry.src,
 				dir = entry.dir,
 				lazy = not entry.eager,
 				kind = "local",
-				installed = exists(entry.dir),
-				state = exists(entry.dir) and "local" or "missing",
+				installed = installed,
+				state = installed and "local" or "missing",
 			}
 		end
 	end

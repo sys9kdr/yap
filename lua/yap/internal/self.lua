@@ -52,8 +52,14 @@ local function current_branch(dir)
 	if stat and stat.type == "directory" then
 		local fd = uv.fs_open(dotgit .. "/HEAD", "r", 438)
 		if fd then
-			local stat2 = uv.fs_fstat(fd)
-			local data = stat2 and uv.fs_read(fd, stat2.size, 0)
+			-- Bounded read of a tiny metadata file: `fstat` only when the first chunk fills (see `git.read_file`).
+			local data = uv.fs_read(fd, 4096, 0)
+			if data and #data == 4096 then
+				local stat2 = uv.fs_fstat(fd)
+				if stat2 and stat2.size > 4096 then
+					data = uv.fs_read(fd, stat2.size, 0)
+				end
+			end
 			uv.fs_close(fd)
 			local ref = data and data:gsub("%s+$", ""):match("^ref:%s*refs/heads/(.+)$")
 			if ref then

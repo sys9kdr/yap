@@ -765,17 +765,18 @@ local function validate_spec(spec, idx, warned, notify, warn)
 	if spec.priority ~= nil and type(spec.priority) ~= "number" then
 		err("priority must be a number")
 	end
-	local version_range
 	local version = spec.version
 	if version ~= nil and version ~= false then
 		if type(version) ~= "string" then
 			err("version must be a string (semver range) or false")
 		end
-		-- lazy.nvim precedence is commit > tag > version > branch, so only parse a range that can win. The returned object
-		-- is reused by resolve_version. semver is required lazily: most configs never use it. Local checkouts (`dir`, an
-		-- active dev source) ignore version/refs, so their ranges are validated but never lowered.
+		-- lazy.nvim precedence is commit > tag > version > branch, so only parse a range that can win. The parse result
+		-- stays out of the compiled entry: only the installer resolves versions, and git re-parses the range when it
+		-- resolves a checkout. Parsing here is validation only, so a bad range is still a spec error at startup.
+		-- semver is required lazily: most configs never use it. Local checkouts (`dir`, an active dev source) ignore
+		-- version/refs, so their ranges are validated but never lowered.
 		if spec.commit == nil and spec.tag == nil and spec.dir == nil and not has_dev_source(spec) then
-			version_range = require("yap.internal.semver").to_semver_range(version, idx, spec_id)
+			require("yap.internal.semver").to_semver_range(version, idx, spec_id)
 		end
 	end
 	for _, f in ipairs(VERSION_REF_FIELDS) do
@@ -786,7 +787,6 @@ local function validate_spec(spec, idx, warned, notify, warn)
 	end
 
 	validate_triggers(spec, idx, spec_id)
-	return version_range
 end
 
 -- lazy.nvim's Util.is_list: keys exactly 1..n; empty tables count. This is what makes `{ { "foo/bar" } }` a nested spec
@@ -1001,6 +1001,9 @@ local function compile(specs, opts)
 	end
 
 	local registry = {}
+	-- Registry insertion order (spec order, deterministic). The installer adds the sorted order it needs itself;
+	-- compile does not sort on the startup path for a consumer that never runs there.
+	local ids = {}
 	local routes = {
 		events = {},
 		fts = {},
@@ -1014,7 +1017,7 @@ local function compile(specs, opts)
 	local warned = {}
 
 	for idx, spec in ipairs(expanded) do
-		local version_range = validate_spec(spec, idx, warned, notify_kd, warn)
+		validate_spec(spec, idx, warned, notify_kd, warn)
 
 		local src = spec[1] or spec.src
 		local dir = spec.dir
@@ -1177,7 +1180,6 @@ local function compile(specs, opts)
 			lazy = spec.lazy,
 			has_route = has_route,
 			version = version_spec,
-			version_range = version_range,
 			branch = spec.branch,
 			tag = spec.tag,
 			commit = spec.commit,
@@ -1185,6 +1187,8 @@ local function compile(specs, opts)
 			data = spec.data,
 			pkg = (not is_local) and pkg or nil,
 		}
+
+		ids[#ids + 1] = name
 
 		if is_local and build ~= nil then
 			warn("plugin '" .. name .. "' is a local directory; build is not run by the installer")
@@ -1254,13 +1258,6 @@ local function compile(specs, opts)
 	for _, entry in pairs(registry) do
 		entry.pack_kind = entry.eager and "start" or "opt"
 	end
-	-- Deterministic iteration order for installation, cleanup and status. Registry pairs order is hash-dependent; the
-	-- installer must not let it leak into lockfile or installation order.
-	local order = {}
-	for id in pairs(registry) do
-		order[#order + 1] = id
-	end
-	table.sort(order)
 
 	-- Dependency cycles are a compile-time error, not something to discover when a trigger happens to fire. The load
 	-- path has its own guard (a cycle must never recurse), but by then the user has a running editor and a partial load.
@@ -1295,7 +1292,7 @@ local function compile(specs, opts)
 		stack[#stack] = nil
 		state[id] = 2
 	end
-	for _, id in ipairs(order) do
+	for _, id in ipairs(ids) do
 		visit(id)
 	end
 
@@ -1303,7 +1300,6 @@ local function compile(specs, opts)
 		registry = registry,
 		routes = routes,
 		diagnostics = diagnostics,
-		order = order,
 	}
 end
 
