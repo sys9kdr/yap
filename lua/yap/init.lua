@@ -18,14 +18,12 @@ local plan_lib = require("yap.plan")
 local M = {}
 
 ---@class YapSetupOpts
----@field pack_dir? string Package root; defaults to stdpath('data')/site/pack/yap
----@field lock_path? string Lockfile; defaults to stdpath('config')/yap-lock.json
+---@field pack_dir? string Package root; defaults to stdpath('data')/site/pack/yap. The lockfile lives inside it.
 ---@field confirm? boolean Ask before replacing installations (needs a UI)
 ---@field offline? boolean Never touch the network
 ---@field force? boolean Update even when the resolved revision is unchanged
 ---@field dev_root? string
 ---@field dev? { path?: string, patterns?: string[], fallback?: boolean }
----@field known_differences? boolean
 
 ---@class YapLastSetup
 ---@field specs any
@@ -41,12 +39,6 @@ local last
 ---@return string
 local function resolve_pack_dir(opts)
 	return (opts and opts.pack_dir) or vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap")
-end
-
----@param opts? YapSetupOpts
----@return string
-local function resolve_lock_path(opts)
-	return (opts and opts.lock_path) or vim.fs.joinpath(vim.fn.stdpath("config"), "yap-lock.json")
 end
 
 --- Installer options are a strict subset: runtime/planner configuration (dev probing, diagnostics) is irrelevant to git.
@@ -123,7 +115,9 @@ function M.setup(specs, opts)
 		error("yap.setup: opts must be a table", 3)
 	end
 	local pack_dir = resolve_pack_dir(opts)
-	local lock_path = resolve_lock_path(opts)
+	-- One location for everything yap owns: the lockfile sits in the pack root (Neovim only reads `<root>/start` and
+	-- `<root>/opt` there), so a custom pack_dir moves installations and lock together and no option can desync them.
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
 	local added_packpath = ensure_packpath(pack_dir)
 	-- If user ran `:packloadall` before setup() and setup() added a new packpath, Neovim's load_plugins() will not
 	-- re-run pack_load_all() automatically; let the planner activate start/ packages via `:packadd!` in that case.

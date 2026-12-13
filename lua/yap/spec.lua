@@ -941,7 +941,7 @@ local function flatten_spec(spec, out, label)
 end
 
 ---@param specs YapSpec[]|string|YapSpec
----@param opts? { dev_root?: string, dev?: { path?: string, patterns?: string[], fallback?: boolean }, known_differences?: boolean }
+---@param opts? { dev_root?: string, dev?: { path?: string, patterns?: string[], fallback?: boolean } }
 ---@return YapCompiled
 local function compile(specs, opts)
 	if specs == nil then
@@ -1027,9 +1027,6 @@ local function compile(specs, opts)
 	end
 	local kd_notified = {}
 	local function notify_kd(id, detail, key)
-		if opts and opts.known_differences == false then
-			return
-		end
 		key = key or id
 		if kd_notified[key] then
 			return

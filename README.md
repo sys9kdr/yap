@@ -169,17 +169,16 @@ loaded; a spec removed here is not unloaded.
 ```lua
 require("yap").setup(specs, {
   pack_dir = vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap"),
-  lock_path = vim.fs.joinpath(vim.fn.stdpath("config"), "yap-lock.json"),
   confirm = false,     -- ask before replacing installations (requires a UI)
   offline = false,     -- never touch the network
   force = false,       -- skip update confirmation
   dev = { path = "~/projects", patterns = { "my-org/" }, fallback = false },
-  known_differences = true,
 })
 ```
 
 `pack_dir` is the package root. Its parent layout must be `.../pack/<name>` so that yap can put
-the corresponding `site` directory on `packpath` for `:packadd`.
+the corresponding `site` directory on `packpath` for `:packadd`. The lockfile lives inside the
+package root (`<pack_dir>/yap-lock.json`): installations and lock always sit together.
 
 ## Specifications
 
@@ -247,7 +246,7 @@ be honored (yap always fetches submodules). Other unknown fields are ignored. `c
 
 ## Lockfile
 
-The default lockfile is `stdpath("config")/yap-lock.json`:
+The lockfile is `<pack_dir>/yap-lock.json`:
 
 ```json
 {

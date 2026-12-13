@@ -4,11 +4,6 @@ local M = {}
 
 local uv = vim.uv
 
----@return string
-function M.default_path()
-	return vim.fs.joinpath(vim.fn.stdpath("config"), "yap-lock.json")
-end
-
 ---@return table
 function M.empty()
 	return { version = 1, plugins = {} }

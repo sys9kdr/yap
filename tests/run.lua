@@ -80,10 +80,9 @@ local function make_local_plugin(label, order)
 	return dir
 end
 
-local function setup_opts(pack_dir, lock_path, extra)
+local function setup_opts(pack_dir, extra)
 	return vim.tbl_extend("force", {
 		pack_dir = pack_dir,
-		lock_path = lock_path,
 	}, extra or {})
 end
 
@@ -172,8 +171,8 @@ test("installer: locked install, update, rollback, clean and lock determinism", 
 		{ tag = "v1.1.0", value = "two" },
 	})
 	local pack_dir = vim.fs.joinpath(new_dir("pack-installer"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-installer"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local opts = setup_opts(pack_dir)
 
 	yap.setup({ { url = "file://" .. repo, name = "demo", version = "1.0.0", lazy = true } }, opts)
 	local report = yap.sync()
@@ -242,7 +241,7 @@ end)
 test("install: a Lua build function sees the plugin on 'runtimepath'", function()
 	local repo = make_repo("demo", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-buildfn"), "pack", "yap")
-	local opts = setup_opts(pack_dir, vim.fs.joinpath(new_dir("lock-buildfn"), "yap-lock.json"))
+	local opts = setup_opts(pack_dir)
 
 	yap.setup({
 		{
@@ -276,7 +275,7 @@ test("install: a Lua build function sees the plugin on 'runtimepath'", function(
 				error("boom")
 			end,
 		},
-	}, setup_opts(pack2, vim.fs.joinpath(new_dir("lock-buildfail"), "yap-lock.json")))
+	}, setup_opts(pack2))
 	local failed = yap.sync()
 	assert(#failed.failed == 1 and #failed.installed == 0, vim.inspect(failed))
 	assert(vim.fn.isdirectory(vim.fs.joinpath(pack2, "opt", "demo")) == 0, "a failed build must not swap in")
@@ -286,8 +285,7 @@ test("installer: switching sources reinstalls from the new source", function()
 	local a = make_repo("source-a", { { tag = "v1.0.0", value = "alpha" } })
 	local b = make_repo("source-b", { { tag = "v1.0.0", value = "beta" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-source"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-source"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local opts = setup_opts(pack_dir)
 
 	yap.setup({ { url = "file://" .. a, name = "flip" } }, opts)
 	yap.sync()
@@ -306,8 +304,8 @@ test("installer: start/opt relocation and lockfile-target revert", function()
 		{ tag = "v1.2.0", value = "three" },
 	})
 	local pack_dir = vim.fs.joinpath(new_dir("pack-relocate"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-relocate"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local opts = setup_opts(pack_dir)
 
 	-- Pin the first install so the lockfile records v1.0.0.
 	yap.setup({ { url = "file://" .. repo, name = "demo", version = "1.0.0" } }, opts)
@@ -366,8 +364,7 @@ end)
 test("startup: managed start package sources once via packloadall", function()
 	local repo = make_repo("start-managed", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-start"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-start"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local opts = setup_opts(pack_dir)
 	yap.setup({ { url = "file://" .. repo, name = "demo", lazy = true } }, opts)
 	yap.sync()
 	-- Reload as eager; sync moves opt -> start.
@@ -377,10 +374,9 @@ test("startup: managed start package sources once via packloadall", function()
 
 	run_child(
 		"start-managed",
-		("yap.setup({ { url = 'file://%s', name = 'demo', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q, lock_path = %q })"):format(
+		("yap.setup({ { url = 'file://%s', name = 'demo', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q })"):format(
 			repo,
-			pack_dir,
-			lock_path
+			pack_dir
 		),
 		table.concat({
 			"assert(vim.g.demo_plugin == 1, 'plugin count ' .. tostring(vim.g.demo_plugin))",
@@ -394,18 +390,13 @@ end)
 test("extras: setup() registers no command; yap.extras.setup() registers :Yap once", function()
 	local repo = make_repo("extras", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-extras"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-extras"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local opts = setup_opts(pack_dir)
 	yap.setup({ { url = "file://" .. repo, name = "demo" } }, opts)
 	yap.sync()
 
 	run_child(
 		"extras",
-		("yap.setup({ { url = 'file://%s', name = 'demo' } }, { pack_dir = %q, lock_path = %q })"):format(
-			repo,
-			pack_dir,
-			lock_path
-		),
+		("yap.setup({ { url = 'file://%s', name = 'demo' } }, { pack_dir = %q })"):format(repo, pack_dir),
 		table.concat({
 			"assert(vim.fn.exists(':Yap') == 0, 'setup() must not register :Yap')",
 			"require('yap.extras').setup()",
@@ -420,17 +411,15 @@ end)
 test("startup: event trigger before the plugin phase sources plugin/after once", function()
 	local repo = make_repo("event-managed", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-event"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-event"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local opts = setup_opts(pack_dir)
 	yap.setup({ { url = "file://" .. repo, name = "demo", event = "User YapTrigger", lazy = true } }, opts)
 	yap.sync()
 
 	run_child(
 		"event",
-		("yap.setup({ { url = 'file://%s', name = 'demo', event = 'User YapTrigger', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q, lock_path = %q })\nvim.cmd('doautocmd User YapTrigger')"):format(
+		("yap.setup({ { url = 'file://%s', name = 'demo', event = 'User YapTrigger', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q })\nvim.cmd('doautocmd User YapTrigger')"):format(
 			repo,
-			pack_dir,
-			lock_path
+			pack_dir
 		),
 		table.concat({
 			"assert(vim.g.demo_plugin == 1, 'plugin count ' .. tostring(vim.g.demo_plugin))",
@@ -443,8 +432,7 @@ end)
 test("startup: command typed during startup is replayed at VimEnter", function()
 	local repo = make_repo("startup-cmd", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-startup-cmd"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-startup-cmd"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local opts = setup_opts(pack_dir)
 	yap.setup({ { url = "file://" .. repo, name = "demo", cmd = "YapStartupCmd", lazy = true } }, opts)
 	yap.sync()
 
@@ -464,10 +452,9 @@ test("startup: command typed during startup is replayed at VimEnter", function()
 
 	run_child(
 		"startup-cmd",
-		("yap.setup({ { url = 'file://%s', name = 'demo', cmd = 'YapStartupCmd' } }, { pack_dir = %q, lock_path = %q })\nvim.cmd('YapStartupCmd')"):format(
+		("yap.setup({ { url = 'file://%s', name = 'demo', cmd = 'YapStartupCmd' } }, { pack_dir = %q })\nvim.cmd('YapStartupCmd')"):format(
 			repo,
-			pack_dir,
-			lock_path
+			pack_dir
 		),
 		table.concat({
 			"assert(vim.g.demo_plugin == 1, 'plugin count ' .. tostring(vim.g.demo_plugin))",
@@ -480,8 +467,7 @@ test("startup: command trigger after startup loads dependencies first", function
 	local a = make_repo("dep-a", { { tag = "v1.0.0", value = "one" } })
 	local b = make_repo("dep-b", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-deps"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-deps"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local opts = setup_opts(pack_dir)
 	yap.setup({
 		{ url = "file://" .. a, name = "dep-a", lazy = true },
 		{ url = "file://" .. b, name = "dep-b", cmd = "DepCmd", dependencies = { "dep-a" }, lazy = true },
@@ -500,11 +486,10 @@ test("startup: command trigger after startup loads dependencies first", function
 
 	run_child(
 		"deps",
-		("yap.setup({ { url = 'file://%s', name = 'dep-a', lazy = true }, { url = 'file://%s', name = 'dep-b', cmd = 'DepCmd', dependencies = { 'dep-a' }, lazy = true, config = function() vim.g.dep_config = (vim.g.dep_config or 0) + 1 end } }, { pack_dir = %q, lock_path = %q })"):format(
+		("yap.setup({ { url = 'file://%s', name = 'dep-a', lazy = true }, { url = 'file://%s', name = 'dep-b', cmd = 'DepCmd', dependencies = { 'dep-a' }, lazy = true, config = function() vim.g.dep_config = (vim.g.dep_config or 0) + 1 end } }, { pack_dir = %q })"):format(
 			a,
 			b,
-			pack_dir,
-			lock_path
+			pack_dir
 		),
 		table.concat({
 			"vim.cmd('DepCmd')",
@@ -519,17 +504,15 @@ end)
 test("startup: filetype trigger activates the plugin and replays FileType", function()
 	local repo = make_repo("ft-managed", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-ft"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-ft"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local opts = setup_opts(pack_dir)
 	yap.setup({ { url = "file://" .. repo, name = "demo", ft = "yapft" } }, opts)
 	yap.sync()
 
 	run_child(
 		"ft",
-		("yap.setup({ { url = 'file://%s', name = 'demo', ft = 'yapft', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q, lock_path = %q })"):format(
+		("yap.setup({ { url = 'file://%s', name = 'demo', ft = 'yapft', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q })"):format(
 			repo,
-			pack_dir,
-			lock_path
+			pack_dir
 		),
 		table.concat({
 			"vim.bo.filetype = 'yapft'",
@@ -542,8 +525,7 @@ end)
 test("startup: key trigger loads the plugin once and runs the declared rhs", function()
 	local repo = make_repo("keys-managed", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-keys"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-keys"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local opts = setup_opts(pack_dir)
 	yap.setup({
 		{
 			url = "file://" .. repo,
@@ -567,10 +549,9 @@ test("startup: key trigger loads the plugin once and runs the declared rhs", fun
 	}, "\n")
 	run_child(
 		"keys",
-		("yap.setup({ { url = 'file://%s', name = 'demo', keys = { { '<F6>', rhs = function() vim.g.key_rhs = true end } }, config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q, lock_path = %q })"):format(
+		("yap.setup({ { url = 'file://%s', name = 'demo', keys = { { '<F6>', rhs = function() vim.g.key_rhs = true end } }, config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q })"):format(
 			repo,
-			pack_dir,
-			lock_path
+			pack_dir
 		),
 		key_body
 	)
@@ -611,8 +592,7 @@ end
 test("startup: CLI file FileType after load_plugins() sources plugin/ and after/plugin/ once", function()
 	local repo = make_repo("cli-ft", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-cli-ft"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-cli-ft"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local opts = setup_opts(pack_dir)
 	yap.setup({ { url = "file://" .. repo, name = "demo", ft = "lua" } }, opts)
 	yap.sync()
 
@@ -621,10 +601,9 @@ test("startup: CLI file FileType after load_plugins() sources plugin/ and after/
 	run_child_args(
 		"cli-ft",
 		{ target },
-		("yap.setup({ { url = 'file://%s', name = 'demo', ft = 'lua', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q, lock_path = %q })"):format(
+		("yap.setup({ { url = 'file://%s', name = 'demo', ft = 'lua', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q })"):format(
 			repo,
-			pack_dir,
-			lock_path
+			pack_dir
 		),
 		table.concat({
 			"assert(vim.g.demo_plugin == 1, 'plugin count ' .. tostring(vim.g.demo_plugin))",
@@ -637,18 +616,16 @@ end)
 test("startup: --noplugin trigger sources plugin/ and after/plugin/ once", function()
 	local repo = make_repo("noplugin", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-noplugin"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-noplugin"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local opts = setup_opts(pack_dir)
 	yap.setup({ { url = "file://" .. repo, name = "demo", event = "User YapNoPlugin" } }, opts)
 	yap.sync()
 
 	run_child_args(
 		"noplugin",
 		{ "--noplugin" },
-		("yap.setup({ { url = 'file://%s', name = 'demo', event = 'User YapNoPlugin', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q, lock_path = %q })\nvim.cmd('doautocmd User YapNoPlugin')"):format(
+		("yap.setup({ { url = 'file://%s', name = 'demo', event = 'User YapNoPlugin', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q })\nvim.cmd('doautocmd User YapNoPlugin')"):format(
 			repo,
-			pack_dir,
-			lock_path
+			pack_dir
 		),
 		table.concat({
 			"assert(vim.g.demo_plugin == 1, 'plugin count ' .. tostring(vim.g.demo_plugin))",
@@ -662,8 +639,7 @@ test("startup: trigger inside after/plugin/ phase sources plugin/ and after/plug
 	local starter = make_repo("starter", { { tag = "v1.0.0", value = "s" } })
 	local lazy = make_repo("after-triggered", { { tag = "v1.0.0", value = "l" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-after-phase"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-after-phase"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local opts = setup_opts(pack_dir)
 	yap.setup({
 		{ url = "file://" .. starter, name = "starter" },
 		{ url = "file://" .. lazy, name = "demo", event = "User YapFromAfter" },
@@ -677,11 +653,10 @@ test("startup: trigger inside after/plugin/ phase sources plugin/ and after/plug
 	write(vim.fs.joinpath(pack_dir, "start/starter/after/plugin/demo.lua"), "vim.cmd('doautocmd User YapFromAfter')")
 	run_child(
 		"after-phase",
-		("yap.setup({ { url = 'file://%s', name = 'starter' }, { url = 'file://%s', name = 'demo', event = 'User YapFromAfter', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q, lock_path = %q })"):format(
+		("yap.setup({ { url = 'file://%s', name = 'starter' }, { url = 'file://%s', name = 'demo', event = 'User YapFromAfter', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q })"):format(
 			starter,
 			lazy,
-			pack_dir,
-			lock_path
+			pack_dir
 		),
 		table.concat({
 			"assert(vim.g.starter_plugin == 1, 'starter count ' .. tostring(vim.g.starter_plugin))",
@@ -695,8 +670,7 @@ end)
 test("startup: packloadall before setup() still loads opt/ plugin/ and after/plugin/ once", function()
 	local lazy = make_repo("packload-o", { { tag = "v1.0.0", value = "o" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-packload"), "pack", "yap")
-	local lock_path = vim.fs.joinpath(new_dir("lock-packload"), "yap-lock.json")
-	local opts = setup_opts(pack_dir, lock_path)
+	local opts = setup_opts(pack_dir)
 	yap.setup({
 		{ url = "file://" .. lazy, name = "demo", event = "User YapPackload" },
 	}, opts)
@@ -704,10 +678,9 @@ test("startup: packloadall before setup() still loads opt/ plugin/ and after/plu
 
 	run_child(
 		"packloadall",
-		("vim.cmd('packloadall')\nyap.setup({ { url = 'file://%s', name = 'demo', event = 'User YapPackload', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q, lock_path = %q })\nvim.cmd('doautocmd User YapPackload')"):format(
+		("vim.cmd('packloadall')\nyap.setup({ { url = 'file://%s', name = 'demo', event = 'User YapPackload', config = function() vim.g.demo_config = (vim.g.demo_config or 0) + 1 end } }, { pack_dir = %q })\nvim.cmd('doautocmd User YapPackload')"):format(
 			lazy,
-			pack_dir,
-			lock_path
+			pack_dir
 		),
 		table.concat({
 			"assert(vim.g.demo_plugin == 1, 'demo plugin count ' .. tostring(vim.g.demo_plugin))",
@@ -740,7 +713,9 @@ test("update: self-update fast-forwards a clean default-branch clone only", func
 	end
 
 	local inst = require("yap.installer")
-	local base = { lock_path = vim.fs.joinpath(TMP, "self-lock.json"), pack_dir = new_dir("self-pack"), force = true }
+	local self_pack = new_dir("self-pack")
+	local self_lock = vim.fs.joinpath(self_pack, "yap-lock.json")
+	local base = { pack_dir = self_pack, lock_path = self_lock, force = true }
 	local function run(extra, names)
 		local opts = vim.tbl_extend("force", base, extra or {})
 		return inst.update({ registry = {}, order = {} }, names, opts)
