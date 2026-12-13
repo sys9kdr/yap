@@ -88,17 +88,15 @@ stat/fingerprint the pack dir once, prepend rtp, register autocmds.
 Ordered by expected saving (current yap overhead budget ≈ 1.2ms self cost):
 
 1. **Hot-path cache for the compiled plan (target: compile 0.59 → ≤0.10ms).**
+   *(Implemented in full, then reverted — negative result; see "Negative
+   result: plan snapshot" below for the design and the numbers. The sketch's
+   premise — replay ≈ `load()` + execute ≈ 0.1ms — holds only warm in-process;
+   at startup everything is first-run and the cache cannot dodge the input
+   digest, which costs what compile's own walk costs.)*
    After a successful compile, persist a snapshot (Lua chunk string, so the
-   hot load is `load()` + execute — no JSON decode, no normalization, no
-   dep resolution, no trigger parsing) containing the final `start`/`opt`
-   placement, rtp path list, and trigger descriptors. Invalidate on the
-   combination of: spec-table hash, lock mtime+size, manifest mtime, and one
-   `fs_scandir` fingerprint of `start/`+`opt/` (directory mtime changes on
-   add/remove — catches hand-deleted installs without per-plugin `fs_stat`
-   loops). A stale cache must never load an unverified tree: the scandir
-   fingerprint is the cheap correctness gate; anything unexpected falls back
-   to full compile. This also beats vim.pack structurally — it has no such
-   fast path and re-derives everything each startup.
+   hot load is `load()` + execute) containing the final `start`/`opt`
+   placement, rtp path list, and trigger descriptors, keyed by a spec-table
+   hash plus yap's own revision.
 
 2. **Single-syscall install fingerprint (kill the per-plugin stat loop).**
    *(Attempted and reverted — negative result. Instrumented `setup()` on the
@@ -108,8 +106,8 @@ Ordered by expected saving (current yap overhead budget ≈ 1.2ms self cost):
    trigger time, so swapping stats for one scandir per kind measured as a
    wash: 21-round interleaved A/B gave median 8.39 → 8.12ms but min 7.67 →
    7.69ms, i.e. noise. The change also introduced stale-set edge cases for
-   mid-session installs. Only worth doing as part of the plan snapshot's
-   invalidation gate, not on its own.)*
+   mid-session installs. With the plan snapshot also rejected (negative
+   result below), this is not worth doing at all.)*
    Steady-state verification must be: one `vim.uv.fs_scandir` per of
    `start/`/`opt/` (2 syscalls + names) compared against the cached name
    set, instead of N `fs_stat`/`isdirectory` calls. Per-plugin stat only in
@@ -149,6 +147,55 @@ Ordered by expected saving (current yap overhead budget ≈ 1.2ms self cost):
    dev-loop cost; benchmark harnesses need warmup rounds after any edit).
    vim.pack is runtime Lua and gets the same benefit; report both loader
    on/off if the delta moves.
+
+## Negative result: plan snapshot (implemented, measured, reverted)
+
+The strategy-1 cache was built in full (`internal/snapshot.lua`: a payload
+chunk + key header; live functions re-attached by definition site; dev
+sources, userdata, metatables and cycles refusing the snapshot; every failure
+path falling back to plain compile; atomic tmp+rename writes; hot/cold module
+split so a replay never parses the serializer) and measured honestly in the
+startup regime, where everything is first-run:
+
+| measurement (real 32-spec config, interleaved, fresh processes) | snapshot ON | plain compile |
+|---|---|---|
+| compile-or-replay step incl. cold module requires, µs (n=21) | **837 med / 717 min** | **645 med / 559 min** |
+| `NVIM STARTED`, ms (n=21, vim.loader warm) | **7.75 med / 7.13 min** | **7.55 med / 7.02 min** |
+
+Replay *loses* by ~0.2ms of startup. The cold cost breakdown of a replay —
+walk+digest ~435µs, snapshot-module parse ~190µs, payload read+load+execute
+~140µs, structural revalidation ~170µs — exceeds the ~645µs compile it saves,
+because compile's 645µs already includes the spec-walk interpreter tax that
+the digest unavoidably pays again: hashing every input byte is roughly as
+much first-run work as normalizing every input field. A cache only wins when
+revalidating the key is *sublinear* in the work cached; for a table built by
+arbitrary user Lua, it cannot be. The prototype's 220µs-replay vs 550µs-
+compile was a warm same-process number — warm replay is cheap, but startup
+has no warm.
+
+Kept research: the digest fold rewrite — replacing per-byte FNV-1a/Knuth
+double lanes (21.5 ns/byte cold) with 8-byte-word multiply-add lanes at
+1.3 ns/byte (16x): multiplier < 2^20 so every product stays under 2^53 and
+exactly representable, mod-2^32 wrap folded into `bit.bor(x, 0)` (LuaJIT's
+int32 conversion is modular) instead of `% 2^32` (a C `fmod` call), one
+`s:byte(i, i + 7)` multi-return per 8 bytes. Useful for any future content
+hash; it just cannot rescue the asymmetry above. Would be reconsidered only
+if compile grows an order of magnitude (e.g. manifests checked at startup).
+
+## Negative result: cold-compile micro-optimizations
+
+A follow-up batch (skip `expand_dependencies` and its `"spec [idx]"` label
+when no spec declares `dependencies`; flag-guard the dev-pattern probe; drop
+the per-spec `pcall` around `resolve_src` in the pre-index loop) was
+implemented and A/B'd against the pre-change tree: 62 interleaved fresh-
+process cold-compile rounds on the real config, medians 530.6µs → 539.0µs
+with the sign flipping between median and min — a tie inside the ±15%
+per-process noise. The research-phase estimates (25–60µs per item) were
+shares of an *instrumented* batch and double-counted probe cost: what remains
+in a cold compile after cheap wins is first-run interpretation of early-
+return paths a handful of bytecodes each. Not recoverable at single-µs
+granularity; items folding validation into normalize or deferring
+warning-only paths additionally change the diagnostics contract. Reverted.
 
 ### Explicit non-goals
 
