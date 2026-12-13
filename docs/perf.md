@@ -293,6 +293,14 @@ warning-only paths additionally change the diagnostics contract. Reverted.
 - No LuaJIT bytecode files committed to disk for the cache *by default*
   (version-fragile); `string.dump` output only inside the session, and only
   if the plain Lua-chunk cache proves >0.05ms on its own.
+- No merging of the conditional `VimEnter` autocmds (four at last count, plus
+  one per route family). Measured ceiling: a full config registers 12 autocmds
+  total; `nvim_create_autocmd` costs 3.3µs and per-handler dispatch 0.3µs
+  (isolated probe), so *all* registrations together are ~40µs and the four
+  `VimEnter` ones ~14µs — 35× below the ±0.5ms startup noise floor, and they
+  live in separate augroups (so `:autocmd!`-style clearing per subsystem
+  stays expressible). A shared dispatcher would add Lua indirection to buy
+  back nothing.
 
 ### Expected end state
 
