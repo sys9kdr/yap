@@ -35,48 +35,81 @@ local function normalize_array(v)
 	return {}
 end
 
---- Final run of non-"/"/":" bytes (equivalent to `s:match("([^/:]+)$")`, pinned by tests over adversarial inputs). Byte
---- loop because LuaJIT patterns run interpreted (~7 us/call, which dominated per-spec compile).
----@param s string
----@return string?
-local function last_segment(s)
-	local n = #s
-	if n == 0 or s:byte(n) == 47 or s:byte(n) == 58 then -- "/" or ":"
-		return nil
-	end
-	local i = n
-	while i > 1 do
-		local b = s:byte(i - 1)
-		if b == 47 or b == 58 then -- "/" or ":"
-			break
-		end
-		i = i - 1
-	end
-	return s:sub(i, n)
-end
-
----@param src string
----@return string
-local function strip_src_suffix(src)
-	-- lazy.nvim and vim.pack both strip a trailing "/" then a trailing ".git" before taking the last path segment.
-	local name = src
-	if name:sub(-1) == "/" then
-		name = name:sub(1, -2)
-	end
-	if name:sub(-4) == ".git" then
-		name = name:sub(1, -5)
-	end
-	return name
-end
+-- Byte categories for the fused scan in derive_name: 1 = path separator, 2 = whitespace, 3 = Vim glob metacharacter.
+-- `:` is deliberately absent (`:packadd` globs it harmlessly); `/`, `\`, whitespace 9-13 and `[]{}*?` match the
+-- per-byte check in invalid_pkg_name exactly.
+local BYTE_CLASS = {
+	[9] = 2,
+	[10] = 2,
+	[11] = 2,
+	[12] = 2,
+	[13] = 2,
+	[32] = 2,
+	[42] = 3,
+	[47] = 1,
+	[63] = 3,
+	[91] = 3,
+	[92] = 1,
+	[93] = 3,
+	[123] = 3,
+	[125] = 3,
+}
+local CLASS_REASON = {
+	"must not contain path separators",
+	"must not contain whitespace (`:packadd` cannot address it reliably)",
+	"must not contain Vim glob metacharacters ([]{}*?) because `:packadd` resolves package names as globs",
+}
 
 --- yap keeps the repository's full basename as the plugin identity (`.nvim`/`.lua` included). This makes the
 --- identity, the lockfile key, and the package directory identical, so `:packadd` and the lockfile can never disagree.
 --- Users who want a short id set `name = "..."` explicitly.
+---
+--- One backward pass over `src` does what used to be three walks: the trailing `"/"`/`".git"` trim (lazy.nvim's and
+--- vim.pack's rule, by index so no temporary strings are allocated), the final `:`/`/` boundary search, and the byte
+--- validation of the resulting name. The scan records the lowest offending index — scanning backward, that is the
+--- forward scan's first offender, so the reported reason is unchanged. A name that ends at a boundary character keeps
+--- the whole trimmed string (the legacy `last_segment(name) or name` fallback), so it is validated in full.
 ---@param src string
----@return string
+---@return string name (possibly empty; emptiness is reported through reason)
+---@return string? reason
 local function derive_name(src)
-	local name = strip_src_suffix(src)
-	return last_segment(name) or name
+	if type(src) ~= "string" or src == "" then
+		return "", "must be a non-empty string"
+	end
+	local e = #src
+	if src:byte(e) == 47 then -- "/"
+		e = e - 1
+	end
+	if e >= 4 and src:byte(e - 3) == 46 and src:byte(e - 2) == 103 and src:byte(e - 1) == 105 and src:byte(e) == 116 then
+		e = e - 4 -- trailing ".git"
+	end
+	if e < 1 then
+		return "", "must be a non-empty string"
+	end
+	-- Whole-string mode: `s:match("([^/:]+)$")` returns nil when the trimmed string ends at a boundary, and the old
+	-- fallback then used the whole trimmed string as the name.
+	local whole = src:byte(e) == 47 or src:byte(e) == 58
+	local class = BYTE_CLASS[src:byte(e)]
+	local i = e
+	while i > 1 do
+		local b = src:byte(i - 1)
+		if not whole and (b == 47 or b == 58) then -- "/" or ":"
+			break
+		end
+		local c = BYTE_CLASS[b]
+		if c then
+			class = c -- later iterations sit at lower indices: the last write is the forward scan's first offender
+		end
+		i = i - 1
+	end
+	if e - i <= 1 then -- short enough to be a relative path component
+		local name = src:sub(i, e)
+		if name == "." or name == ".." then
+			return name, "must not be a relative path component"
+		end
+		return name, class and CLASS_REASON[class]
+	end
+	return src:sub(i, e), class and CLASS_REASON[class]
 end
 
 --- Installation directory name. One identity per spec, matching `derive_name`.
@@ -84,8 +117,7 @@ local function pkg_name(src, spec_name)
 	if spec_name then
 		return spec_name
 	end
-	local name = strip_src_suffix(src)
-	return last_segment(name) or name
+	return (derive_name(src))
 end
 
 --- A source is local when it is a filesystem path rather than a Git URI. `dir` is always local.
@@ -119,17 +151,28 @@ local function invalid_pkg_name(name)
 	if name == "." or name == ".." then
 		return "must not be a relative path component"
 	end
-	for i = 1, #name do
-		local b = name:byte(i)
-		if b == 47 or b == 92 then
-			return "must not contain path separators"
-		elseif b == 32 or (b >= 9 and b <= 13) then
-			return "must not contain whitespace (`:packadd` cannot address it reliably)"
-		elseif b == 91 or b == 93 or b == 123 or b == 125 or b == 42 or b == 63 then
-			return "must not contain Vim glob metacharacters ([]{}*?) because `:packadd` resolves package names as globs"
+	local i, n = 1, #name
+	while i <= n do
+		local class = BYTE_CLASS[name:byte(i)]
+		if class then
+			return CLASS_REASON[class]
 		end
+		i = i + 1
 	end
 	return nil
+end
+
+--- Spec identity: explicit `name` wins over derivation from the source. An explicit name is validated as given;
+--- a derived one comes pre-validated from `derive_name`'s single fused scan, so compile never re-walks the bytes.
+---@param name string?
+---@param base_src string
+---@return string name
+---@return string? reason
+local function spec_identity(name, base_src)
+	if name ~= nil then
+		return name, invalid_pkg_name(name)
+	end
+	return derive_name(base_src)
 end
 
 --- Expand a leading "~". Byte test, not `:match("^~")`: LuaJIT patterns run
@@ -895,14 +938,21 @@ local function compile(specs, opts)
 	local spec_names = {}
 	local spec_srcs = {}
 	local cached_name = {}
+	local cached_name_reason = {}
 	local cached_src = {}
 	for _, spec in ipairs(specs) do
 		local raw_src = spec[1] or spec.src
 		local base = raw_src or spec.dir or spec.url
-		local name = spec.name or (base and derive_name(base))
+		local name, name_reason
+		if spec.name ~= nil or base then
+			name, name_reason = spec_identity(spec.name, base)
+		end
 		if name then
 			spec_names[name] = true
 			cached_name[spec] = name
+			if name_reason then
+				cached_name_reason[spec] = name_reason
+			end
 		end
 		if base then
 			local ok, resolved = pcall(resolve_src, raw_src, spec.dir, spec.url)
@@ -964,7 +1014,7 @@ local function compile(specs, opts)
 			-- Same derivation as the compile loop, so dir/url-only inline deps resolve to the id the registry will use.
 			local dep_raw_src = dep_spec[1] or dep_spec.src
 			local dep_base = dep_raw_src or dep_spec.dir or dep_spec.url
-			local dep_name = dep_spec.name or derive_name(dep_base or "")
+			local dep_name, dep_name_reason = spec_identity(dep_spec.name, dep_base or "")
 			local dep_src
 			if dep_base then
 				local ok, resolved = pcall(resolve_src, dep_raw_src, dep_spec.dir, dep_spec.url)
@@ -983,6 +1033,9 @@ local function compile(specs, opts)
 					-- Mark before recursing so a cycle references the in-flight spec instead of recursing forever.
 					expanded_names[dep_name] = true
 					cached_name[dep_spec] = dep_name
+					if dep_name_reason then
+						cached_name_reason[dep_spec] = dep_name_reason
+					end
 					if dep_src then
 						expanded_srcs[dep_src] = dep_name
 						cached_src[dep_spec] = dep_src
@@ -1023,7 +1076,10 @@ local function compile(specs, opts)
 		local dir = spec.dir
 		local url = spec.url
 		local base_src = src or dir or url
-		local name = cached_name[spec] or spec.name or derive_name(base_src)
+		local name, name_reason = cached_name[spec], cached_name_reason[spec]
+		if name == nil then
+			name, name_reason = spec_identity(spec.name, base_src)
+		end
 		local pkg = name
 
 		if registry[name] then
@@ -1143,7 +1199,8 @@ local function compile(specs, opts)
 			end
 		end
 
-		local name_reason = invalid_pkg_name(name)
+		-- `name_reason` comes from spec_identity: explicit names are validated there, derived ones by derive_name's
+		-- fused scan. Re-walking the name here would repeat the byte pass for every spec.
 		if name_reason then
 			error(("spec [%d] (%s): name %q %s"):format(idx, tostring(base_src or name), tostring(name), name_reason), 0)
 		end

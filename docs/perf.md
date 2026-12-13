@@ -7,9 +7,10 @@ its behavior when the shared path *fails*. This document records the benchmark
 plan (single comparison target: `vim.pack`) and the optimization strategy for
 making yap measurably faster than `vim.pack`, not just feature-equivalent.
 
-Status: planning. Numbers below come from an exploratory run of the real
-32-spec config (medians of 13 interleaved `--startuptime` rounds, headless,
-`NVIM STARTED`):
+Status: S1 measured (see "Result: S1 steady-state warm" below). The exploratory
+run of the real 21-spec config below predates that (medians of 13 interleaved
+`--startuptime` rounds, headless, `NVIM STARTED`) and is kept for the columns
+the S1 run does not include:
 
 | column                     | median | note                              |
 |----------------------------|--------|-----------------------------------|
@@ -17,13 +18,13 @@ Status: planning. Numbers below come from an exploratory run of the real
 | yap                        | 9.14ms | 21 installs + 3 dev dirs          |
 | laze (vim.pack + wrapper)  | 9.40ms | implies vim.pack steady ≈ 9.0–9.2 |
 | lazy.nvim                  | 10.63ms| full plugin state, not the target |
-| vim.pack                   | —      | not yet cleanly measured (below)  |
+| vim.pack                   | 17.57ms| eager activation; see S1 result   |
 
 yap's measured share: `require` 0.61ms + spec compile/plan 0.59ms + trigger
 register 0.02ms ≈ 1.2ms; the remainder is the shared plugin cost. The target
 for this doc is that 1.2ms, plus the failure-path story.
 
-## Benchmark plan (vim.pack only — do not run yet)
+## Benchmark plan (vim.pack only)
 
 ### Environments
 
@@ -57,6 +58,7 @@ pre-seeded by copy; no network allowed in any timed round.
 - **S1 steady-state warm** — the headline number. Round-robin interleaved,
   21 rounds each column, report median and min. Report the `--startuptime`
   self-time table for the wrapper file too (the manager's own line item).
+  *Done; see the S1 result section.*
 - **S2 config-changed** — `touch` the init/spec file before each round;
   forces plan recompute on both sides (yap cache invalidation cost vs
   vim.pack's always-recompute).
@@ -147,6 +149,57 @@ Ordered by expected saving (current yap overhead budget ≈ 1.2ms self cost):
    dev-loop cost; benchmark harnesses need warmup rounds after any edit).
    vim.pack is runtime Lua and gets the same benefit; report both loader
    on/off if the delta moves.
+
+## Result: S1 steady-state warm (measured; 21 interleaved rounds)
+
+Environment per the plan above (isolated XDG roots, installs seeded offline by
+copy, no network in timed rounds, `vim.loader` warm, `NVIM STARTED` from
+`--startuptime`, rounds interleaved with alternating order):
+
+| column   | median  | min    | max    | wrapper line (total/self) |
+|----------|---------|--------|--------|---------------------------|
+| yap      | 11.49ms | 10.77  | 13.15  | 2.31ms / 1.26ms           |
+| vim.pack | 17.57ms | 15.99  | 19.38  | 3.95ms / 2.88ms           |
+
+yap is **35% faster end to end** (Δ 6.08ms) and its own startup line is 1.6ms
+smaller. The gap is not either manager's byte-level work: `vim.pack.add()`
+activates every package, so that startup run also sources 28 third-party
+`plugin/*.lua`/`*.vim` files (4.7ms of `--startuptime` self time — diffview
+2.0ms, nvim-cmp 1.1ms, nvim-treesitter 1.1ms), while yap's 19 lazy specs
+source nothing until touched. That is the design difference the scenario
+measures, not an implementation accident: a lazy spec list is not expressible
+in stock vim.pack. Honest reading — lazy activation is worth ~4.5ms on this
+config, and ~1.6ms of yap's advantage is manager code.
+
+## Measured win: fused name derivation + validation scan
+
+`compile` used to derive each spec's identity with three walks over the source
+string (a trailing `"/"`/`".git"` strip allocating two temporaries, a
+last-segment backward scan, then a forward byte-validation scan of the
+result). They are now one backward pass in `derive_name`: it trims suffixes by
+index (no temporaries), records the segment start, and classifies only the
+resulting name's bytes, returning `(name, reason)`. `spec_identity` chooses
+between an explicit `name` (validated whole, as before) and the derived pair,
+so compile never re-walks a name. The byte rules were also duplicated between
+the old `last_segment`/`invalid_pkg_name` pair; both now read one
+`BYTE_CLASS` table, so the two definitions cannot drift apart.
+
+A/B — interleaved fresh-process cold compiles of the real config against a
+pristine HEAD checkout, µs of `compile`:
+
+| batch | baseline               | fused                   | delta      |
+|-------|------------------------|-------------------------|------------|
+| n=31  | 568.1 med / 461.6 min  | 438.2 med / 353.1 min   | **-22.9%** |
+| n=31  | 579.7 med / 433.6 min  | 422.5 med / 340.9 min   | **-27.1%** |
+
+Median *and* min win in both batches — outside the ±15% per-process noise that
+made the earlier micro-batch a tie, because this change removes per-spec
+*allocations* rather than a handful of bytecodes. At full startup the same
+change is -0.8% (10.35 → 10.26ms, n=21): inside noise, so it is kept as a
+compile-time win and not advertised as a startup win. Semantics pinned by a
+differential fuzz of 111,111 adversarial inputs (every string ≤ 5 chars over
+`/ : \ space . * a` plus `.git` fragments) against the old
+strip→segment→validate pipeline: zero mismatches in name or reason string.
 
 ## Negative result: plan snapshot (implemented, measured, reverted)
 
