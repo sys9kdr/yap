@@ -205,19 +205,21 @@ strip→segment→validate pipeline: zero mismatches in name or reason string.
 
 ## Result: S3 missing install (measured; blocking failure mode)
 
-One lazy package (`cmp-buffer`) deleted from each tree before every round,
-restored from a backup copy afterwards, `https_proxy` pointed at a dead port
-for the unreachable-source variant. Controls (install present) measured in the
-same session, because this box drifts ~1.5ms between sessions:
+One lazy package (`cmp-buffer`) deleted from each tree and left deleted for
+the scenario's rounds (a missing install is the scenario, so per-round
+restoration was not needed; the trees were restored from backup copies
+afterwards), `https_proxy` pointed at a dead port for the unreachable-source
+variant. Controls (install present) measured in the same session, because
+this box drifts ~1.5ms between sessions:
 
 | condition                     | yap                    | vim.pack 0.12.6                                    |
 |-------------------------------|------------------------|----------------------------------------------------|
-| control (installed), n=11/3   | 9.98ms med / 9.45 min  | 14.72ms med / 14.45 (n=3)                           |
-| missing, source reachable, n=2| 10.27ms med (n=11)     | **1421ms, 1944ms** (synchronous install at startup) |
-| missing, source unreachable   | 10.27ms med, boots fine| **120,214ms then `E5113: _async.lua:53: timeout`** |
+| control (installed), n=11/3   | 10.16ms med / 9.63 min | 16.45ms med / 14.28 min (n=3)                       |
+| missing, source reachable, n=3| 10.32ms med / 10.05 min| **1421ms, 1944ms** (synchronous install at startup) |
+| missing, source unreachable   | 10.27ms med (n=11), boots fine | **120,214ms then `E5113: _async.lua:53: timeout`** |
 
 yap does not notice at startup: `setup()` performs no filesystem install and
-no network work, so the deleted directory costs +0.3ms (inside noise) and the
+no network work, so the deleted directory costs +0.1ms (inside noise) and the
 missing plugin reports itself at activation (`plugin cmp-buffer is not
 installed; run require('yap').sync() or :Yap sync`) or via `:Yap status`.
 
