@@ -361,6 +361,31 @@ test("startup: local start package sources once, config runs at VimEnter", funct
 	)
 end)
 
+test("startup: init runs inside setup(), before the plugin round and config", function()
+	-- lazy.nvim users disable netrw with `vim.g.loaded_netrw` guards that must land before Neovim's
+	-- startup plugin round sources `runtime/plugin/netrwPlugin.vim`. yap runs `init` synchronously in
+	-- setup(), so a global set there is visible to plugin/ files sourced in that round; `config` runs
+	-- later (VimEnter) and sees it too. Locks both halves of that contract.
+	local dir = new_dir("guard-order")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		"vim.g.seq = (vim.g.seq or '') .. 'p'\nvim.g.guard_at_plugin = tostring(vim.g.guard)\n"
+	)
+	run_child(
+		"guard-order",
+		(table.concat({
+			"yap.setup({ { dir = %q, name = 'guard-order',",
+			"  init = function() vim.g.seq = (vim.g.seq or '') .. 'i'; vim.g.guard = 'set-in-init' end,",
+			"  config = function() vim.g.seq = vim.g.seq .. 'c'; vim.g.guard_at_config = vim.g.guard end } })",
+		}, "\n")):format(dir),
+		table.concat({
+			"assert(vim.g.seq == 'ipc', 'order ' .. tostring(vim.g.seq))",
+			"assert(vim.g.guard_at_plugin == 'set-in-init', 'plugin saw ' .. tostring(vim.g.guard_at_plugin))",
+			"assert(vim.g.guard_at_config == 'set-in-init', 'config saw ' .. tostring(vim.g.guard_at_config))",
+		}, "\n")
+	)
+end)
+
 test("startup: managed start package sources once via packloadall", function()
 	local repo = make_repo("start-managed", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-start"), "pack", "yap")

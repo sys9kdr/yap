@@ -104,8 +104,9 @@ function M.compile(specs, opts)
 end
 
 --- Register plugin specifications and the lazy-loading triggers. Safe during startup: no git, no lockfile writes and no
---- network. Eager `start` packages are only placed on 'runtimepath' here; Neovim sources their files and yap runs the
---- declared `init`/`config` at VimEnter, after those files exist.
+--- network. Eager `start` packages are only placed on 'runtimepath' here; `init` functions run now (synchronously,
+--- before Neovim's plugin phase), Neovim sources the plugin files, and yap runs the declared `config` at VimEnter,
+--- after those files exist.
 ---@param specs any
 ---@param opts? YapSetupOpts
 ---@return table compiled
