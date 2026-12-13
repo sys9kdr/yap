@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (neovim ${{ matrix.nvim }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # README requires Neovim 0.12+; nightly guards the next release.
+        nvim: [stable, nightly]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Neovim ${{ matrix.nvim }}
+        env:
+          NVIM_TAG: ${{ matrix.nvim }}
+        run: |
+          curl -fLsS "https://github.com/neovim/neovim/releases/download/${NVIM_TAG}/nvim-linux-x86_64.tar.gz" \
+            | sudo tar xz -C /opt
+          echo "/opt/nvim-linux-x86_64/bin" >>"$GITHUB_PATH"
+      - run: nvim --version
+      - run: make test
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      # Pinned to the versions used locally: a newer stylua reformatting on
+      # its own schedule would make `make lint` pass here and fail at the
+      # developer's desk (or the reverse).
+      - name: Install stylua 2.6.0
+        run: |
+          curl -fLsS https://github.com/JohnnyMorganz/StyLua/releases/download/v2.6.0/stylua-linux-x86_64.zip -o /tmp/stylua.zip
+          unzip -q /tmp/stylua.zip -d /tmp/stylua
+          sudo install -m755 /tmp/stylua/stylua /usr/local/bin/stylua
+      - name: Install selene 0.32.0
+        run: |
+          curl -fLsS https://github.com/Kampfkarren/selene/releases/download/0.32.0/selene-0.32.0-linux.zip -o /tmp/selene.zip
+          unzip -q /tmp/selene.zip -d /tmp/selene
+          sudo install -m755 /tmp/selene/selene /usr/local/bin/selene
+      - run: make lint
