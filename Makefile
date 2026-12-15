@@ -4,5 +4,5 @@ test:
 	nvim -l tests/run.lua
 
 lint:
-	stylua --check lua tests
-	selene lua tests
+	stylua --check lua after tests
+	selene lua after tests

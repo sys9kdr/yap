@@ -86,7 +86,7 @@ local function setup_opts(pack_dir, extra)
 	}, extra or {})
 end
 
-local function run_child(label, pre, body)
+local function run_child(label, pre, body, argv)
 	local init = vim.fs.joinpath(TMP, label .. "-init.lua")
 	write(
 		init,
@@ -109,7 +109,11 @@ local function run_child(label, pre, body)
 			"end })",
 		}, "\n")
 	)
-	local res = vim.system({ "nvim", "--headless", "-u", init, "-i", "NONE" }, { text = true, timeout = 60000 }):wait()
+	local cmd = { "nvim", "--headless", "-u", init, "-i", "NONE" }
+	if argv then
+		vim.list_extend(cmd, argv)
+	end
+	local res = vim.system(cmd, { text = true, timeout = 60000 }):wait()
 	assert(
 		res.code == 0,
 		("child %s failed (%d)\nstdout:\n%s\nstderr:\n%s"):format(label, res.code or -1, res.stdout or "", res.stderr or "")
@@ -345,17 +349,19 @@ end)
 -- Startup and lazy activation (child Neovim processes)
 ---------------------------------------------------------------------------
 
-test("startup: local start package sources once, config runs at VimEnter", function()
+test("startup: local start package sources once, config sees plugin and after files", function()
 	local dir = make_local_plugin("local-start", "S")
 	run_child(
 		"local-start",
-		("yap.setup({ { dir = %q, name = 'local-start', config = function() vim.g.local_config = (vim.g.local_config or 0) + 1 end } })"):format(
+		("yap.setup({ { dir = %q, name = 'local-start', config = function() vim.g.local_config = (vim.g.local_config or 0) + 1; vim.g.local_config_order = vim.g.order; vim.g.local_config_after = vim.g.local_after end } })"):format(
 			dir
 		),
 		table.concat({
 			"assert(vim.g.order == 'S', 'plugin order ' .. tostring(vim.g.order))",
 			"assert(vim.g.local_after == 1, 'after count ' .. tostring(vim.g.local_after))",
 			"assert(vim.g.local_config == 1, 'config count ' .. tostring(vim.g.local_config))",
+			"assert(vim.g.local_config_order == 'S', 'config ran before plugin/: ' .. tostring(vim.g.local_config_order))",
+			"assert(vim.g.local_config_after == 1, 'config ran before after/plugin/: ' .. tostring(vim.g.local_config_after))",
 			"assert(vim.fn.exists(':LocalCmd') == 2, 'plugin command missing')",
 		}, "\n")
 	)
@@ -365,7 +371,7 @@ test("startup: init runs inside setup(), before the plugin round and config", fu
 	-- lazy.nvim users disable netrw with `vim.g.loaded_netrw` guards that must land before Neovim's
 	-- startup plugin round sources `runtime/plugin/netrwPlugin.vim`. yap runs `init` synchronously in
 	-- setup(), so a global set there is visible to plugin/ files sourced in that round; `config` runs
-	-- later (VimEnter) and sees it too. Locks both halves of that contract.
+	-- after its own plugin/ and after/plugin/ files (load-relative) and sees it too. Locks both halves.
 	local dir = new_dir("guard-order")
 	write(
 		vim.fs.joinpath(dir, "plugin/plugin.lua"),
@@ -382,6 +388,109 @@ test("startup: init runs inside setup(), before the plugin round and config", fu
 			"assert(vim.g.seq == 'ipc', 'order ' .. tostring(vim.g.seq))",
 			"assert(vim.g.guard_at_plugin == 'set-in-init', 'plugin saw ' .. tostring(vim.g.guard_at_plugin))",
 			"assert(vim.g.guard_at_config == 'set-in-init', 'config saw ' .. tostring(vim.g.guard_at_config))",
+		}, "\n")
+	)
+end)
+
+test("startup: eager config runs before the startup buffer is entered", function()
+	local dir = make_local_plugin("config-bufenter", "C")
+	local startup_dir = new_dir("config-bufenter-startup")
+	run_child(
+		"config-bufenter",
+		(table.concat({
+			"yap.setup({ { dir = %q, name = 'config-bufenter',",
+			"  config = function()",
+			"    vim.g.config_did_enter = vim.v.vim_did_enter",
+			"    vim.api.nvim_create_autocmd('BufEnter', { callback = function() vim.g.config_saw_startup_buf = true end })",
+			"  end } })",
+		}, "\n")):format(dir),
+		table.concat({
+			"assert(vim.g.config_did_enter == 0, 'config ran with vim_did_enter already set')",
+			"assert(vim.g.config_saw_startup_buf, 'config ran after the startup buffer was entered')",
+		}, "\n"),
+		{ startup_dir }
+	)
+end)
+
+test("startup: VimEnter finalizer still configures when loadplugins is disabled after setup()", function()
+	-- The after/plugin hook is only sourced while 'loadplugins' is on. If the vimrc turns it off after setup(),
+	-- Neovim never sources native start packages; the VimEnter finalizer still runs config once. That edge is
+	-- documented: config does not run first, the files are simply never sourced. Turning 'loadplugins' off
+	-- before setup() follows the normal plugin -> after/plugin -> config rule (test below).
+	local dir = make_local_plugin("late-noplugin", "N")
+	run_child(
+		"late-noplugin",
+		(table.concat({
+			"yap.setup({ { dir = %q, name = 'late-noplugin',",
+			"  config = function()",
+			"    vim.g.late_config = (vim.g.late_config or 0) + 1",
+			"    vim.g.late_config_at = vim.v.vim_did_enter",
+			"    vim.g.late_config_saw_plugin = vim.g.order",
+			"  end } })",
+			"vim.go.loadplugins = false",
+		}, "\n")):format(dir),
+		table.concat({
+			"assert(vim.g.late_config == 1, 'config count ' .. tostring(vim.g.late_config))",
+			"assert(vim.g.late_config_at == 1, 'config did not run from the VimEnter finalizer')",
+			"assert(vim.g.late_config_saw_plugin == nil, 'native start plugin was sourced with loadplugins off')",
+		}, "\n")
+	)
+end)
+
+test("startup: eager config runs after its own and other plugins' after/plugin scripts", function()
+	-- Load-relative contract: config never runs before its own plugin/ or after/plugin/ files are sourced. At startup
+	-- it lands after the whole native after/plugin pass too ("pac" for this plugin, and the other plugin's scripts
+	-- have already run), while still before the first startup buffer.
+	local dir = new_dir("config-after-order")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.seq = (vim.g.seq or '') .. 'p'\n")
+	write(vim.fs.joinpath(dir, "after/plugin/plugin.lua"), "vim.g.seq = (vim.g.seq or '') .. 'a'\n")
+	local other = new_dir("config-after-other")
+	write(vim.fs.joinpath(other, "plugin/plugin.lua"), "vim.g.other_plugin = 1\n")
+	write(vim.fs.joinpath(other, "after/plugin/plugin.lua"), "vim.g.other_after = (vim.g.other_after or 0) + 1\n")
+	run_child(
+		"config-after-order",
+		(table.concat({
+			"yap.setup({ { dir = %q, name = 'config-after-other' },",
+			"  { dir = %q, name = 'config-after-order', config = function()",
+			"    vim.g.seq = vim.g.seq .. 'c'",
+			"    vim.g.config_saw_other_plugin = vim.g.other_plugin",
+			"    vim.g.config_saw_other_after = vim.g.other_after",
+			"    vim.g.config_did_enter = vim.v.vim_did_enter",
+			"  end } })",
+		}, "\n")):format(other, dir),
+		table.concat({
+			"assert(vim.g.seq == 'pac', 'order ' .. tostring(vim.g.seq))",
+			"assert(vim.g.config_saw_other_plugin == 1, 'other plugin/ missing at config')",
+			"assert(vim.g.config_saw_other_after == 1, 'other after/plugin missing at config')",
+			"assert(vim.g.config_did_enter == 0, 'config ran at VimEnter')",
+		}, "\n")
+	)
+end)
+
+test("startup: loadplugins off before setup keeps config after plugin/ and after/plugin/", function()
+	-- Same load-relative rule when native plugin loading is disabled at setup(): yap activates and sources the
+	-- package inside setup(), then configures it (plugin -> after/plugin -> config), all before VimEnter.
+	local dir = new_dir("noplugins-before")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.seq = (vim.g.seq or '') .. 'p'\n")
+	write(vim.fs.joinpath(dir, "after/plugin/plugin.lua"), "vim.g.seq = (vim.g.seq or '') .. 'a'\n")
+	run_child(
+		"noplugins-before",
+		(table.concat({
+			"vim.go.loadplugins = false",
+			"yap.setup({ { dir = %q, name = 'noplugins-before', config = function()",
+			"  vim.g.seq = vim.g.seq .. 'c'",
+			"  vim.g.config_at_setup = vim.g.seq",
+			"  vim.g.config_did_enter = vim.v.vim_did_enter",
+			"  vim.g.config_count = (vim.g.config_count or 0) + 1",
+			"end } })",
+			"vim.g.seq_after_setup = vim.g.seq",
+		}, "\n")):format(dir),
+		table.concat({
+			"assert(vim.g.seq == 'pac', 'order ' .. tostring(vim.g.seq))",
+			"assert(vim.g.seq_after_setup == 'pac', 'config did not run inside setup(): ' .. tostring(vim.g.seq_after_setup))",
+			"assert(vim.g.config_at_setup == 'pac', 'config saw ' .. tostring(vim.g.config_at_setup))",
+			"assert(vim.g.config_did_enter == 0, 'config ran at VimEnter')",
+			"assert(vim.g.config_count == 1, 'config count ' .. tostring(vim.g.config_count))",
 		}, "\n")
 	)
 end)

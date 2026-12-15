@@ -9,6 +9,11 @@ local installed_preloads = {}
 ---@type table<string, fun(modname: string): any>
 local submodule_triggers = {}
 
+-- The latest plan's after/plugin entry point (see `early_startup_hooks`). Module-level so `after/plugin/yap.lua`, which
+-- Neovim sources without knowing any plan, can reach it through `require("yap.plan").run_startup_hooks()`.
+---@type (fun())?
+local startup_hooks_runner
+
 -- Appended to package.loaders, so it runs only after every other loader missed: requires that resolve stay untouched.
 local function submodule_searcher(modname)
 	local prefix = modname
@@ -421,9 +426,9 @@ local function build_plan(compiled, opts)
 		return type(entry_opts) == "table" and entry_opts or {}
 	end
 
-	-- `partial` runs the hooks but keeps the plugin pending for the finalizer, for a startup require() that needs a
-	-- configured plugin now. Hooks run once; the VimEnter finalizer then only sources and marks it done.
-	-- Former `loaded[id] == "pending_startup"` predicate: sourcing and hooks wait for the VimEnter finalizer.
+	-- `partial` runs the hooks but keeps the plugin pending for the startup finalizer, for a startup require() that needs
+	-- a configured plugin now. Hooks run once; the finalizer then only sources and marks it done.
+	-- Former `loaded[id] == "pending_startup"` predicate: sourcing and hooks wait for the startup finalizer.
 	local function waits_for_finalizer(r)
 		return r ~= nil and r.pending ~= nil and not r.hooks and not r.failed
 	end
@@ -527,7 +532,7 @@ local function build_plan(compiled, opts)
 	end
 
 	-- The preload path's hooks-only entry. A startup require() needs a configured plugin before it returns; sourcing
-	-- stays with the startup phase / VimEnter finalizer, preserving source-exactly-once. Stale `pending_startup`
+	-- stays with the startup phase / startup finalizer, preserving source-exactly-once. Stale `pending_startup`
 	-- state stays in this closure.
 	---@param id string
 	local function partial_hooks(id)
@@ -603,6 +608,21 @@ local function build_plan(compiled, opts)
 				callback = finalize_startup_pending,
 			})
 		end
+	end
+
+	-- The after/plugin round is the last point before the first startup buffer is entered, so deferred `config` hooks
+	-- run there: every startup `plugin/` and `after/plugin/` script is sourced already, and a handler the config
+	-- registers (`BufEnter`, `WinEnter`, ...) still sees the buffer `:edit`/`nvim <file|dir>` is about to open. The
+	-- contract stays load-relative even when the hook never runs: `loadplugins` off before setup() loads and
+	-- configures immediately; when turned off after setup(), native start packages are never sourced and this
+	-- VimEnter finalizer still runs config once. `after/plugin/yap.lua` calls this.
+	local startup_hooks_ran = false
+	local function early_startup_hooks()
+		if startup_hooks_ran or vim.v.vim_did_enter ~= 0 then
+			return
+		end
+		startup_hooks_ran = true
+		finalize_startup_pending()
 	end
 
 	---@param pkg string
@@ -735,8 +755,9 @@ local function build_plan(compiled, opts)
 			r.sourced = true
 		end
 
-		-- Only `before` (init.lua) and `plugin_round` still have Neovim's startup phase(s) ahead; defer hooks to
-		-- VimEnter so config() sees plugin/ and after/plugin/ already sourced.
+		-- Only `before` (init.lua) and `plugin_round` still have Neovim's startup phase(s) ahead; defer hooks to the
+		-- after/plugin hook so config() runs only after the plugin's own files have been sourced (at startup, after
+		-- the whole plugin/ and after/plugin/ pass).
 		if defer_hooks then
 			local source_later = (phase ~= "before") and not sourced_now and force_source_later
 			local after_via_phase = phase == "before" or (phase == "plugin_round" and in_rtp(plugin_dir .. "/after"))
@@ -811,7 +832,7 @@ local function build_plan(compiled, opts)
 				local dep = deps[i]
 				local dep_r = loader.by_id[dep]
 				if dep_r and dep_r.processed and eager_depth > 0 then
-					-- Only queued for VimEnter so far; an eager dependent needs its config first.
+					-- Only queued for the startup hook so far; an eager dependent needs its config first.
 					finalize_pending_tree(dep)
 				end
 				if not (dep_r and dep_r.processed) then
@@ -943,8 +964,10 @@ local function build_plan(compiled, opts)
 		-- own groups: they are registered earlier and must outlive this clear.
 		local routes_group = vim.api.nvim_create_augroup("yap_routes", { clear = true })
 
-		-- Register the VimEnter finalizer before any trigger/user VimEnter autocmds so deferred hooks run first.
+		-- Register the VimEnter finalizer before any trigger/user VimEnter autocmds so deferred hooks run first. When
+		-- the after/plugin hook below gets there first, this one finds nothing left to do.
 		ensure_finalizer()
+		startup_hooks_runner = early_startup_hooks
 
 		local has_lazy = next(event_routes) ~= nil
 			or next(ft_routes) ~= nil
@@ -1301,4 +1324,15 @@ local function build_plan(compiled, opts)
 	end
 end
 
-return { build_plan = build_plan, resolve_verdicts = resolve_verdicts }
+local M = { build_plan = build_plan, resolve_verdicts = resolve_verdicts }
+
+--- Run the plan's deferred startup hooks from Neovim's after/plugin round (called by `after/plugin/yap.lua`).
+--- No-op when no plan is registered yet or when the hooks already ran.
+function M.run_startup_hooks()
+	local run = startup_hooks_runner
+	if run then
+		run()
+	end
+end
+
+return M

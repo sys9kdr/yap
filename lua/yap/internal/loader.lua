@@ -1,6 +1,6 @@
 --- Load-state owner: the single record of what this process has activated and sourced. Load state is never
 --- inferred from 'runtimepath' membership: rtp is writable by anyone, and `:packadd` re-sources a dir that is
---- already in it. Plans keep their VimEnter-deferral queue here. setup() uses the shared instance, so load state
+--- already in it. Plans keep their startup-deferral queue here. setup() uses the shared instance, so load state
 --- survives a `:Yap reload` plan rebuild; callers that build a plan directly get a fresh instance per plan.
 ---@class YapLoadPending
 ---@field entry YapEntry
@@ -17,7 +17,7 @@
 ---@field hooks? boolean -- init/config ran; a config failure still counts as run (warn-only parity)
 ---@field config_failed? boolean -- the last config run threw (warn-only, so hooks still count); cleared by a forced reload
 ---@field failed? boolean -- a require/load error terminated the load (terminal until a forced reload)
----@field pending? YapLoadPending -- startup deferral: sourcing and hooks wait for the VimEnter finalizer
+---@field pending? YapLoadPending -- startup deferral: sourcing and hooks wait for the startup finalizer
 
 ---@class YapLoader
 ---@field by_id table<string, YapLoadRecord>

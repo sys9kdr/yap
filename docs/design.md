@@ -259,6 +259,35 @@ Neovim already provides:
 
 yap should preserve these existing semantics rather than creating another implementation.
 
+### Startup `config` timing
+
+The normal startup contract is load-relative, not phase-based: `init` runs synchronously inside
+`setup()`, before the plugin phase; `config` runs only after the plugin's own `plugin/` and
+`after/plugin/` files have been sourced, and before the first startup buffer is entered. Eager
+`config` callbacks
+run from yap's `after/plugin/yap.lua`, which Neovim sources in the after/plugin round: every
+startup `plugin/` and `after/plugin/` script is loaded by then, and a handler `config` registers
+(`BufEnter`, `WinEnter`, ...) still sees `nvim <file|dir>`'s startup buffer. Guards for runtime
+scripts sourced in the `plugin/` round, such as netrw's, belong in `init`.
+
+This keeps `config` post-load for both eager and lazy specs: a lazy trigger runs `config` after
+`:packadd`, and with `loadplugins` disabled before `setup()` yap loads and configures inside
+`setup()` in the same `plugin/` -> `after/plugin/` -> `config` order. Running eager `config`
+inside `setup()` before `plugin/` (the vim-plug and vim.pack startup path) would make `config`
+pre-load for eager specs and post-load for lazy ones, and break configs that use commands or
+globals defined by `plugin/`. lazy.nvim's per-plugin `plugin/` -> `config` -> `after/plugin/`
+order requires taking over startup sourcing; yap keeps native loading and accepts the later
+placement. Config that must precede `plugin/` files belongs in `init`.
+
+`setup()` appends `<yap>/after` to 'runtimepath' during startup. `after` directories are scanned
+last by the plugin phase, and `:packadd` inserts a package's directories before the first existing
+after entry, so the hook follows the plugins Neovim starts or yap activates during the round. This
+is best-effort, not a hard "last after/plugin" guarantee: a later 'runtimepath' edit or `:packadd`
+after the pass can source more scripts. The VimEnter finalizer is a safety net for startup
+sequences that never source the hook (`loadplugins` disabled after `setup()`, or the directory
+missing from 'runtimepath'). If `loadplugins` is turned off after `setup()`, Neovim never sources
+native start packages; the finalizer still runs their `config` once.
+
 ---
 
 ## 6. Lazy Loading

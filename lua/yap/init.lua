@@ -78,6 +78,27 @@ local function ensure_packpath(pack_dir)
 	return false
 end
 
+--- Deferred startup `config` hooks run from `after/plugin/yap.lua`. In normal startup that lands after the whole
+--- native `plugin/` and `after/plugin/` pass, so `config` is load-relative: never before its own files are sourced,
+--- and still before the first startup buffer. That directory has to be on 'runtimepath'; appending it keeps it at
+--- the end of the after scan (`:packadd` inserts a package's dirs before the first existing after entry). Best-effort:
+--- 'runtimepath' edits or a `:packadd` after the pass can still source later scripts.
+local function ensure_after_plugin_hook()
+	local info = debug.getinfo(1, "S")
+	local source = info and info.source
+	if type(source) ~= "string" or not vim.startswith(source, "@") then
+		return
+	end
+	local root = source:sub(2):match("^(.*)[/\\]lua[/\\]yap[/\\][^/\\]+%.lua$")
+	if not root then
+		return
+	end
+	local after = root .. "/after"
+	if vim.uv.fs_stat(after) and not vim.tbl_contains(vim.opt.rtp:get(), after) then
+		vim.opt.rtp:append(after)
+	end
+end
+
 --- Attach the exact desired install path to every managed entry. The planner needs it for `cond`/`init` plugin views
 --- and for activation; keeping it on the entry avoids recomputing the layout in three modules.
 ---@param compiled table
@@ -105,8 +126,12 @@ end
 
 --- Register plugin specifications and the lazy-loading triggers. Safe during startup: no git, no lockfile writes and no
 --- network. Eager `start` packages are only placed on 'runtimepath' here; `init` functions run now (synchronously,
---- before Neovim's plugin phase), Neovim sources the plugin files, and yap runs the declared `config` at VimEnter,
---- after those files exist.
+--- before Neovim's plugin phase), Neovim sources the plugin files, and yap runs the declared `config` from its own
+--- after/plugin hook: after the plugin's own `plugin/` and `after/plugin/` files, and at startup after the whole native
+--- pass, before the first buffer is entered, so startup handlers registered there still see that buffer. With
+--- `loadplugins` off before `setup()`, eager plugins load and configure immediately in the same order. If it is turned
+--- off after `setup()`, the VimEnter finalizer still runs `config` once even though native start packages are never
+--- sourced.
 ---@param specs any
 ---@param opts? YapSetupOpts
 ---@return table compiled
@@ -120,6 +145,9 @@ function M.setup(specs, opts)
 	-- `<root>/opt` there), so a custom pack_dir moves installations and lock together and no option can desync them.
 	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
 	local added_packpath = ensure_packpath(pack_dir)
+	if vim.v.vim_did_enter == 0 then
+		ensure_after_plugin_hook()
+	end
 	-- If user ran `:packloadall` before setup() and setup() added a new packpath, Neovim's load_plugins() will not
 	-- re-run pack_load_all() automatically; let the planner activate start/ packages via `:packadd!` in that case.
 	local packloadall_ran = added_packpath
