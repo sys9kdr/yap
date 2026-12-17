@@ -452,6 +452,9 @@ A failed operation should leave the previous installation intact.
 ### Git behavior
 
 - Prefer shallow clones when possible.
+- Clone complete repositories and submodules (no partial/promisor clones): lazy fetching
+  makes installs and lockfile restores depend on the remote staying reachable, and a local
+  update clone of a partial checkout can lose its promisor config and unpack no files.
 - Avoid unnecessary network operations.
 - Do not fetch remote state during ordinary startup.
 - Resolve the final revision during synchronization.

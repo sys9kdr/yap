@@ -144,6 +144,9 @@ local function prepare(entry, opts, o)
 	if o.offline and not o.existing then
 		error(("plugin %s is not installed and cannot be installed offline"):format(entry.id), 0)
 	end
+	if o.offline and o.existing and git.is_partial(o.existing) then
+		error(("plugin %s is a partial checkout and cannot be repaired offline"):format(entry.id), 0)
+	end
 	local temp = temp_path(entry, opts)
 	rm(temp)
 	-- Resolve in the existing checkout, not in the clone made from it: a clone whose source HEAD is detached (the
@@ -163,8 +166,7 @@ local function prepare(entry, opts, o)
 			git.clone(entry.src, temp, { existing = o.existing })
 		else
 			-- An unconstrained fresh install takes whatever the default branch points at, so let the clone itself
-			-- materialize that tree. On a blobless clone a separate `checkout` costs a second server conversation
-			-- for the blobs, which this path skips entirely.
+			-- materialize that tree instead of spawning a separate checkout subprocess.
 			local plain = not o.locked_rev and not entry.commit and not entry.tag and not entry.version and not entry.branch
 			git.clone(entry.src, temp, { worktree = plain })
 			rev, label = git.resolve(entry, temp, { locked_rev = o.locked_rev })
@@ -362,10 +364,14 @@ function M.sync(compiled, opts)
 				installed = installed_entry(entry, opts)
 			end
 
+			-- An existing partial/promisor checkout is a legacy install that cannot be locally cloned safely (and
+			-- may already have missing working-tree files); reinstall it as a full clone at its locked revision.
+			local partial = installed and data ~= nil and data.src == entry.src and git.is_partial(path)
+
 			if changed then
 				source_changed[id] = true
 				installs[#installs + 1] = entry
-			elseif not installed then
+			elseif not installed or partial then
 				installs[#installs + 1] = entry
 			else
 				-- Existing install: check lock metadata against HEAD without reinstalling.
@@ -528,6 +534,8 @@ function M.update(compiled, names, opts)
 			local is_installed = installed_entry(entry, opts)
 			local path = M.install_path(entry, opts)
 			local source_switched = is_installed and data.src ~= nil and data.src ~= entry.src
+			-- Legacy partial checkouts are always replaced by a fresh full clone, even at the same revision.
+			local partial = is_installed and git.is_partial(path)
 
 			tasks[i] = function()
 				if missing_lock then
@@ -559,8 +567,14 @@ function M.update(compiled, names, opts)
 					end
 					local old_rev = git.head(path)
 					local new_rev, label = git.resolve(entry, path, { locked_rev = locked })
-					if new_rev == old_rev then
+					if new_rev == old_rev and not partial then
 						return { kind = "unchanged" }
+					end
+					if partial and opts.offline then
+						if new_rev == old_rev then
+							return { kind = "unchanged" }
+						end
+						error(("plugin %s is a partial checkout and needs an online reinstall"):format(id), 0)
 					end
 					local temp = temp_path(entry, opts)
 					rm(temp)

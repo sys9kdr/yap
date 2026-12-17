@@ -112,10 +112,7 @@ function M.ok(args, opts)
 	return res.stdout
 end
 
--- Parsed once: `vim.version.parse` allocates, and these floors are compared on every clone/submodule run.
-local GIT_2_27 = vim.version.parse("2.27")
-local GIT_2_36 = vim.version.parse("2.36")
-
+-- Parsed once: `vim.version.parse` allocates, and the version is compared during update/sync setup.
 ---@return vim.Version
 function M.version()
 	if git_version then
@@ -130,54 +127,6 @@ function M.version()
 		error("Could not parse `git version` output: " .. res.stdout, 0)
 	end
 	return git_version
-end
-
----@param src string
----@param dest string
----@param opts? { existing?: string, worktree?: boolean } When `existing` is set, clone locally from an existing
----checkout (no network). `worktree` checks the default branch out during the clone itself, saving the extra
----server conversation a separate checkout costs on a blobless clone.
-function M.clone(src, dest, opts)
-	opts = opts or {}
-	if opts.existing then
-		-- Local clone with hard-linked objects (Git's default for a same-filesystem source). Unlike `--shared`, the new
-		-- repository keeps its objects after the old checkout is deleted, which the transactional swap requires. The
-		-- origin is retargeted because the temporary directory no longer exists after the swap.
-		M.ok({ "clone", "--quiet", "--no-checkout", opts.existing, dest })
-		M.ok({ "remote", "set-url", "origin", src }, { cwd = dest })
-		return
-	end
-
-	local v = M.version()
-	local cmd = { "clone", "--quiet" }
-	if not opts.worktree then
-		cmd[#cmd + 1] = "--no-checkout"
-	end
-	if vim.startswith(src, "file://") then
-		cmd[#cmd + 1] = "--no-hardlinks"
-	elseif v >= GIT_2_27 then
-		-- Blobless clone: commit/tag metadata is complete (needed for semver resolution), file contents arrive lazily.
-		cmd[#cmd + 1] = "--filter=blob:none"
-	end
-	vim.list_extend(cmd, { "--origin", "origin", src, dest })
-	M.ok(cmd, { cwd = uv.cwd() })
-end
-
----@param cwd string
-function M.fetch(cwd)
-	local cmd = { "fetch", "--quiet", "--tags", "--force", "--prune" }
-	if uv.fs_stat(cwd .. "/.gitmodules") then
-		cmd[#cmd + 1] = "--recurse-submodules=yes"
-	end
-	cmd[#cmd + 1] = "origin"
-	M.ok(cmd, { cwd = cwd })
-end
-
----@param cwd string
----@param ref string
----@return string
-function M.rev(cwd, ref)
-	return M.ok({ "rev-list", "-1", ref }, { cwd = cwd })
 end
 
 --- Read a small metadata file without a stat: one bounded read is enough for HEAD/refs, and `fstat` only re-checks
@@ -199,6 +148,85 @@ local function read_file(path)
 	end
 	uv.fs_close(fd)
 	return data
+end
+
+---@param pack_dir string
+---@return boolean
+local function has_promisor_pack(pack_dir)
+	local handle = uv.fs_scandir(pack_dir)
+	if not handle then
+		return false
+	end
+	while true do
+		local name = uv.fs_scandir_next(handle)
+		if not name then
+			return false
+		end
+		if name:sub(-9) == ".promisor" then
+			return true
+		end
+	end
+end
+
+--- A partial clone can't be used as a local clone source: Git copies its promisor packs but not the promisor
+--- config, so the clone has missing blobs and a checkout can leave an empty tree while still exiting 0. Detect
+--- both the config markers and leftover `.promisor` packs (a checkout corrupted by older yap keeps the packs but
+--- has lost the config), so callers can replace it with a complete clone.
+---@param cwd string
+---@return boolean
+function M.is_partial(cwd)
+	local dotgit = cwd .. "/.git"
+	local config = read_file(dotgit .. "/config")
+	if config and (config:find("promisor%s*=%s*true") or config:find("partialclonefilter")) then
+		return true
+	end
+	return has_promisor_pack(dotgit .. "/objects/pack")
+end
+
+---@param src string
+---@param dest string
+---@param opts? { existing?: string, worktree?: boolean } When `existing` is set, clone locally from an existing
+---checkout (no network) if that checkout is complete. `worktree` checks the default branch out during the clone
+---itself, skipping a separate checkout subprocess.
+function M.clone(src, dest, opts)
+	opts = opts or {}
+	if opts.existing and not M.is_partial(opts.existing) then
+		-- Local clone with hard-linked objects (Git's default for a same-filesystem source). Unlike `--shared`, the new
+		-- repository keeps its objects after the old checkout is deleted, which the transactional swap requires. The
+		-- origin is retargeted because the temporary directory no longer exists after the swap.
+		M.ok({ "clone", "--quiet", "--no-checkout", opts.existing, dest })
+		M.ok({ "remote", "set-url", "origin", src }, { cwd = dest })
+		return
+	end
+
+	-- Full object clone: no partial/promisor filter. Installs, offline updates and lockfile restores must not
+	-- depend on lazy-fetching missing blobs from a remote that may later be offline.
+	local cmd = { "clone", "--quiet" }
+	if not opts.worktree then
+		cmd[#cmd + 1] = "--no-checkout"
+	end
+	if vim.startswith(src, "file://") then
+		cmd[#cmd + 1] = "--no-hardlinks"
+	end
+	vim.list_extend(cmd, { "--origin", "origin", src, dest })
+	M.ok(cmd, { cwd = uv.cwd() })
+end
+
+---@param cwd string
+function M.fetch(cwd)
+	local cmd = { "fetch", "--quiet", "--tags", "--force", "--prune" }
+	if uv.fs_stat(cwd .. "/.gitmodules") then
+		cmd[#cmd + 1] = "--recurse-submodules=yes"
+	end
+	cmd[#cmd + 1] = "origin"
+	M.ok(cmd, { cwd = cwd })
+end
+
+---@param cwd string
+---@param ref string
+---@return string
+function M.rev(cwd, ref)
+	return M.ok({ "rev-list", "-1", ref }, { cwd = cwd })
 end
 
 ---@param dotgit string
@@ -400,16 +428,25 @@ function M.resolve(entry, cwd, opts)
 	return M.head(cwd), "HEAD"
 end
 
+--- A checkout must contain every tracked file at HEAD. Git can exit 0 after failing to unpack missing blobs
+--- (notably a local clone of a partial checkout loses its promisor config); diff catches missing files and
+--- missing objects before a temporary checkout is swapped in or restored.
+---@param cwd string
+function M.verify(cwd)
+	local res = M.run({ "diff", "--quiet", "--no-ext-diff", "--no-textconv", "HEAD", "--" }, { cwd = cwd })
+	if res.code ~= 0 then
+		local detail = res.stderr ~= "" and res.stderr or "working tree does not match HEAD"
+		error(("checkout verification failed: %s"):format(detail), 0)
+	end
+end
+
 --- Submodule init + helptags for a checked-out repository. Also used directly after a clone that already
 --- materialized the working tree.
 ---@param cwd string
 function M.post_checkout(cwd)
+	M.verify(cwd)
 	if uv.fs_stat(cwd .. "/.gitmodules") then
-		local sub = { "submodule", "update", "--init", "--recursive" }
-		if M.version() >= GIT_2_36 then
-			sub[#sub + 1] = "--filter=blob:none"
-		end
-		M.ok(sub, { cwd = cwd })
+		M.ok({ "submodule", "update", "--init", "--recursive" }, { cwd = cwd })
 	end
 	M.helptags(cwd)
 end

@@ -307,6 +307,8 @@ startup because the lock entry stays unfulfilled. That is the difference this
 scenario exists to measure: 20 rounds produced it deterministically, no
 network outage or special timing required. (The 532ms number in the older
 notes was a partial-clone case; the clean unreachable-source case is worse.)
+Current yap clones complete repositories and submodules without partial/promisor
+filters; that historical partial-clone configuration is no longer created.
 
 ## Negative result: plan snapshot (implemented, measured, reverted)
 

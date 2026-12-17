@@ -59,6 +59,9 @@ require("yap").sync()
 The `:Yap sync` command does the same once you have registered the optional command (see
 [Commands](#commands)).
 
+yap clones complete repositories and submodules (no partial/promisor clones), so installation,
+update and lockfile restore do not depend on lazy-fetching missing blobs.
+
 ## Public API
 
 The Lua API is the real interface; `setup()` registers no user commands. Opt in to a `:Yap`
