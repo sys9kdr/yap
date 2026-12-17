@@ -1,6 +1,34 @@
 local loader_lib = require("yap.internal.loader")
 local uv = vim.uv
 
+--- Prepend `path` to 'runtimepath' without materializing the option through `vim.opt.rtp` when it is not present yet
+--- (the startup case); a cold `vim.opt` get/prepend costs tens of microseconds. If already present, fall back to
+--- `vim.opt.rtp:prepend` to keep its move-to-front behavior.
+---@param path string
+local function prepend_rtp(path)
+	local rtp = vim.o.runtimepath
+	if rtp == "" then
+		vim.o.runtimepath = path
+		return
+	end
+	local pos = 1
+	local n = #rtp
+	local plen = #path
+	while pos <= n do
+		local comma = rtp:find(",", pos, true)
+		local stop = comma and comma - 1 or n
+		if stop - pos + 1 == plen and rtp:sub(pos, stop) == path then
+			vim.opt.rtp:prepend(path)
+			return
+		end
+		if not comma then
+			break
+		end
+		pos = comma + 1
+	end
+	vim.o.runtimepath = path .. "," .. rtp
+end
+
 -- Module-level so a rebuilt plan clears the previous plan's preload entries instead of stacking stale trigger closures.
 local installed_preloads = {}
 
@@ -665,11 +693,11 @@ local function build_plan(compiled, opts)
 		if entry.dir then
 			-- Add local dirs by exact path. Never `:packadd`: it resolves by basename across 'packpath', so a stale install
 			-- sharing the name wins and the user's dir is silently skipped.
-			vim.opt.rtp:prepend(entry.dir)
+			prepend_rtp(entry.dir)
 			if phase == "before" or phase == "plugin_round" then
 				local after_dir = entry.dir .. "/after"
 				if uv.fs_stat(after_dir) then
-					vim.opt.rtp:prepend(after_dir)
+					prepend_rtp(after_dir)
 				end
 			end
 			rtp_index = nil

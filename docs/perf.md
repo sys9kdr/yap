@@ -277,6 +277,38 @@ array triggers, bad refs, local dirs, `dev = true`) compiled under baseline
 and variant in separate processes; diagnostics and every scalar entry field
 compared sorted-dump **identical**.
 
+## Measured win: direct option strings on the startup path (2026-12-17)
+
+`setup()` still paid the cold `vim.opt` proxy on every startup: `packpath:get()`/`prepend()`,
+`rtp:get()`/`append()`, and `rtp:prepend()` for a local `dir` package each materialize the
+option's comma-separated list into a Lua table, rebuild it, and round-trip through
+`nvim_get_option_value`/`nvim_set_option_value`. Measured cold in a fresh process after the
+wrapper had already touched `vim.opt.rtp`, those proxy reads/writes cost tens of microseconds
+each (`packpath:prepend` 33µs, `rtp:append` 59-66µs, `rtp:get` 12-13µs), while reading/writing
+the option string directly costs 2-6µs. The always-run path now reads `vim.o.runtimepath` /
+`vim.o.packpath` and checks for an existing entry with a plain comma scan (no `vim.opt` call);
+`vim.opt.rtp:prepend` is kept only as the fallback when a local `dir` is already on
+'runtimepath', so its move-to-front behavior is unchanged. `annotate()` likewise uses direct
+string joining for ordinary `pack_dir` values and keeps `vim.fs.joinpath` as the normalization
+fallback for trailing/duplicate separators.
+
+A/B — interleaved paired fresh-process runs, real config, `vim.loader` warm, `--startuptime`
+(n=31; the host was under external load, so absolute values are higher than the S1 run — the
+paired delta is the signal):
+
+| metric                    | baseline 97e4a18 (med / min) | direct strings (med / min) | paired median Δ |
+|---------------------------|------------------------------|----------------------------|-----------------|
+| `NVIM STARTED`            | 11.96ms / 11.20ms            | 11.81ms / 10.78ms          | **-0.25ms**     |
+| wrapper sourcing total    | 2.60ms / 2.19ms              | 2.26ms / 1.98ms            | **-0.29ms**     |
+| wrapper sourcing self     | 1.41ms / 1.16ms              | 1.07ms / 0.85ms            | **-0.29ms**     |
+
+Instrumented phase attribution (same interleaved protocol, n=21, medians, µs): the segments
+that changed are `ensure_packpath` 32 → 14, `ensure_after_plugin_hook` 113 → 18, `annotate`
+22 → 9, and the plan run (local-dir `prepend_rtp`) 375 → 270; `compile`, verdicts and
+`build_plan` are unchanged within noise (instrumented `setup()` total 940 → 782µs). The
+resulting 'runtimepath' and 'packpath' strings are byte-identical to the old path, and the full
+test suite/lint pass.
+
 ## Result: S3 missing install (measured; blocking failure mode)
 
 One lazy package (`cmp-buffer`) deleted from each tree and left deleted for

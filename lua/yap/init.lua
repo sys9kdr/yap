@@ -59,6 +59,29 @@ local function install_opts(opts, pack_dir, lock_path)
 	}
 end
 
+--- True when `path` is one comma-separated entry of `value`. A plain entry scan avoids materializing the option list
+--- through `vim.opt.*:get()`, whose cold-start overhead is a large share of setup()'s shell.
+---@param value string
+---@param path string
+---@return boolean
+local function option_has(value, path)
+	local n = #value
+	local plen = #path
+	local pos = 1
+	while pos <= n do
+		local comma = value:find(",", pos, true)
+		local stop = comma and comma - 1 or n
+		if stop - pos + 1 == plen and value:sub(pos, stop) == path then
+			return true
+		end
+		if not comma then
+			break
+		end
+		pos = comma + 1
+	end
+	return false
+end
+
 --- A package manager's own pack root must be reachable by `:packadd`, which searches `pack/*/opt/<name>` across
 --- 'packpath'. The default root already sits under stdpath('data')/site, but a custom `pack_dir` does not; add its
 --- `site` directory before the startup package scan. Duplicate-free so a reload cannot grow 'packpath'.
@@ -71,8 +94,9 @@ local function ensure_packpath(pack_dir)
 		-- instead of mutating 'packpath' with a guess.
 		return false
 	end
-	if not vim.tbl_contains(vim.opt.packpath:get(), site) then
-		vim.opt.packpath:prepend(site)
+	local packpath = vim.o.packpath
+	if not option_has(packpath, site) then
+		vim.o.packpath = packpath == "" and site or (site .. "," .. packpath)
 		return true
 	end
 	return false
@@ -94,8 +118,11 @@ local function ensure_after_plugin_hook()
 		return
 	end
 	local after = root .. "/after"
-	if vim.uv.fs_stat(after) and not vim.tbl_contains(vim.opt.rtp:get(), after) then
-		vim.opt.rtp:append(after)
+	if vim.uv.fs_stat(after) then
+		local rtp = vim.o.runtimepath
+		if not option_has(rtp, after) then
+			vim.o.runtimepath = rtp == "" and after or (rtp .. "," .. after)
+		end
 	end
 end
 
@@ -104,6 +131,20 @@ end
 ---@param compiled table
 ---@param pack_dir string
 local function annotate(compiled, pack_dir)
+	-- Fast path: a normal pack_dir has no duplicate or trailing separators, so joining is plain concatenation. The
+	-- fallback keeps vim.fs.joinpath's normalization for unusual custom roots.
+	if #pack_dir > 0 and not pack_dir:find("//", 1, true) and not pack_dir:find("\\", 1, true) then
+		local last_byte = pack_dir:byte(-1)
+		if last_byte ~= 47 then -- "/"
+			local base = pack_dir .. "/"
+			for _, entry in pairs(compiled.registry) do
+				if not entry.local_plugin and entry.pkg then
+					entry.install_dir = base .. entry.pack_kind .. "/" .. entry.pkg
+				end
+			end
+			return
+		end
+	end
 	for _, entry in pairs(compiled.registry) do
 		if not entry.local_plugin and entry.pkg then
 			entry.install_dir = vim.fs.joinpath(pack_dir, entry.pack_kind, entry.pkg)
