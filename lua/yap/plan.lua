@@ -1224,7 +1224,9 @@ local function build_plan(compiled, opts)
 					end
 					if type(rhs) == "string" and (rhs == "" or rhs:lower() == "<nop>") then
 						-- lazy.nvim: an empty rhs / <nop> is a static no-op mapping, not a load trigger.
-						local key_opts = map_opts(group_entry.desc)
+						-- Default desc even for the static map: a nil desc would make
+						-- dispatch.clear match any desc-less map on this lhs.
+						local key_opts = map_opts(group_entry.desc or "yap: load on key")
 						vim.keymap.set(mode, lhs, rhs, key_opts)
 						table.insert(installed_keys, { mode = mode, lhs = lhs, desc = key_opts.desc, buf = buf })
 					else

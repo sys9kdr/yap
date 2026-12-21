@@ -241,6 +241,67 @@ test("compile: glob characters in a name are rejected", function()
 	assert(not ok and tostring(err):find("glob"), tostring(err))
 end)
 
+test("compile: malformed spec shapes are rejected, not silently dropped", function()
+	-- Map-shaped/sparse arrays would be read as empty by ipairs, silently
+	-- making a lazy spec eager (or triggerless); empty dev/module values
+	-- would overwrite src / register a dead route.
+	local bad_specs = {
+		{ { "author/a", dev_path = 42 }, "dev_path must be a non-empty string" },
+		{ { "author/a", dev_path = "" }, "dev_path must be a non-empty string" },
+		{ { "author/a", dev = 42 }, "dev must be a boolean or a path string" },
+		{ { "author/a", module = "" }, "module must not be empty" },
+		{ { "author/a", module = { [1] = "a", [3] = "b" } }, "module must be an array" },
+		{ { "author/a", ft = { lua = true } }, "ft must be an array" },
+		{ { "author/a", cmd = { [2] = "A" } }, "cmd must be an array" },
+		{ { "author/a", event = { pattern = "*.rs" } }, "event must be an array" },
+		{ { "author/a", keys = { lhs = "<F9>" } }, "keys must be an array" },
+		{ { "author/a", keys = { { lhs = "x", ft = { lua = true } } } }, "keys[1].ft must be a string or string[]" },
+		{ { "author/a", keys = { { lhs = "x", mode = { n = true } } } }, "mode must be a string or string[]" },
+		{ { "author/a", after = { b = true } }, "after must be an array" },
+		{ { "author/a", dependencies = { b = true } }, "dependencies must be a string, name array, or spec array" },
+		{ { "author/a", build = { cmd = "make" } }, "build must be a string, function, false" },
+		{ { "author/a", silent = 1 }, "silent must be a boolean" },
+		{ { "author/a", pin = "yes" }, "pin must be a boolean" },
+		{ { [1] = "author/a", [0] = "x", lazy = true }, "must not be sparse" },
+	}
+	for _, case in ipairs(bad_specs) do
+		local ok, err = pcall(yap.compile, { case[1] })
+		assert(not ok and tostring(err):find(case[2], 1, true), ("%s -> %s"):format(case[2], tostring(err)))
+	end
+
+	local ok, err = pcall(yap.compile, { { "author/a", dev = true } }, { dev = { path = "" } })
+	assert(not ok and tostring(err):find("opts.dev.path must be a non-empty string", 1, true), tostring(err))
+	ok, err = pcall(yap.compile, { { "author/a", dev = true } }, { dev_root = {} })
+	assert(not ok and tostring(err):find("opts.dev_root must be a non-empty string", 1, true), tostring(err))
+	ok, err = pcall(yap.compile, { { "author/a" } }, { dev = { patterns = { a = true } } })
+	assert(not ok and tostring(err):find("opts.dev.patterns must be an array of strings", 1, true), tostring(err))
+
+	-- Valid forms stay valid: event map form, empty mode (lazy, no handler),
+	-- optional = false (matches yap; must not warn or suppress a later warning).
+	local compiled = yap.compile({
+		{ "author/a", event = { event = "BufReadPre", pattern = "*.rs" } },
+		{ "author/b", keys = { { lhs = "x", mode = {} } } },
+		{ "author/c", optional = false },
+		{ "author/d", optional = true },
+	})
+	assert(compiled.registry.a.has_route, "event map form still routes")
+	assert(compiled.registry.b.has_route and not compiled.registry.b.eager, "empty mode stays lazy")
+	local optional_warnings = 0
+	for _, diag in ipairs(compiled.diagnostics) do
+		if diag.detail and diag.detail:find("'optional'", 1, true) then
+			optional_warnings = optional_warnings + 1
+			assert(diag.detail:find("author/d", 1, true), diag.detail)
+		end
+	end
+	assert(optional_warnings == 1, "only optional = true warns, exactly once")
+
+	-- Dot-prefixed [1] is a local path, and dev.patterns must not rewrite it.
+	local local_compiled = yap.compile({ { ".hidden/myproj" } }, { dev = { patterns = { "myproj" } } })
+	local entry = local_compiled.registry.myproj
+	assert(entry.local_plugin == true, ".hidden/myproj is local")
+	assert(entry.src == ".hidden/myproj", "dev.patterns does not overwrite a local source: " .. entry.src)
+end)
+
 ---------------------------------------------------------------------------
 -- Installer / lockfile
 ---------------------------------------------------------------------------
