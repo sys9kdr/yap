@@ -157,14 +157,21 @@ end
 function M.write(pack_dir, manifest)
 	local path = M.path(pack_dir)
 	local tmp = path .. ".tmp-" .. tostring(uv.os_getpid())
-	vim.fn.mkdir(pack_dir, "p")
-	local data = vim.json.encode(manifest, { sort_keys = true }) .. "\n"
+	-- Best-effort like the open/rename below: a manifest that cannot be written must not fail the
+	-- sync/update/clean that already completed; runtime falls back to filesystem scans.
+	local ok_mkdir, data = pcall(function()
+		vim.fn.mkdir(pack_dir, "p")
+		return vim.json.encode(manifest, { sort_keys = true }) .. "\n"
+	end)
+	if not ok_mkdir then
+		return
+	end
 	local fd = uv.fs_open(tmp, "w", 438)
 	if not fd then
 		return
 	end
 	local ok = pcall(function()
-		assert(uv.fs_write(fd, data))
+		assert(uv.fs_write(fd, data) == #data, "short write")
 	end)
 	uv.fs_close(fd)
 	if ok then

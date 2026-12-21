@@ -3,12 +3,13 @@
 local M = {}
 
 --- Register the `:Yap` user command. Idempotent.
-function M.register()
+---@param api table? The public `yap` module (resolved at dispatch time if omitted).
+function M.register(api)
 	if vim.fn.exists(":Yap") ~= 0 then
 		return
 	end
 	vim.api.nvim_create_user_command("Yap", function(cmd)
-		require("yap.commands").dispatch(require("yap"), cmd)
+		require("yap.commands").dispatch(api or require("yap"), cmd)
 	end, {
 		nargs = "*",
 		bang = true,
@@ -53,11 +54,27 @@ end
 ---@return string[]
 function M.complete(arglead, cmdline)
 	local args = vim.split(cmdline, "%s+", { trimempty = true })
+	-- Strip command modifiers (`silent Yap re`, `vertical Yap update x`): completion is anchored
+	-- at the Yap token, not at the start of the command line.
+	local at
+	for i, arg in ipairs(args) do
+		if arg == "Yap" or arg == "Yap!" then
+			at = i
+			break
+		end
+	end
+	if not at then
+		return {}
+	end
+	local rest = {}
+	for i = at + 1, #args do
+		rest[#rest + 1] = args[i]
+	end
 	local trailing = cmdline:match("%s$") ~= nil
-	if #args < 2 or (not trailing and #args == 2) then
+	if #rest < 1 or (not trailing and #rest == 1) then
 		return filter_prefix(SUBCOMMANDS, arglead)
 	end
-	if args[2] == "update" then
+	if rest[1] == "update" then
 		return filter_prefix(plugin_ids(), arglead)
 	end
 	return {}
@@ -191,18 +208,6 @@ function M.dispatch(api, cmd)
 	else
 		vim.notify("yap: unknown subcommand '" .. sub .. "'", vim.log.levels.WARN)
 	end
-end
-
----@param api table The public `yap` module (avoid a require cycle at registration time).
-function M.register(api)
-	vim.api.nvim_create_user_command("Yap", function(cmd)
-		M.dispatch(api, cmd)
-	end, {
-		nargs = "*",
-		bang = true,
-		complete = M.complete,
-		desc = "yap: native package manager (status/sync/update/clean/reload)",
-	})
 end
 
 return M

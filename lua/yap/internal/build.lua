@@ -44,8 +44,14 @@ function M.run_sync(build, plugin)
 				return false, tostring(res)
 			end
 			local res2 = res:wait()
-			if res2.code ~= 0 then
-				return false, ("%s (exit %d): %s"):format(item, res2.code or -1, (res2.stderr or ""):gsub("%s+$", ""))
+			if res2.code ~= 0 or (res2.signal or 0) ~= 0 then
+				return false,
+					("%s (exit %d, signal %d): %s"):format(
+						item,
+						res2.code or -1,
+						res2.signal or 0,
+						(res2.stderr or ""):gsub("%s+$", "")
+					)
 			end
 		else
 			return false, ("build item %d has an unsupported type %s"):format(i, type(item))

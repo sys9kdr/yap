@@ -38,7 +38,17 @@ local last
 ---@param opts? YapSetupOpts
 ---@return string
 local function resolve_pack_dir(opts)
-	return (opts and opts.pack_dir) or vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap")
+	local pack_dir = opts and opts.pack_dir
+	if pack_dir == nil then
+		return vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap")
+	end
+	if type(pack_dir) ~= "string" or pack_dir == "" then
+		error("yap.setup: opts.pack_dir must be a non-empty string", 0)
+	end
+	-- A trailing slash would make ensure_packpath/annotate derive the wrong site directory and
+	-- double separators; strip it (keeping a bare root intact).
+	local stripped = pack_dir:gsub("/+$", "")
+	return stripped == "" and pack_dir or stripped
 end
 
 --- Installer options are a strict subset: runtime/planner configuration (dev probing, diagnostics) is irrelevant to git.
@@ -76,14 +86,14 @@ local function option_has(value, path)
 		local stop = comma and comma - 1 or n
 		-- Neovim preserves spaces in a directly assigned option value
 		-- (vim.o.packpath = "a, b"), so trim around each entry.
-		local first, tail = pos, stop
-		while first <= tail and value:sub(first, first) == " " do
+		local first, last = pos, stop
+		while first <= last and value:sub(first, first) == " " do
 			first = first + 1
 		end
-		while tail >= first and value:sub(tail, tail) == " " do
-			tail = tail - 1
+		while last >= first and value:sub(last, last) == " " do
+			last = last - 1
 		end
-		local entry = value:sub(first, tail)
+		local entry = value:sub(first, last)
 		if entry:find("\\", 1, true) then
 			entry = entry:gsub("\\,", ",")
 		end
@@ -280,6 +290,16 @@ end
 ---@param opts? { confirm?: boolean, offline?: boolean, force?: boolean, target?: "lockfile", force_pin?: boolean }
 ---@return table report
 function M.update(names, opts)
+	if names ~= nil and type(names) ~= "table" then
+		error("yap.update: names must be an array of plugin ids (or nil for all)", 0)
+	end
+	if type(names) == "table" and opts ~= nil then
+		for k, name in pairs(names) do
+			if type(k) ~= "number" or type(name) ~= "string" then
+				error("yap.update: pass plugin names as an array and opts as the second argument", 0)
+			end
+		end
+	end
 	if type(names) == "table" and opts == nil then
 		-- update(opts) convenience: a table with string keys is options, a
 		-- pure array is names. An empty table is names = {} (update
@@ -297,6 +317,12 @@ function M.update(names, opts)
 			error("yap.update: pass plugin names as an array and opts as the second argument", 0)
 		elseif has_string then
 			opts, names = names, nil
+		else
+			for _, name in pairs(names) do
+				if type(name) ~= "string" then
+					error("yap.update: names must be an array of plugin ids (or nil for all)", 0)
+				end
+			end
 		end
 	end
 	local state = require_setup("update")
