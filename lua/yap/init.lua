@@ -76,14 +76,14 @@ local function option_has(value, path)
 		local stop = comma and comma - 1 or n
 		-- Neovim preserves spaces in a directly assigned option value
 		-- (vim.o.packpath = "a, b"), so trim around each entry.
-		local first, last = pos, stop
-		while first <= last and value:sub(first, first) == " " do
+		local first, tail = pos, stop
+		while first <= tail and value:sub(first, first) == " " do
 			first = first + 1
 		end
-		while last >= first and value:sub(last, last) == " " do
-			last = last - 1
+		while tail >= first and value:sub(tail, tail) == " " do
+			tail = tail - 1
 		end
-		local entry = value:sub(first, last)
+		local entry = value:sub(first, tail)
 		if entry:find("\\", 1, true) then
 			entry = entry:gsub("\\,", ",")
 		end
