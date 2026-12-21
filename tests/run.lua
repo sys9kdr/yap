@@ -1111,6 +1111,8 @@ test("update: self-update fast-forwards a clean default-branch clone only", func
 	sh({ "git", "commit", "-qm", "one" }, upstream)
 	local clone = vim.fs.joinpath(TMP, "self-checkout")
 	sh({ "git", "clone", "-q", upstream, clone })
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, clone)
+	sh({ "git", "config", "user.name", "yap tests" }, clone)
 
 	local function advance_upstream(msg)
 		write(vim.fs.joinpath(upstream, "lua/yap/init.lua"), ("return { %q }\n"):format(msg))
