@@ -45,6 +45,14 @@ local function pack_dir(opts)
 	return assert(opts.pack_dir, "installer: opts.pack_dir is required")
 end
 
+---@param opts table
+---@return string
+local function lock_path(opts)
+	local path = opts.lock_path
+	assert(type(path) == "string" and path ~= "", "installer: opts.lock_path is required")
+	return path
+end
+
 ---@param entry table
 ---@param opts table
 ---@return string
@@ -324,7 +332,7 @@ end
 function M.sync(compiled, opts)
 	opts = opts or {}
 	local root = pack_dir(opts)
-	local lock = locklib.read(opts.lock_path)
+	local lock = locklib.read(lock_path(opts))
 	-- A missing or unreadable lockfile reads as an empty table, so nothing can be pending a write before an entry is
 	-- updated; the former `not exists(lock_path) and ...` could therefore never be true.
 	local lock_dirty = false
@@ -338,6 +346,7 @@ function M.sync(compiled, opts)
 	local failures = {} ---@type table[]
 
 	local source_changed = {}
+	local partial_existing = {}
 	for _, id in ipairs(ordered_ids(compiled)) do
 		local entry = registry[id]
 		if entry and not entry.local_plugin and active(compiled, id) then
@@ -367,6 +376,9 @@ function M.sync(compiled, opts)
 			-- An existing partial/promisor checkout is a legacy install that cannot be locally cloned safely (and
 			-- may already have missing working-tree files); reinstall it as a full clone at its locked revision.
 			local partial = installed and data ~= nil and data.src == entry.src and git.is_partial(path)
+			if partial then
+				partial_existing[id] = path
+			end
 
 			if changed then
 				source_changed[id] = true
@@ -395,7 +407,12 @@ function M.sync(compiled, opts)
 			local locked_rev = (not source_changed[entry.id] and data.src == entry.src) and data.rev or nil
 			tasks[i] = function()
 				progress(("yap: installing %s"):format(entry.id))
-				local ok, prep = pcall(prepare, entry, opts, { locked_rev = locked_rev })
+				local ok, prep = pcall(
+					prepare,
+					entry,
+					opts,
+					{ locked_rev = locked_rev, offline = opts.offline, existing = partial_existing[entry.id] }
+				)
 				prep_results[i] = { ok = ok, res = prep }
 			end
 		end
@@ -458,7 +475,7 @@ function M.sync(compiled, opts)
 		manifestlib.rebuild(root, broken)
 	end
 	if lock_dirty then
-		locklib.write(opts.lock_path, lock)
+		locklib.write(lock_path(opts), lock)
 	end
 	if #installed > 0 then
 		require("yap.internal.diag").info(("installed %d plugin(s)"):format(#installed))
@@ -480,7 +497,7 @@ function M.update(compiled, names, opts)
 	opts = opts or {}
 	local root = pack_dir(opts)
 	local filter = name_filter(names)
-	local lock = locklib.read(opts.lock_path)
+	local lock = locklib.read(lock_path(opts))
 	local manifestlib = require("yap.internal.manifest")
 	local registry = compiled.registry
 	local selflib = require("yap.internal.self")
@@ -726,7 +743,7 @@ function M.update(compiled, names, opts)
 
 	if dirty then
 		manifestlib.rebuild(root)
-		locklib.write(opts.lock_path, lock)
+		locklib.write(lock_path(opts), lock)
 	elseif not exists(manifestlib.path(root)) then
 		manifestlib.rebuild(root)
 	end
@@ -749,7 +766,7 @@ end
 ---@return table report
 function M.clean(compiled, opts)
 	local root = pack_dir(opts)
-	local lock = locklib.read(opts.lock_path)
+	local lock = locklib.read(lock_path(opts))
 	local wanted = {}
 	for id, entry in pairs(compiled.registry) do
 		if not entry.local_plugin then
@@ -773,7 +790,7 @@ function M.clean(compiled, opts)
 		end
 	end
 	if #removed > 0 then
-		locklib.write(opts.lock_path, lock)
+		locklib.write(lock_path(opts), lock)
 		require("yap.internal.manifest").rebuild(root)
 	end
 	return { removed = removed }
@@ -784,7 +801,7 @@ end
 ---@param opts table
 ---@return table
 function M.status(compiled, opts)
-	local lock = locklib.read(opts.lock_path)
+	local lock = locklib.read(lock_path(opts))
 	local plugins = {}
 	local missing, mismatch, unmanaged, errors = {}, {}, {}, {}
 	local wanted = {}

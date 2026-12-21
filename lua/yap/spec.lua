@@ -46,10 +46,18 @@ local BYTE_CLASS = {
 	[123] = 3,
 	[125] = 3,
 }
+for b = 0, 8 do
+	BYTE_CLASS[b] = 4
+end
+for b = 14, 31 do
+	BYTE_CLASS[b] = 4
+end
+BYTE_CLASS[127] = 4
 local CLASS_REASON = {
 	"must not contain path separators",
 	"must not contain whitespace (`:packadd` cannot address it reliably)",
 	"must not contain Vim glob metacharacters ([]{}*?) because `:packadd` resolves package names as globs",
+	"must not contain control characters",
 }
 
 --- yap keeps the repository's full basename as the plugin identity (`.nvim`/`.lua` included). This makes the
@@ -193,7 +201,14 @@ local function resolve_src(src, dir, url)
 			return vim.fn.expand(src)
 		elseif b1 == 47 or b1 == 46 then -- "/" or "."
 			return src
-		elseif src:sub(1, 8) == "https://" or src:sub(1, 7) == "http://" or src:sub(1, 4) == "git@" then
+		elseif
+			src:sub(1, 8) == "https://"
+			or src:sub(1, 7) == "http://"
+			or src:sub(1, 7) == "file://"
+			or src:sub(1, 6) == "ssh://"
+			or src:sub(1, 6) == "git://"
+			or src:sub(1, 4) == "git@"
+		then
 			return src
 		end
 		return "https://github.com/" .. src
@@ -299,7 +314,11 @@ local function add_to_route(route_map, keys, plugin_id)
 		if not route_map[key] then
 			route_map[key] = {}
 		end
-		table.insert(route_map[key], plugin_id)
+		-- Same dedup as key routes: a plugin declaring a trigger twice
+		-- still appears (and loads) once.
+		if not contains(route_map[key], plugin_id) then
+			table.insert(route_map[key], plugin_id)
+		end
 	end
 end
 
@@ -324,13 +343,23 @@ local function add_to_event_route(route_map, events, plugin_id)
 			variant = { pattern = ev.pattern, ids = {} }
 			table.insert(variants, variant)
 		end
-		table.insert(variant.ids, plugin_id)
+		if not contains(variant.ids, plugin_id) then
+			table.insert(variant.ids, plugin_id)
+		end
 	end
 end
 
 --- Variant identity for `ft`: an ft set as one comparable string ("" = global).
 local function ft_id(value)
-	return value and table.concat(value, "\0") or ""
+	if not value then
+		return ""
+	end
+	-- Length-prefixed: a plain "\0" join collides ({ "a\0b" } vs { "a", "b" }).
+	local parts = {}
+	for i = 1, #value do
+		parts[i] = #value[i] .. ":" .. value[i]
+	end
+	return table.concat(parts, "\0")
 end
 
 --- One variant per (lhs, mode); a `mode` array expands in declaration order. Each variant is an independent trigger
@@ -961,7 +990,8 @@ end
 ---@param spec any
 ---@param out YapSpec[]
 ---@param label string
-local function flatten_spec(spec, out, label)
+---@param seen? table<table, boolean> Lists on the current recursion stack (cycle guard)
+local function flatten_spec(spec, out, label, seen)
 	if type(spec) == "string" then
 		table.insert(out, { spec })
 		return
@@ -971,9 +1001,15 @@ local function flatten_spec(spec, out, label)
 	end
 
 	if is_list(spec) then
-		for i = 1, #spec do
-			flatten_spec(spec[i], out, label .. "[" .. i .. "]")
+		seen = seen or {}
+		if seen[spec] then
+			error("compile: " .. label .. " contains a cyclic spec list", 0)
 		end
+		seen[spec] = true
+		for i = 1, #spec do
+			flatten_spec(spec[i], out, label .. "[" .. i .. "]", seen)
+		end
+		seen[spec] = nil
 		return
 	end
 	-- Not a dense 1..n layout (e.g. { [1] = "foo", [3] = "bar" }): ipairs
@@ -1091,11 +1127,22 @@ local function compile(specs, opts)
 	-- Diagnostics are data: compile never notifies. Known-difference messages are deduped per compile (issue #12); the
 	-- shell flushes the list after compile returns.
 	local diagnostics = {}
+	-- `silent = true` suppresses this plugin's warnings (README). Set for
+	-- the duration of each spec's validation/registration below; a silent
+	-- spec must not consume a known-difference dedup slot either, or it
+	-- would suppress a later non-silent spec's warning.
+	local current_silent = false
 	local function warn(message)
+		if current_silent then
+			return
+		end
 		diagnostics[#diagnostics + 1] = { message = message }
 	end
 	local kd_notified = {}
 	local function notify_kd(id, detail, key)
+		if current_silent then
+			return
+		end
 		key = key or id
 		if kd_notified[key] then
 			return
@@ -1187,7 +1234,9 @@ local function compile(specs, opts)
 	local warned = {}
 
 	for idx, spec in ipairs(expanded) do
-		validate_spec(spec, idx, warned, notify_kd, warn)
+		current_silent = spec.silent == true
+		-- A silent spec gets a throwaway dedup table (see current_silent).
+		validate_spec(spec, idx, current_silent and {} or warned, notify_kd, warn)
 
 		local src = spec[1] or spec.src
 		local dir = spec.dir
@@ -1389,11 +1438,12 @@ local function compile(specs, opts)
 		if modname then
 			add_to_route(routes.modules, type(modname) == "table" and modname or { modname }, name)
 		end
+		current_silent = false
 	end
 
 	for id, entry in pairs(registry) do
 		for _, dep_id in ipairs(entry.after or {}) do
-			if not registry[dep_id] then
+			if not registry[dep_id] and not entry.silent then
 				warn("plugin '" .. id .. "' has after dependency on '" .. dep_id .. "' which does not exist")
 			end
 		end
