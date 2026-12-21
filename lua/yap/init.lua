@@ -66,12 +66,28 @@ end
 ---@return boolean
 local function option_has(value, path)
 	local n = #value
-	local plen = #path
 	local pos = 1
 	while pos <= n do
+		-- An escaped comma is part of the entry, not a separator.
 		local comma = value:find(",", pos, true)
+		while comma and comma > pos and value:sub(comma - 1, comma - 1) == "\\" do
+			comma = value:find(",", comma + 1, true)
+		end
 		local stop = comma and comma - 1 or n
-		if stop - pos + 1 == plen and value:sub(pos, stop) == path then
+		-- Neovim preserves spaces in a directly assigned option value
+		-- (vim.o.packpath = "a, b"), so trim around each entry.
+		local first, last = pos, stop
+		while first <= last and value:sub(first, first) == " " do
+			first = first + 1
+		end
+		while last >= first and value:sub(last, last) == " " do
+			last = last - 1
+		end
+		local entry = value:sub(first, last)
+		if entry:find("\\", 1, true) then
+			entry = entry:gsub("\\,", ",")
+		end
+		if entry == path then
 			return true
 		end
 		if not comma then
@@ -179,7 +195,10 @@ end
 function M.setup(specs, opts)
 	opts = opts or {}
 	if type(opts) ~= "table" then
-		error("yap.setup: opts must be a table", 3)
+		-- Level 2: the direct caller. (Via M.reload this points inside
+		-- reload, but setup() is the public entry and reload passes a
+		-- table it already holds, so the direct call is the one to blame.)
+		error("yap.setup: opts must be a table", 2)
 	end
 	local pack_dir = resolve_pack_dir(opts)
 	-- One location for everything yap owns: the lockfile sits in the pack root (Neovim only reads `<root>/start` and
@@ -262,8 +281,21 @@ end
 ---@return table report
 function M.update(names, opts)
 	if type(names) == "table" and opts == nil then
-		-- update(opts) convenience: a table without an array part is options.
-		if #names == 0 then
+		-- update(opts) convenience: a table with string keys is options, a
+		-- pure array is names. An empty table is names = {} (update
+		-- nothing): update({}) as opts would mean update-everything, the
+		-- dangerous reading of an ambiguous call.
+		local has_string, has_array = false, false
+		for k in pairs(names) do
+			if type(k) == "string" then
+				has_string = true
+			else
+				has_array = true
+			end
+		end
+		if has_string and has_array then
+			error("yap.update: pass plugin names as an array and opts as the second argument", 0)
+		elseif has_string then
 			opts, names = names, nil
 		end
 	end
