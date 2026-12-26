@@ -1,5 +1,6 @@
 --- Optional `:Yap` command. The Lua API is the real interface (design.md); this is a thin, discoverable shell around it.
---- Nothing registers the command implicitly; call `require("yap.extras").setup()`, which runs `M.register()` below.
+--- Nothing registers the command implicitly; call `require("yap.extras").setup()` (default `use_command = true`),
+--- which runs `M.register()` below.
 local M = {}
 
 local SUBCOMMANDS = { "status", "sync", "update", "clean", "reload" }

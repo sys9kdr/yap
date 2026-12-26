@@ -327,7 +327,7 @@ this box drifts ~1.5ms between sessions:
 yap does not notice at startup: `setup()` performs no filesystem install and
 no network work, so the deleted directory costs +0.1ms (inside noise) and the
 missing plugin reports itself at activation (`plugin cmp-buffer is not
-installed; run require('yap').sync() or :Yap sync`) or via `:Yap status`.
+installed; run require('yap').sync()`) or via `:Yap status`.
 
 `vim.pack.add()` goes the other way. Its call chain is
 `add → lock_read → lock_sync → install_list → run_list → async_join_run_wait`:

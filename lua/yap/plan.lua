@@ -1373,9 +1373,7 @@ local function build_plan(compiled, opts)
 			local st = uv.fs_stat(entry.dir)
 			if not st or st.type ~= "directory" then
 				if not entry.silent then
-					require("yap.internal.diag").warn(
-						("plugin %s is not installed; run require('yap').sync() or :Yap sync"):format(id)
-					)
+					require("yap.internal.diag").warn(("plugin %s is not installed; run require('yap').sync()"):format(id))
 				end
 				r.failed = true
 				return false
@@ -1512,11 +1510,9 @@ local function build_plan(compiled, opts)
 		r.activated = plugin_dir ~= nil
 
 		if not plugin_dir then
-			-- Not installed. setup() deliberately does no network work; `:Yap sync` is the explicit install step.
+			-- Not installed. setup() deliberately does no network work; `require('yap').sync()` is the explicit install step.
 			if not entry.silent then
-				require("yap.internal.diag").warn(
-					("plugin %s is not installed; run require('yap').sync() or :Yap sync"):format(id)
-				)
+				require("yap.internal.diag").warn(("plugin %s is not installed; run require('yap').sync()"):format(id))
 			end
 			r.failed = true
 			return false

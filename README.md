@@ -26,8 +26,8 @@ git clone https://github.com/<you>/yap \
   "${XDG_DATA_HOME:-$HOME/.local/share}/nvim/site/pack/yap/start/yap"
 ```
 
-That layout makes yap itself an ordinary git checkout, so `:Yap update` fast-forwards yap along
-with your plugins whenever its tree is clean and on the default branch (opt out with
+That layout makes yap itself an ordinary git checkout, so `require("yap").update()` fast-forwards
+yap along with your plugins whenever its tree is clean and on the default branch (opt out with
 `self = false`). Other states — dirty, off-branch, diverged — are reported and skipped.
 
 Then call `setup()` from `init.lua`:
@@ -45,7 +45,7 @@ require("yap").setup({
   },
 })
 
--- Optional: the :Yap user command
+-- Optional: register the :Yap user command (extras features default to true)
 require("yap.extras").setup()
 ```
 
@@ -56,7 +56,7 @@ Install missing plugins explicitly:
 require("yap").sync()
 ```
 
-The `:Yap sync` command does the same once you have registered the optional command (see
+The optional `:Yap sync` command does the same once you have registered it (see
 [Commands](#commands)).
 
 yap clones complete repositories and submodules (no partial/promisor clones), so installation,
@@ -64,8 +64,8 @@ update and lockfile restore do not depend on lazy-fetching missing blobs.
 
 ## Public API
 
-The Lua API is the real interface; `setup()` registers no user commands. Opt in to a `:Yap`
-command with `require("yap.extras").setup()`.
+The Lua API is the real interface; `setup()` registers no user commands. Opt in to the optional
+`:Yap` command with `require("yap.extras").setup()`.
 
 ### `setup(specs, opts?)`
 
@@ -89,7 +89,7 @@ already installed is not advanced to a newer revision; that is `update()`'s job.
 lockfile has a revision for a missing plugin, that revision is restored.
 
 yap never clones during startup: after `git clone`-ing yap and declaring specs, run
-`require("yap").sync()` (or `:Yap sync` with the optional command) once to populate the package
+`require("yap").sync()` (or `:Yap sync` after registering the optional command) once to populate the package
 root. Startup then only
 warns about missing plugins instead of installing them, which keeps `setup()` free of network
 work and process spawning.
@@ -373,6 +373,8 @@ after `setup()`:
 
 ```lua
 require("yap.extras").setup() -- registers :Yap; idempotent
+-- Extras features default to enabled; opt out individually when needed:
+-- require("yap.extras").setup({ use_command = false })
 ```
 
 ```vim

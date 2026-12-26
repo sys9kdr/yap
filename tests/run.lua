@@ -1599,7 +1599,7 @@ test("startup: disabled managed start package still sourced natively (documented
 	)
 end)
 
-test("extras: setup() registers no command; yap.extras.setup() registers :Yap once", function()
+test("extras: setup() registers no command; yap.extras.setup() registers :Yap once by default", function()
 	local repo = make_repo("extras", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-extras"), "pack", "yap")
 	local opts = setup_opts(pack_dir)
@@ -1618,9 +1618,13 @@ test("extras: setup() registers no command; yap.extras.setup() registers :Yap on
 			"api.update = function(names) calls[#calls + 1] = 'update:' .. table.concat(names or {}, ','); return { updated = {} } end",
 			"api.clean = function() calls[#calls + 1] = 'clean'; return { removed = {} } end",
 			"api.reload = function() calls[#calls + 1] = 'reload'; return { diagnostics = {} } end",
+			"require('yap.extras').setup({ use_command = false })",
+			"assert(vim.fn.exists(':Yap') == 0, 'use_command=false must skip :Yap')",
 			"require('yap.extras').setup()",
-			"require('yap.extras').setup()",
+			"require('yap.extras').setup({ use_command = true })",
 			"assert(vim.fn.exists(':Yap') == 2, ':Yap registered after extras.setup()')",
+			"local ok, err = pcall(require('yap.extras').setup, { use_command = 'yes' })",
+			"assert(not ok and tostring(err):find('use_command', 1, true), 'invalid use_command accepted')",
 			-- no subcommand: warns, must not error
 			"vim.cmd('Yap')",
 			"vim.cmd('Yap status')",
