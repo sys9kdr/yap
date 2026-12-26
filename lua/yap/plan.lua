@@ -347,6 +347,23 @@ local function local_dir_native_runtime_ok(dir)
 	return not dir:find("[%$%[%]{}]")
 end
 
+--- Managed packages are activated through `:packadd`/packpath, where Neovim inserts the package path into
+--- 'runtimepath' unescaped; a comma there splits the entry even though yap itself escapes its own runtimepath edits.
+---@param dir string
+---@return boolean
+local function managed_dir_native_start_ok(dir)
+	return local_dir_native_runtime_ok(dir) and not dir:find(",", 1, true)
+end
+
+--- Neovim's startup plugin pass can still resolve `plugin/` files through the packpath wildcard when the only
+--- special character is a comma, but it misses `ftdetect/` and `after/plugin/` (and the wildcard path does not
+--- resolve modules). Other special characters make the wildcard lookup fail too.
+---@param dir string
+---@return boolean
+local function managed_start_native_plugin_ok(dir)
+	return not dir:find("[%$%[%]{}]")
+end
+
 ---@param path string
 ---@return boolean
 local function in_rtp(path)
@@ -694,6 +711,10 @@ local function build_plan(compiled, opts)
 	-- activation order. Prepend is LIFO, so reversing here makes Neovim source dependencies before dependents and
 	-- higher-priority locals before lower-priority ones.
 	local deferred_local_rtp
+	-- Special-character local dirs queued in deferred_local_rtp cannot rely on Neovim's native startup plugin pass;
+	-- their plugin/ and ftdetect/ files are sourced after the runtimepath batch is applied so modules are resolvable
+	-- and priority/dependency order is preserved.
+	local deferred_explicit_source
 
 	local manifest_cache
 	local manifest_loaded = false
@@ -1375,12 +1396,27 @@ local function build_plan(compiled, opts)
 	local function restore_pre_sourced_rtp()
 		local restored = false
 		for dir in pairs(restore_rtp) do
-			prepend_rtp(dir)
+			-- Include the package's after/ sibling too: special managed packages defer it until finalization so
+			-- Neovim's native after/plugin pass cannot source it a second time.
+			prepend_plugin_rtp(dir)
 			restore_rtp[dir] = nil
 			restored = true
 		end
 		if restored then
 			rtp_index = nil
+		end
+	end
+
+	--- Hide main runtimepath entries that were early-sourced until the startup finalizer restores them, so
+	--- Neovim's native plugin pass cannot source plugin/ files a second time.
+	local function hide_restored_rtp()
+		for dir in pairs(restore_rtp) do
+			-- A literal `$` entry is not resolved by Neovim's native plugin pass at all, so leaving it on
+			-- 'runtimepath' is safe and keeps the expected path visible during init.lua.
+			if not dir:find("$", 1, true) and in_rtp(dir) then
+				remove_rtp(dir)
+				rtp_index = nil
+			end
 		end
 	end
 
@@ -1551,6 +1587,7 @@ local function build_plan(compiled, opts)
 		local sourced_now = false
 		local files_sourced = false
 		local native_start = false
+		local defer_native_plugin = false
 
 		if entry.dir then
 			-- Add local dirs by exact path. Never `:packadd`: it resolves by basename across 'packpath', so a stale install
@@ -1564,6 +1601,7 @@ local function build_plan(compiled, opts)
 				r.failed = true
 				return false
 			end
+			local defer_explicit_source = false
 			if phase == "before" and immediate then
 				prepend_plugin_rtp_tracked(r, entry.dir)
 				rtp_index = nil
@@ -1574,6 +1612,7 @@ local function build_plan(compiled, opts)
 				files_sourced = true
 			elseif phase == "before" and deferred_local_rtp then
 				deferred_local_rtp[#deferred_local_rtp + 1] = { dir = entry.dir, id = id }
+				defer_explicit_source = not local_dir_native_runtime_ok(entry.dir)
 			else
 				prepend_plugin_rtp_tracked(r, entry.dir)
 				rtp_index = nil
@@ -1585,10 +1624,19 @@ local function build_plan(compiled, opts)
 				-- Neovim's startup plugin/ and after/plugin/ passes cannot resolve literal paths containing `$` or
 				-- glob bracket/brace characters; source plugin/ now and let the finalizer handle after/plugin/
 				-- (after_via_phase is false below).
-				source_glob(entry.dir, "/plugin", "/plugin/**/*.{lua,vim}")
-				source_glob(entry.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+				if defer_explicit_source then
+					-- Wait for the deferred runtimepath batch so modules are resolvable during sourcing and the
+					-- priority/dependency order of mixed plain/special dirs is preserved.
+					deferred_explicit_source[#deferred_explicit_source + 1] = { dir = entry.dir, id = id }
+				else
+					source_glob(entry.dir, "/plugin", "/plugin/**/*.{lua,vim}")
+					source_glob(entry.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+				end
 				sourced_now = true
 				files_sourced = true
+				if phase == "before" then
+					restore_rtp[entry.dir] = true
+				end
 			end
 			plugin_dir = entry.dir
 		else
@@ -1603,9 +1651,9 @@ local function build_plan(compiled, opts)
 					-- kind directory. Neovim's start scan will not see an opt package, so activate it through :packadd!
 					-- instead of assuming native loading.
 					local expected = entry.install_dir or (pack_dir .. "/" .. entry.pack_kind .. "/" .. (entry.pkg or ""))
-					if plugin_dir ~= expected or not local_dir_native_runtime_ok(plugin_dir) then
-						-- A moved package is not part of Neovim's start scan, and a literal `$`/glob path is not resolvable
-						-- by the native scan at all; activate and source those explicitly below.
+					if plugin_dir ~= expected or not managed_dir_native_start_ok(plugin_dir) then
+						-- A moved package is not part of Neovim's start scan, and a path with `$`/glob characters or a
+						-- comma is not reliably resolvable by the native pack/start scan; handle it explicitly below.
 						native_start = false
 						prefound_dir = plugin_dir
 						plugin_dir = nil
@@ -1619,7 +1667,29 @@ local function build_plan(compiled, opts)
 					-- not source plugin/ a second time.
 					plugin_dir = find_plugin_dir(entry)
 					if plugin_dir then
-						if not in_rtp(plugin_dir) then
+						if not managed_dir_native_start_ok(plugin_dir) then
+							-- Special managed paths cannot rely on `:packadd`: it inserts the package path unescaped.
+							-- Add the literal escaped main entry for colorscheme/module lookup and source explicitly,
+							-- except when the native start wildcard will source plugin/ itself (comma-only paths).
+							local wildcard_plugin = managed_start_native_plugin_ok(plugin_dir)
+								and entry.pkg
+								and plugin_dir == (pack_dir .. "/start/" .. entry.pkg)
+								and not opts.packloadall_ran
+							if not in_rtp(plugin_dir) then
+								prepend_rtp(plugin_dir)
+								rtp_index = nil
+							end
+							if wildcard_plugin then
+								source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+								defer_native_plugin = true
+							else
+								source_glob(plugin_dir, "/plugin", "/plugin/**/*.{lua,vim}")
+								source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+							end
+							sourced_now = true
+							files_sourced = true
+							restore_rtp[plugin_dir] = true
+						elseif not in_rtp(plugin_dir) then
 							exec_packadd_tracked(r, entry.pkg, false, plugin_dir)
 							rtp_index = nil
 							if not in_rtp(plugin_dir) then
@@ -1638,7 +1708,7 @@ local function build_plan(compiled, opts)
 							sourced_now = true
 							files_sourced = true
 						end
-						if not packadd_failed then
+						if not packadd_failed and managed_dir_native_start_ok(plugin_dir) then
 							restore_rtp[plugin_dir] = true
 						end
 					end
@@ -1663,13 +1733,25 @@ local function build_plan(compiled, opts)
 								-- 'runtimepath' directly so the native startup plugin/after passes still source it once,
 								-- avoiding the cost of :packadd! scanning the whole packpath. Defer to the eager-pass batch
 								-- when possible so mixed local/moved packages share one runtimepath rewrite in activation
-								-- order; literal `$`/glob paths must be on rtp before their files are sourced explicitly.
-								if deferred_local_rtp and local_dir_native_runtime_ok(plugin_dir) then
+								-- order; literal `$`/glob/comma paths must be on rtp before their files are sourced
+								-- explicitly and their after/ directory is deferred to the finalizer.
+								if deferred_local_rtp and managed_dir_native_start_ok(plugin_dir) then
 									deferred_local_rtp[#deferred_local_rtp + 1] = { dir = plugin_dir, id = id }
-								else
+								elseif managed_dir_native_start_ok(plugin_dir) then
 									prepend_plugin_rtp_tracked(r, plugin_dir)
+								else
+									if not in_rtp(plugin_dir) then
+										prepend_rtp(plugin_dir)
+									end
 								end
 								rtp_index = nil
+							elseif not managed_dir_native_start_ok(plugin_dir) then
+								-- Special managed paths: bypass :packadd, which inserts the package path unescaped and can
+								-- source plugin/ files while still leaving the directory off the literal runtimepath.
+								if phase ~= "before" then
+									prepend_plugin_rtp_tracked(r, plugin_dir)
+									rtp_index = nil
+								end
 							else
 								-- During `before` (init.lua), use `:packadd!` so load_plugins() sources plugin/ and after/plugin/
 								-- natively. During `plugin_round` or post-load_plugins(), use full `:packadd` so plugin/ runs now.
@@ -1685,7 +1767,11 @@ local function build_plan(compiled, opts)
 						end
 					end
 					if packadd_failed and plugin_dir then
-						prepend_plugin_rtp_tracked(r, plugin_dir)
+						if phase == "before" and not managed_dir_native_start_ok(plugin_dir) then
+							prepend_rtp(plugin_dir)
+						else
+							prepend_plugin_rtp_tracked(r, plugin_dir)
+						end
 						rtp_index = nil
 						if phase == "before" then
 							r.sourced = true
@@ -1696,19 +1782,38 @@ local function build_plan(compiled, opts)
 							files_sourced = true
 						end
 					end
-					if plugin_dir and not local_dir_native_runtime_ok(plugin_dir) then
-						-- `:packadd`/native startup lookup cannot resolve literal `$` or glob characters in a package
-						-- directory. Ensure the escaped directory is on rtp for module lookup and source plugin/ftdetect
-						-- explicitly; the finalizer/post-load path handles after/plugin via safe_source.
+					if plugin_dir and not managed_dir_native_start_ok(plugin_dir) then
+						-- `:packadd`/native startup lookup cannot reliably resolve literal `$`/glob/comma paths in a
+						-- package directory. Ensure the escaped directory is on rtp for module lookup and source
+						-- plugin/ftdetect explicitly; the finalizer/post-load path handles after/plugin via safe_source.
 						if not in_rtp(plugin_dir) then
-							prepend_plugin_rtp_tracked(r, plugin_dir)
+							if phase == "before" then
+								prepend_rtp(plugin_dir)
+							else
+								prepend_plugin_rtp_tracked(r, plugin_dir)
+							end
 							rtp_index = nil
 						end
 						if not activate_only and not files_sourced then
-							source_glob(plugin_dir, "/plugin", "/plugin/**/*.{lua,vim}")
-							source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+							local wildcard_plugin = phase == "before"
+								and not opts.packloadall_ran
+								and entry.pkg
+								and plugin_dir == (pack_dir .. "/start/" .. entry.pkg)
+								and managed_start_native_plugin_ok(plugin_dir)
+							if wildcard_plugin then
+								-- Comma-only start packages are still picked up by Neovim's packpath wildcard plugin
+								-- pass; only ftdetect/ is missed there. Defer config so plugin/ stays load-relative.
+								source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+								defer_native_plugin = true
+							else
+								source_glob(plugin_dir, "/plugin", "/plugin/**/*.{lua,vim}")
+								source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+							end
 							sourced_now = true
 							files_sourced = true
+						end
+						if phase == "before" then
+							restore_rtp[plugin_dir] = true
 						end
 					end
 				end
@@ -1740,7 +1845,8 @@ local function build_plan(compiled, opts)
 		-- the whole plugin/ and after/plugin/ pass).
 		if defer_hooks then
 			local source_later = (phase ~= "before") and not sourced_now and force_source_later
-			local native_runtime = local_dir_native_runtime_ok(plugin_dir)
+			local native_runtime = entry.dir and local_dir_native_runtime_ok(plugin_dir)
+				or managed_dir_native_start_ok(plugin_dir)
 			local after_via_phase = (phase == "before" and native_runtime)
 				or (phase == "plugin_round" and native_runtime and in_rtp(plugin_dir .. "/after"))
 			r.pending = {
@@ -1752,7 +1858,7 @@ local function build_plan(compiled, opts)
 				after_later = sourced_now and not after_via_phase,
 				after_via_phase = after_via_phase,
 				plugin_sourced = sourced_now,
-				native_start = native_start,
+				native_start = native_start or defer_native_plugin,
 			}
 			table.insert(loader.pending_order, id)
 			ensure_finalizer()
@@ -2122,6 +2228,7 @@ local function build_plan(compiled, opts)
 		restore_rtp = loader.pre_sourced_rtp or {}
 		loader.pre_sourced_rtp = restore_rtp
 		deferred_local_rtp = nil
+		deferred_explicit_source = nil
 
 		-- A rebuilt plan gets one fresh chance at plugins that previously failed or were missing, so sync+reload can
 		-- recover. Loaded/sourced records stay untouched.
@@ -2258,6 +2365,21 @@ local function build_plan(compiled, opts)
 				if best_id and best_dir then
 					if before then
 						source_for_colorscheme(best_id)
+						local best_entry = registry[best_id]
+						if
+							best_entry
+							and best_entry.dir
+							and not local_dir_native_runtime_ok(best_dir)
+							and not best_dir:find("$", 1, true)
+						then
+							-- Neovim's own colorscheme lookup cannot resolve bracket/brace paths, so no ColorScheme
+							-- event may fire to hide the early-sourced main entry; hide it now to avoid double sourcing.
+							local r = loader.by_id[best_id]
+							if r and r.pending and restore_rtp[best_dir] and in_rtp(best_dir) then
+								remove_rtp(best_dir)
+								rtp_index = nil
+							end
+						end
 					else
 						load_with_deps(best_id)
 					end
@@ -2731,6 +2853,7 @@ local function build_plan(compiled, opts)
 		-- From here through the eager loop, local dirs loaded during the pre-plugin phase are deferred so the flush after
 		-- the eager pass can order dependencies before dependents on 'runtimepath'.
 		deferred_local_rtp = {}
+		deferred_explicit_source = {}
 		if ft_presourced then
 			ft_presourced()
 		end
@@ -2765,8 +2888,19 @@ local function build_plan(compiled, opts)
 			end
 			local result
 			-- Hooks/measurement callbacks force a runtime load regardless of the native scan result, so answer before
-			-- scanning pack_dir/start (the common eager start plugin has config = true from opts/config).
-			if entry.dir or entry.pack_kind ~= "start" or entry.config ~= nil or entry.module ~= nil or on_load ~= nil then
+			-- scanning pack_dir/start (the common eager start plugin has config = true from opts/config). A managed
+			-- package under a special pack_dir cannot rely on Neovim's native start scan either.
+			local install_dir = entry.install_dir
+				or (entry.pkg and (pack_dir .. "/start/" .. entry.pkg))
+				or (pack_dir .. "/start/")
+			if
+				entry.dir
+				or entry.pack_kind ~= "start"
+				or entry.config ~= nil
+				or entry.module ~= nil
+				or on_load ~= nil
+				or not managed_dir_native_start_ok(install_dir)
+			then
 				result = true
 			else
 				local ready = native_start_set()
@@ -2865,6 +2999,16 @@ local function build_plan(compiled, opts)
 			end
 			deferred_local_rtp = nil
 		end
+		if deferred_explicit_source then
+			for _, item in ipairs(deferred_explicit_source) do
+				source_glob(item.dir, "/plugin", "/plugin/**/*.{lua,vim}")
+				source_glob(item.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+			end
+			deferred_explicit_source = nil
+		end
+		-- Early-sourced startup plugins must be hidden from Neovim's native plugin pass until the finalizer restores
+		-- their main runtimepath entry, otherwise escaped bracket/brace paths are sourced a second time.
+		hide_restored_rtp()
 
 		-- Normally VeryLazy fires through the one-shot UIEnter autocmd. A plan built after startup fires now: UIEnter
 		-- already passed and that one-shot is dead. A plan built during startup without a UI (--headless, or --embed /

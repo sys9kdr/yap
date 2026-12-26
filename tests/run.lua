@@ -7495,6 +7495,340 @@ test("startup: eager local plugin with special path sources explicitly during in
 	)
 end)
 
+test("startup: eager managed package under special-character pack_dir sources once", function()
+	local base = new_dir("eager-managed-special")
+	local pack_dir = vim.fs.joinpath(base, "we,ird$HOME#%[]{}*?`tick", "pack", "yap")
+	local pkg = vim.fs.joinpath(pack_dir, "start/demo")
+	write(
+		vim.fs.joinpath(pkg, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.ems_plugin = (vim.g.ems_plugin or 0) + 1",
+			"local ok, mod = pcall(require, 'emsmod')",
+			"vim.g.ems_req = ok and mod.v or tostring(mod)",
+			"vim.g.ems_order = (vim.g.ems_order or '') .. 'P'",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(pkg, "ftdetect/plugin.lua"),
+		table.concat({
+			"vim.g.ems_ftdetect = (vim.g.ems_ftdetect or 0) + 1",
+			"vim.g.ems_order = (vim.g.ems_order or '') .. 'F'",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(pkg, "after/plugin/plugin.lua"),
+		table.concat({
+			"vim.g.ems_after = (vim.g.ems_after or 0) + 1",
+			"vim.g.ems_order = (vim.g.ems_order or '') .. 'A'",
+		}, "\n")
+	)
+	write(vim.fs.joinpath(pkg, "lua/emsmod.lua"), "return { v = 'ok' }\n")
+	-- No-config eager package under the same special pack_dir exercises the native fast-path guard too.
+	local nocfg = vim.fs.joinpath(pack_dir, "start/nocfg")
+	write(vim.fs.joinpath(nocfg, "plugin/plugin.lua"), "vim.g.ems_nocfg_plugin = (vim.g.ems_nocfg_plugin or 0) + 1\n")
+	write(
+		vim.fs.joinpath(nocfg, "ftdetect/plugin.lua"),
+		"vim.g.ems_nocfg_ftdetect = (vim.g.ems_nocfg_ftdetect or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(nocfg, "after/plugin/plugin.lua"), "vim.g.ems_nocfg_after = (vim.g.ems_nocfg_after or 0) + 1\n")
+	run_child(
+		"eager-managed-special",
+		table.concat({
+			"yap.setup({",
+			"  { url = 'https://example.invalid/demo', name = 'demo', lazy = false, config = function()",
+			"    vim.g.ems_config = (vim.g.ems_config or 0) + 1",
+			"    vim.g.ems_config_saw = vim.g.ems_plugin .. ':' .. vim.g.ems_after",
+			"    vim.g.ems_order = (vim.g.ems_order or '') .. 'c'",
+			"  end },",
+			"  { url = 'https://example.invalid/nocfg', name = 'nocfg', lazy = false },",
+			("}, { pack_dir = %q })"):format(pack_dir),
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.ems_plugin == 1, 'plugin count ' .. tostring(vim.g.ems_plugin))",
+			"assert(vim.g.ems_ftdetect == 1, 'ftdetect count ' .. tostring(vim.g.ems_ftdetect))",
+			"assert(vim.g.ems_after == 1, 'after count ' .. tostring(vim.g.ems_after))",
+			"assert(vim.g.ems_config == 1, 'config count ' .. tostring(vim.g.ems_config))",
+			"assert(vim.g.ems_req == 'ok', 'plugin module require ' .. tostring(vim.g.ems_req))",
+			"assert(vim.g.ems_config_saw == '1:1', 'config saw ' .. tostring(vim.g.ems_config_saw))",
+			"assert(vim.g.ems_order == 'PFAc', 'order ' .. tostring(vim.g.ems_order))",
+			"assert(vim.g.ems_nocfg_plugin == 1, 'nocfg plugin count ' .. tostring(vim.g.ems_nocfg_plugin))",
+			"assert(vim.g.ems_nocfg_ftdetect == 1, 'nocfg ftdetect count ' .. tostring(vim.g.ems_nocfg_ftdetect))",
+			"assert(vim.g.ems_nocfg_after == 1, 'nocfg after count ' .. tostring(vim.g.ems_nocfg_after))",
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal demo dir missing from runtimepath')"):format(
+				pkg
+			),
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal nocfg dir missing from runtimepath')"):format(
+				nocfg
+			),
+		}, "\n")
+	)
+end)
+
+test("startup: comma pack_dir managed packages source each file once", function()
+	local base = new_dir("comma-pack-managed")
+	local pack_dir = vim.fs.joinpath(base, "comma,root", "pack", "yap")
+	local eager = vim.fs.joinpath(pack_dir, "start/eager")
+	write(
+		vim.fs.joinpath(eager, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.cpm_eager_plugin = (vim.g.cpm_eager_plugin or 0) + 1",
+			"local ok, mod = pcall(require, 'cpmeager')",
+			"vim.g.cpm_eager_req = ok and mod.v or tostring(mod)",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(eager, "ftdetect/plugin.lua"),
+		"vim.g.cpm_eager_ftdetect = (vim.g.cpm_eager_ftdetect or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(eager, "after/plugin/plugin.lua"), "vim.g.cpm_eager_after = (vim.g.cpm_eager_after or 0) + 1\n")
+	write(vim.fs.joinpath(eager, "lua/cpmeager.lua"), "return { v = 'ok' }\n")
+	local lazy = vim.fs.joinpath(pack_dir, "opt/lazy")
+	write(
+		vim.fs.joinpath(lazy, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.cpm_lazy_plugin = (vim.g.cpm_lazy_plugin or 0) + 1",
+			"local ok, mod = pcall(require, 'cpmlazy')",
+			"vim.g.cpm_lazy_req = ok and mod.v or tostring(mod)",
+		}, "\n")
+	)
+	write(vim.fs.joinpath(lazy, "ftdetect/plugin.lua"), "vim.g.cpm_lazy_ftdetect = (vim.g.cpm_lazy_ftdetect or 0) + 1\n")
+	write(vim.fs.joinpath(lazy, "after/plugin/plugin.lua"), "vim.g.cpm_lazy_after = (vim.g.cpm_lazy_after or 0) + 1\n")
+	write(vim.fs.joinpath(lazy, "lua/cpmlazy.lua"), "return { v = 'ok' }\n")
+	run_child(
+		"comma-pack-managed",
+		table.concat({
+			"yap.setup({",
+			"  { url = 'https://example.invalid/eager', name = 'eager', lazy = false, config = function()",
+			"    vim.g.cpm_eager_config = (vim.g.cpm_eager_config or 0) + 1",
+			"  end },",
+			"  { url = 'https://example.invalid/lazy', name = 'lazy', event = 'User YapCPMLazy', config = function()",
+			"    vim.g.cpm_lazy_config = (vim.g.cpm_lazy_config or 0) + 1",
+			"  end },",
+			("}, { pack_dir = %q })"):format(pack_dir),
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.cpm_eager_plugin == 1, 'eager plugin count ' .. tostring(vim.g.cpm_eager_plugin))",
+			"assert(vim.g.cpm_eager_ftdetect == 1, 'eager ftdetect count ' .. tostring(vim.g.cpm_eager_ftdetect))",
+			"assert(vim.g.cpm_eager_after == 1, 'eager after count ' .. tostring(vim.g.cpm_eager_after))",
+			"assert(vim.g.cpm_eager_config == 1, 'eager config count ' .. tostring(vim.g.cpm_eager_config))",
+			"assert(vim.g.cpm_eager_req == 'ok', 'eager module require ' .. tostring(vim.g.cpm_eager_req))",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapCPMLazy' })",
+			"assert(vim.g.cpm_lazy_plugin == 1, 'lazy plugin count ' .. tostring(vim.g.cpm_lazy_plugin))",
+			"assert(vim.g.cpm_lazy_ftdetect == 1, 'lazy ftdetect count ' .. tostring(vim.g.cpm_lazy_ftdetect))",
+			"assert(vim.g.cpm_lazy_after == 1, 'lazy after count ' .. tostring(vim.g.cpm_lazy_after))",
+			"assert(vim.g.cpm_lazy_config == 1, 'lazy config count ' .. tostring(vim.g.cpm_lazy_config))",
+			"assert(vim.g.cpm_lazy_req == 'ok', 'lazy module require ' .. tostring(vim.g.cpm_lazy_req))",
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal eager dir missing from runtimepath')"):format(
+				eager
+			),
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal lazy dir missing from runtimepath')"):format(
+				lazy
+			),
+		}, "\n")
+	)
+end)
+
+test("startup: init require handles special-character local and managed packages once", function()
+	local local_dir = new_dir("init-req-local-$HOME#h%p,comma[1]{a}*?`tick")
+	write(
+		vim.fs.joinpath(local_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.irl_plugin = (vim.g.irl_plugin or 0) + 1",
+			"local ok, mod = pcall(require, 'irlmod')",
+			"vim.g.irl_req = ok and mod.v or tostring(mod)",
+		}, "\n")
+	)
+	write(vim.fs.joinpath(local_dir, "ftdetect/plugin.lua"), "vim.g.irl_ftdetect = (vim.g.irl_ftdetect or 0) + 1\n")
+	write(vim.fs.joinpath(local_dir, "after/plugin/plugin.lua"), "vim.g.irl_after = (vim.g.irl_after or 0) + 1\n")
+	write(vim.fs.joinpath(local_dir, "lua/irlmod.lua"), "return { v = 'local' }\n")
+
+	local base = new_dir("init-req-managed-special")
+	local pack_dir = vim.fs.joinpath(base, "we,ird$HOME#%[]{}*?`tick", "pack", "yap")
+	local opt_dir = vim.fs.joinpath(pack_dir, "opt/managed-opt")
+	write(
+		vim.fs.joinpath(opt_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.irm_opt_plugin = (vim.g.irm_opt_plugin or 0) + 1",
+			"local ok, mod = pcall(require, 'irmopt')",
+			"vim.g.irm_opt_req = ok and mod.v or tostring(mod)",
+		}, "\n")
+	)
+	write(vim.fs.joinpath(opt_dir, "ftdetect/plugin.lua"), "vim.g.irm_opt_ftdetect = (vim.g.irm_opt_ftdetect or 0) + 1\n")
+	write(vim.fs.joinpath(opt_dir, "after/plugin/plugin.lua"), "vim.g.irm_opt_after = (vim.g.irm_opt_after or 0) + 1\n")
+	write(vim.fs.joinpath(opt_dir, "lua/irmopt.lua"), "return { v = 'opt' }\n")
+	local start_dir = vim.fs.joinpath(pack_dir, "start/managed-start")
+	write(
+		vim.fs.joinpath(start_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.irm_start_plugin = (vim.g.irm_start_plugin or 0) + 1",
+			"local ok, mod = pcall(require, 'irmstart')",
+			"vim.g.irm_start_req = ok and mod.v or tostring(mod)",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(start_dir, "ftdetect/plugin.lua"),
+		"vim.g.irm_start_ftdetect = (vim.g.irm_start_ftdetect or 0) + 1\n"
+	)
+	write(
+		vim.fs.joinpath(start_dir, "after/plugin/plugin.lua"),
+		"vim.g.irm_start_after = (vim.g.irm_start_after or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(start_dir, "lua/irmstart.lua"), "return { v = 'start' }\n")
+
+	run_child(
+		"init-require-special",
+		table.concat({
+			"yap.setup({",
+			"  { dir = " .. string.format("%q", local_dir) .. ", name = 'local-req', lazy = true, module = 'irlmod',",
+			"    init = function() vim.g.irl_initmod = require('irlmod').v end,",
+			"    config = function() vim.g.irl_config = (vim.g.irl_config or 0) + 1 end },",
+			"  { url = 'https://example.invalid/managed-opt', name = 'managed-opt', lazy = true, module = 'irmopt',",
+			"    init = function() vim.g.irm_opt_initmod = require('irmopt').v end,",
+			"    config = function() vim.g.irm_opt_config = (vim.g.irm_opt_config or 0) + 1 end },",
+			"  { url = 'https://example.invalid/managed-start', name = 'managed-start', lazy = false, module = 'irmstart',",
+			"    init = function() vim.g.irm_start_initmod = require('irmstart').v end,",
+			"    config = function() vim.g.irm_start_config = (vim.g.irm_start_config or 0) + 1 end },",
+			("}, { pack_dir = %q })"):format(pack_dir),
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.irl_initmod == 'local', 'local init module ' .. tostring(vim.g.irl_initmod))",
+			"assert(vim.g.irl_plugin == 1, 'local plugin count ' .. tostring(vim.g.irl_plugin))",
+			"assert(vim.g.irl_ftdetect == 1, 'local ftdetect count ' .. tostring(vim.g.irl_ftdetect))",
+			"assert(vim.g.irl_after == 1, 'local after count ' .. tostring(vim.g.irl_after))",
+			"assert(vim.g.irl_req == 'local', 'local plugin require ' .. tostring(vim.g.irl_req))",
+			"assert(vim.g.irl_config == 1, 'local config count ' .. tostring(vim.g.irl_config))",
+			"assert(vim.g.irm_opt_initmod == 'opt', 'opt init module ' .. tostring(vim.g.irm_opt_initmod))",
+			"assert(vim.g.irm_opt_plugin == 1, 'opt plugin count ' .. tostring(vim.g.irm_opt_plugin))",
+			"assert(vim.g.irm_opt_ftdetect == 1, 'opt ftdetect count ' .. tostring(vim.g.irm_opt_ftdetect))",
+			"assert(vim.g.irm_opt_after == 1, 'opt after count ' .. tostring(vim.g.irm_opt_after))",
+			"assert(vim.g.irm_opt_req == 'opt', 'opt plugin require ' .. tostring(vim.g.irm_opt_req))",
+			"assert(vim.g.irm_opt_config == 1, 'opt config count ' .. tostring(vim.g.irm_opt_config))",
+			"assert(vim.g.irm_start_initmod == 'start', 'start init module ' .. tostring(vim.g.irm_start_initmod))",
+			"assert(vim.g.irm_start_plugin == 1, 'start plugin count ' .. tostring(vim.g.irm_start_plugin))",
+			"assert(vim.g.irm_start_ftdetect == 1, 'start ftdetect count ' .. tostring(vim.g.irm_start_ftdetect))",
+			"assert(vim.g.irm_start_after == 1, 'start after count ' .. tostring(vim.g.irm_start_after))",
+			"assert(vim.g.irm_start_req == 'start', 'start plugin require ' .. tostring(vim.g.irm_start_req))",
+			"assert(vim.g.irm_start_config == 1, 'start config count ' .. tostring(vim.g.irm_start_config))",
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal local dir missing from runtimepath')"):format(
+				local_dir
+			),
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal opt dir missing from runtimepath')"):format(
+				opt_dir
+			),
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal start dir missing from runtimepath')"):format(
+				start_dir
+			),
+		}, "\n")
+	)
+end)
+
+test("startup: init colorscheme for special-character managed and local plugins", function()
+	local base = new_dir("init-color-managed-special")
+	local pack_dir = vim.fs.joinpath(base, "we,ird,pack", "pack", "yap")
+	local managed = vim.fs.joinpath(pack_dir, "opt/demo")
+	write(
+		vim.fs.joinpath(managed, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.cms_plugin = (vim.g.cms_plugin or 0) + 1",
+			"vim.g.cms_order = (vim.g.cms_order or '') .. 'P'",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(managed, "colors/cmcolor.lua"),
+		table.concat({
+			"vim.g.cms_color = (vim.g.cms_color or 0) + 1",
+			"vim.g.cms_order = (vim.g.cms_order or '') .. 'C'",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(managed, "after/plugin/plugin.lua"),
+		table.concat({
+			"vim.g.cms_after = (vim.g.cms_after or 0) + 1",
+			"vim.g.cms_order = (vim.g.cms_order or '') .. 'A'",
+		}, "\n")
+	)
+	run_child(
+		"init-color-managed-special",
+		table.concat({
+			"yap.setup({ { url = 'https://example.invalid/demo', name = 'demo', lazy = true, config = function()",
+			"  vim.g.cms_config = (vim.g.cms_config or 0) + 1",
+			"  vim.g.cms_order = (vim.g.cms_order or '') .. 'c'",
+			"end } }, { pack_dir = " .. string.format("%q", pack_dir) .. " })",
+			"local ok, err = pcall(vim.cmd, 'colorscheme cmcolor')",
+			"assert(ok, tostring(err))",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.cms_plugin == 1, 'plugin count ' .. tostring(vim.g.cms_plugin))",
+			"assert(vim.g.cms_color == 1, 'color count ' .. tostring(vim.g.cms_color))",
+			"assert(vim.g.cms_after == 1, 'after count ' .. tostring(vim.g.cms_after))",
+			"assert(vim.g.cms_config == 1, 'config count ' .. tostring(vim.g.cms_config))",
+			"assert(vim.g.cms_order == 'PCAc', 'order ' .. tostring(vim.g.cms_order))",
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal managed dir missing from runtimepath')"):format(
+				managed
+			),
+		}, "\n")
+	)
+
+	-- A colorscheme whose native lookup fails for bracket/brace paths must still source plugin/ once and configure.
+	local local_dir = new_dir("init-color-local-[1]{a},comma")
+	write(vim.fs.joinpath(local_dir, "plugin/plugin.lua"), "vim.g.clf_plugin = (vim.g.clf_plugin or 0) + 1\n")
+	write(vim.fs.joinpath(local_dir, "colors/clfailcolor.lua"), "vim.g.clf_color = (vim.g.clf_color or 0) + 1\n")
+	write(vim.fs.joinpath(local_dir, "after/plugin/plugin.lua"), "vim.g.clf_after = (vim.g.clf_after or 0) + 1\n")
+	run_child(
+		"init-color-local-failing-special",
+		table.concat({
+			"yap.setup({ { dir = " .. string.format("%q", local_dir) .. ", name = 'clf', lazy = true, config = function()",
+			"  vim.g.clf_config = (vim.g.clf_config or 0) + 1",
+			"end } })",
+			"local ok, err = pcall(vim.cmd, 'colorscheme clfailcolor')",
+			"vim.g.clf_color_ok = ok and 1 or 0",
+			"vim.g.clf_color_err = tostring(err)",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.clf_plugin == 1, 'plugin count ' .. tostring(vim.g.clf_plugin))",
+			"assert(vim.g.clf_after == 1, 'after count ' .. tostring(vim.g.clf_after))",
+			"assert(vim.g.clf_config == 1, 'config count ' .. tostring(vim.g.clf_config))",
+			"assert((vim.g.clf_color or 0) <= 1, 'color count ' .. tostring(vim.g.clf_color))",
+			"assert(vim.g.clf_color_ok == 1 or tostring(vim.g.clf_color_err):find('E185', 1, true), 'unexpected colorscheme error: ' .. tostring(vim.g.clf_color_err))",
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal local dir missing from runtimepath')"):format(
+				local_dir
+			),
+		}, "\n")
+	)
+end)
+
+test("startup: eager local special path plugin requires its module and sources once", function()
+	local dir = new_dir("eager-local-special-[1]{a},comma`tick")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.els_plugin = (vim.g.els_plugin or 0) + 1",
+			"local ok, mod = pcall(require, 'elsmod')",
+			"vim.g.els_req = ok and mod.v or tostring(mod)",
+		}, "\n")
+	)
+	write(vim.fs.joinpath(dir, "ftdetect/plugin.lua"), "vim.g.els_ftdetect = (vim.g.els_ftdetect or 0) + 1\n")
+	write(vim.fs.joinpath(dir, "after/plugin/plugin.lua"), "vim.g.els_after = (vim.g.els_after or 0) + 1\n")
+	write(vim.fs.joinpath(dir, "lua/elsmod.lua"), "return { v = 'ok' }\n")
+	run_child(
+		"eager-local-special",
+		("yap.setup({ { dir = %q, name = 'els', lazy = false, config = function() vim.g.els_config = (vim.g.els_config or 0) + 1; vim.g.els_saw = vim.g.els_plugin .. ':' .. vim.g.els_after end } })"):format(
+			dir
+		),
+		table.concat({
+			"assert(vim.g.els_plugin == 1, 'plugin count ' .. tostring(vim.g.els_plugin))",
+			"assert(vim.g.els_ftdetect == 1, 'ftdetect count ' .. tostring(vim.g.els_ftdetect))",
+			"assert(vim.g.els_after == 1, 'after count ' .. tostring(vim.g.els_after))",
+			"assert(vim.g.els_config == 1, 'config count ' .. tostring(vim.g.els_config))",
+			"assert(vim.g.els_req == 'ok', 'plugin require ' .. tostring(vim.g.els_req))",
+			"assert(vim.g.els_saw == '1:1', 'config saw ' .. tostring(vim.g.els_saw))",
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal dir missing from runtimepath')"):format(
+				dir
+			),
+		}, "\n")
+	)
+end)
+
 test("mainmod: get_main drains scandir handle on early match and detects C modules", function()
 	local mainmod = require("yap.internal.mainmod")
 	local dir = new_dir("mainmod-drain")
