@@ -593,3 +593,34 @@ yap is ~4.5% faster than lazy.nvim and ~29% faster than vim.pack in this paired 
 startup audit on the small fixture reports ~0.40–0.47ms median wrapper self time,
 ~7.5–8.3ms median total startup and ~0.58–0.68ms aggregate yap require self time across
 recent 5-run samples, with only `yap`, `yap.spec` and `yap.plan` loaded.
+
+## Post-rollback and special-path hardening check (2026-12-27)
+
+After the optimization steps, the correctness work added transactional rollback for failed
+`setup()`/`reload()`, escaped/anchored `pack_dir` handling, explicit special-character path
+sourcing, build/auto-require compatibility fixes, and startup-audit smoke checks. On the normal
+startup path the extra cost is the plan transaction bookkeeping: an interleaved phase A/B probe
+(`n=101`) against the pre-rollback tree measured `run_plan` ~+19µs (+11.8%); keymap snapshots use
+`maparg` instead of scanning every map, keeping the transaction out of the hundreds-of-µs range.
+The special-path sourcing paths only activate for literal `$`/glob package paths; ordinary
+startup does not load `yap.internal.plan_cold`, `yap.internal.path` or `yap.internal.cmdproxy`.
+
+`make startup-audit` now also runs non-timed smoke checks for failed setup/reload rollback and
+special-character `pack_dir`/runtimepath escaping. The timed require graph remains exactly
+`yap`, `yap.spec`, `yap.plan`; recent warm 5-run samples measured ~0.52–0.66ms wrapper self,
+~9.0–11.6ms total startup and ~0.65–0.79ms aggregate yap require self on the loaded host.
+
+Final interleaved fresh-process benchmark at this revision (same `common.lua` specs, isolated XDG,
+`vim.loader` warm, n=41, `NVIM STARTED`; host absolute numbers drifted upward from the earlier
+session, so compare paired medians):
+
+| manager | median | min | max |
+|---|---:|---:|---:|
+| yap | **11.05ms** | 10.21ms | 12.88ms |
+| lazy.nvim | 11.64ms | 10.77ms | 13.66ms |
+| vim.pack | 15.31ms | 14.38ms | 17.12ms |
+
+A separate paired yap-vs-lazy run measured 11.03ms vs 11.66ms (**-5.4%**), consistent with the
+~4.5–5.5% lead from the earlier session. No startup win is claimed for the rollback/special-path
+correctness work itself; the paired lead is retained while those safety paths are covered by the
+CI audit.
