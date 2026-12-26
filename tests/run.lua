@@ -3569,6 +3569,59 @@ test("installer: update relocates start/opt, keeps remote refs fresh offline, an
 	assert(vim.json.decode(read(lock_path)).plugins.adopt.rev == head, "unchanged update did not record lock")
 end)
 
+test("installer: build items run with checkout cwd and failed commands are not retried", function()
+	local repo = make_repo("build-cwd", { { tag = "v1.0.0", value = "one" } })
+	write(vim.fs.joinpath(repo, "build.lua"), "vim.fn.writefile({ vim.fn.getcwd() }, 'lua_cwd.txt')\n")
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "build lua" }, repo)
+	local pack_dir = vim.fs.joinpath(new_dir("pack-build-cwd"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local other = new_dir("build-cwd-other")
+	local previous = vim.fn.getcwd()
+	vim.fn.chdir(other)
+	local ok, err = pcall(function()
+		yap.setup({
+			{
+				url = "file://" .. repo,
+				name = "build-cwd",
+				lazy = true,
+				build = {
+					function(plugin)
+						vim.fn.writefile({ vim.fn.getcwd() }, plugin.dir .. "/fn_cwd.txt")
+					end,
+					"build.lua",
+				},
+			},
+		}, opts)
+		local report = yap.sync()
+		assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+		local dir = vim.fs.joinpath(pack_dir, "opt/build-cwd")
+		local fn_cwd = read(vim.fs.joinpath(dir, "fn_cwd.txt"))
+		local lua_cwd = read(vim.fs.joinpath(dir, "lua_cwd.txt"))
+		assert(fn_cwd ~= other and lua_cwd ~= other, "build cwd leaked caller directory")
+		assert(fn_cwd:find("build-cwd.yap-tmp-", 1, true), "function cwd: " .. fn_cwd)
+		assert(lua_cwd:find("build-cwd.yap-tmp-", 1, true), "lua cwd: " .. lua_cwd)
+		assert(vim.fn.getcwd() == other, "caller cwd was not restored")
+
+		vim.g.build_cmd_fail_count = 0
+		vim.api.nvim_create_user_command("YapBuildFail", function()
+			vim.g.build_cmd_fail_count = vim.g.build_cmd_fail_count + 1
+			error("build command boom")
+		end, { force = true })
+		yap.setup({
+			{ url = "file://" .. repo, name = "build-fail-cmd", lazy = true, build = ":YapBuildFail" },
+		}, opts)
+		report = yap.sync()
+		assert(#report.failed == 1, vim.inspect(report))
+		assert(vim.g.build_cmd_fail_count == 1, "failed command retried: " .. tostring(vim.g.build_cmd_fail_count))
+		pcall(vim.api.nvim_del_user_command, "YapBuildFail")
+	end)
+	pcall(vim.fn.chdir, previous)
+	if not ok then
+		error(err, 0)
+	end
+end)
+
 test("installer: sync build failure is isolated and later installs still persist lock/manifest", function()
 	local repo = make_repo("sync-build-isolation", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-sync-build-isolation"), "pack", "yap")

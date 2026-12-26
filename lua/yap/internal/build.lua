@@ -3,6 +3,23 @@
 --- discard it. Items of one plugin run in order.
 local M = {}
 
+--- Run one build item with the checkout as cwd, restoring the previous directory even if the item fails.
+---@param dir string
+---@param fn fun(): any
+---@return boolean ok
+---@return any result
+local function with_cwd(dir, fn)
+	local previous = vim.fn.getcwd()
+	if dir ~= "" and dir ~= previous then
+		vim.fn.chdir(dir)
+	end
+	local ok, result = pcall(fn)
+	if vim.fn.getcwd() ~= previous then
+		pcall(vim.fn.chdir, previous)
+	end
+	return ok, result
+end
+
 --- Lua builds (functions and `*.lua` files) typically `require` the plugin itself; the checkout is only in a temporary
 --- directory, so it must be made resolvable first (idempotent). A prepare failure is fatal: the build would misfire.
 ---@param plugin { name: string, dir: string, spec: table, prepare?: fun() }
@@ -27,21 +44,33 @@ function M.run_sync(build, plugin)
 	for i = 1, #items do
 		local item = items[i]
 		if type(item) == "function" then
-			local prepared, prep_err = prepare_plugin(plugin)
-			if not prepared then
-				return false, prep_err
-			end
-			local ok, err = pcall(item, plugin)
+			local ok, err = with_cwd(plugin.dir, function()
+				local prepared, prep_err = prepare_plugin(plugin)
+				if not prepared then
+					error(prep_err, 0)
+				end
+				return item(plugin)
+			end)
 			if not ok then
 				return false, tostring(err)
 			end
 		elseif type(item) == "string" and item:sub(1, 1) == ":" then
-			local ok, err = pcall(vim.cmd, item)
-			if not ok and plugin.prepare then
-				local prepared, prep_err = pcall(plugin.prepare)
+			local ok, err = with_cwd(plugin.dir, function()
+				return vim.cmd(item)
+			end)
+			if not ok and plugin.prepare and tostring(err):find("Not an editor command", 1, true) then
+				local prepared, prep_err = with_cwd(plugin.dir, function()
+					local ok_prep, err_prep = pcall(plugin.prepare)
+					if not ok_prep then
+						error(err_prep, 0)
+					end
+					return true
+				end)
 				plugin.prepare = nil
 				if prepared then
-					ok, err = pcall(vim.cmd, item)
+					ok, err = with_cwd(plugin.dir, function()
+						return vim.cmd(item)
+					end)
 				else
 					err = ("%s (could not prepare the plugin: %s)"):format(tostring(err), tostring(prep_err))
 				end
@@ -52,15 +81,17 @@ function M.run_sync(build, plugin)
 		elseif type(item) == "string" and item:match("%.lua$") then
 			-- A Lua build file is resolved relative to the plugin checkout and receives the same plugin table context
 			-- as a function build (including the prepared runtimepath).
-			local prepared, prep_err = prepare_plugin(plugin)
-			if not prepared then
-				return false, prep_err
-			end
-			local chunk, load_err = loadfile(plugin.dir .. "/" .. item)
-			if not chunk then
-				return false, tostring(load_err)
-			end
-			local ok, err = pcall(chunk, plugin)
+			local ok, err = with_cwd(plugin.dir, function()
+				local prepared, prep_err = prepare_plugin(plugin)
+				if not prepared then
+					error(prep_err, 0)
+				end
+				local chunk, load_err = loadfile(plugin.dir .. "/" .. item)
+				if not chunk then
+					error(load_err, 0)
+				end
+				return chunk(plugin)
+			end)
 			if not ok then
 				return false, tostring(err)
 			end
