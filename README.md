@@ -188,8 +188,10 @@ Returns structured data without network access or `git fetch`:
 ### `reload(specs?)`
 
 Re-runs the last `setup()` (or the given specs) to refresh triggers and plans. Loaded plugins stay
-loaded; a spec removed here is not unloaded. A failed `reload()` rolls back partial plan state and
-keeps the previous plan active.
+loaded; a spec removed here is not unloaded. A failed `reload()` rolls back partial plan state
+(yap-owned trigger groups, keymaps, command stubs, module preloads/loader state and option edits)
+and keeps the previous plan active; arbitrary side effects from hooks/plugins that already ran
+(sourced files, commands, globals, `package.loaded` entries) are not reverted.
 
 ## Options
 
@@ -259,10 +261,11 @@ the returned shapes matches string/list triggers.
 Builds run only for managed plugins during `sync()`/`update()`, in the temporary checkout before
 it is swapped in. An explicit `build = "*.lua"` path (resolved relative to the checkout) or an
 auto-detected `build.lua` / `build/init.lua` (`build.lua` wins when both exist) runs with the
-checkout as `cwd` and `plugin.dir`, receives a plugin table (`name`, `dir`, `spec`), and has the
-checkout prepared on `runtimepath` like a function build. `build = false` or an empty list
-disables auto-detection; list items (shell commands, `:` Ex commands, `.lua` files, functions) run
-in order. Local `dir`/`dev` checkouts never run builds (an explicit `build` warns unless
+checkout as `cwd` and `plugin.dir`, receives the same spec-derived plugin table as `init`/`config`
+(with `dir` pointing at the temporary checkout), and has the checkout prepared on `runtimepath`
+like a function build. Shell build commands use `$SHELL` (falling back to `'shell'`, then `sh`,
+with `/c` for `cmd.exe`). `build = false` or an empty list disables auto-detection; list items
+(shell commands, `:` Ex commands, `.lua` files, functions) run in order. Local `dir`/`dev` checkouts never run builds (an explicit `build` warns unless
 `silent = true`). Preparing a `:` build command sources the checkout's `plugin/`/`ftdetect/`
 files and then restores `runtimepath` and unloads Lua modules loaded from the temporary checkout;
 other side effects of sourced plugin code (commands, mappings, autocommands, globals, jobs) cannot
@@ -311,10 +314,12 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
   files ever being sourced.
 - Requiring a Lua or C module provided by an unloaded plugin (`lua/<module>.lua`,
   `lua/<module>/init.lua`, or `lua/<module>.so`/`.dll`) loads that plugin automatically, like
-  lazy.nvim. Set `module = false` to opt out (requiring such a module raises an explicit error
-  naming the plugin instead of loading it), or declare `module` explicitly for a module name that
-  does not match the checkout layout. Selecting `:colorscheme <name>` likewise loads the first
-  unloaded plugin that provides `colors/<name>.{lua,vim}`.
+  lazy.nvim. Candidate plugins are tried in normalized-name priority order, then deterministic id
+  order, preferring Lua providers over native libraries (and the native platform extension when
+  both `.so`/`.dll` exist). Set `module = false` to opt out (requiring such a module raises an
+  explicit error naming the plugin instead of loading it), or declare `module` explicitly for a
+  module name that does not match the checkout layout. Selecting `:colorscheme <name>` likewise
+  loads the first unloaded plugin that provides `colors/<name>.{lua,vim}`.
 - Package directories may contain `$`, `#`, `%`, commas and glob metacharacters; this covers both
   local `dir`/`dev` checkouts and managed installs under a special-character `pack_dir`. yap
   escapes them when sourcing `plugin/`, `ftdetect/` and `after/plugin/` files and when updating
