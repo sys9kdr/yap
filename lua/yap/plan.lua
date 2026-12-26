@@ -57,6 +57,18 @@ local function rtp_split(rtp)
 	end
 	local entries = {}
 	local start = 1
+	if not rtp:find("\\", 1, true) then
+		-- Common case: no escaped commas/backslashes. Plain C `find` per entry beats walking every byte in Lua.
+		while true do
+			local comma = rtp:find(",", start, true)
+			if not comma then
+				entries[#entries + 1] = rtp:sub(start)
+				return entries
+			end
+			entries[#entries + 1] = rtp:sub(start, comma - 1)
+			start = comma + 1
+		end
+	end
 	local i = 1
 	local len = #rtp
 	while i <= len do
