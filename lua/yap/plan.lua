@@ -313,6 +313,10 @@ local function build_plan(compiled, opts)
 	-- Inside a startup plugin.load(), a dependency loads with its dependent instead of deferring to VimEnter: lazy.nvim
 	-- recurses into deps within load(), so a non-lazy dep is configured before the eager plugin (measured at 306a055).
 	local eager_depth = 0
+	-- Local dirs loaded during the pre-plugin phase are put on 'runtimepath' only after the eager pass, in reverse
+	-- activation order. Prepend is LIFO, so reversing here makes Neovim source dependencies before dependents and
+	-- higher-priority locals before lower-priority ones.
+	local deferred_local_rtp
 
 	local manifest_cache
 	local manifest_loaded = false
@@ -842,8 +846,12 @@ local function build_plan(compiled, opts)
 			-- Add local dirs by exact path. Never `:packadd`: it resolves by basename across 'packpath', so a stale install
 			-- sharing the name wins and the user's dir is silently skipped. The `after/` sibling goes on 'runtimepath' too,
 			-- as it would through `:packadd`, so after/ftplugin and other `after/` runtime files work after a lazy load.
-			prepend_plugin_rtp(entry.dir)
-			rtp_index = nil
+			if phase == "before" and deferred_local_rtp then
+				deferred_local_rtp[#deferred_local_rtp + 1] = entry.dir
+			else
+				prepend_plugin_rtp(entry.dir)
+				rtp_index = nil
+			end
 			if not activate_only and phase ~= "before" then
 				source_glob(entry.dir, "/plugin", "/plugin/**/*.{lua,vim}")
 				source_glob(entry.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
@@ -1153,6 +1161,7 @@ local function build_plan(compiled, opts)
 	end
 
 	return function()
+		deferred_local_rtp = {}
 		run_inits()
 
 		-- Keymaps and command stubs have no group to clear. The sweep bodies parse only on a rebuild, when a previous plan left stubs.
@@ -1674,6 +1683,15 @@ local function build_plan(compiled, opts)
 			if not ok then
 				require("yap.internal.diag").warn(("failed to load %s: %s"):format(entry.id, tostring(err)))
 			end
+		end
+		if deferred_local_rtp then
+			for i = #deferred_local_rtp, 1, -1 do
+				prepend_plugin_rtp(deferred_local_rtp[i])
+			end
+			if #deferred_local_rtp > 0 then
+				rtp_index = nil
+			end
+			deferred_local_rtp = nil
 		end
 
 		-- Normally VeryLazy fires through the one-shot UIEnter autocmd. A plan built after startup fires now: UIEnter

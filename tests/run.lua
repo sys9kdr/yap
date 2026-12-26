@@ -743,6 +743,25 @@ test("compile: shared inline dependency stays active through an active parent", 
 	assert(compiled.registry["shared-dep"].pack_kind == "start", "shared dep lost its eager kind")
 end)
 
+test("startup: local eager dependencies source before their dependent", function()
+	local dep = new_dir("local-dep")
+	local parent = new_dir("local-parent")
+	write(vim.fs.joinpath(dep, "plugin/dep.lua"), "vim.g.local_dep_order = (vim.g.local_dep_order or '') .. 'D'\n")
+	write(vim.fs.joinpath(parent, "plugin/parent.lua"), "vim.g.local_dep_order = (vim.g.local_dep_order or '') .. 'P'\n")
+	run_child(
+		"local-dep-order",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'local-parent', dependencies = { { dir = %q, name = 'local-dep' } } },"):format(
+				parent,
+				dep
+			),
+			"})",
+		}, "\n"),
+		"assert(vim.g.local_dep_order == 'DP', 'source order ' .. tostring(vim.g.local_dep_order))"
+	)
+end)
+
 test("startup: local dir loads after/ runtime files in native packadd order", function()
 	local dir = new_dir("local-after-order")
 	write(vim.fs.joinpath(dir, "ftplugin/yap-after-ft.lua"), "vim.g.ft_order = (vim.g.ft_order or '') .. 'base;'\n")
