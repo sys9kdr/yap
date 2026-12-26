@@ -194,12 +194,12 @@ local function plugin_view(id, entry, pack_dir, overrides)
 		build = entry.build,
 		module = entry.module,
 		data = entry.data,
-		config = entry.raw_config,
+		config = entry.spec and entry.spec.config,
 		init = entry.init,
-		event = entry.event,
-		cmd = entry.cmd,
-		ft = entry.ft,
-		keys = entry.keys,
+		event = entry.spec and entry.spec.event,
+		cmd = entry.spec and entry.spec.cmd,
+		ft = entry.spec and entry.spec.ft,
+		keys = entry.spec and entry.spec.keys,
 		dependencies = entry.dependencies,
 	}
 end
@@ -230,6 +230,7 @@ local function resolve_verdicts(registry, pack_dir)
 	end
 
 	local enabled_ok, cond_ok = {}, {}
+	local inline_ids
 	for id, entry in pairs(registry) do
 		local en = entry.enabled
 		if type(en) == "function" then
@@ -243,47 +244,46 @@ local function resolve_verdicts(registry, pack_dir)
 		else
 			cond_ok[id] = cd ~= false
 		end
+		if entry.inline_dep then
+			inline_ids = inline_ids or {}
+			inline_ids[#inline_ids + 1] = id
+		end
 	end
 
 	-- Inline dependencies are declared only through their parents. If every parent is disabled, drop the dep too,
 	-- cascading to its own inline deps; lazy.nvim removes the disabled plugin's dependency fragments. Demoted deps
 	-- move to opt/ so Neovim's native start scan cannot source them behind the plan's back.
-	local inline_ids = {}
-	for id, entry in pairs(registry) do
-		if entry.inline_dep then
-			inline_ids[#inline_ids + 1] = id
-		end
-	end
-	if #inline_ids > 0 then
-		local active = {}
-		for id in pairs(registry) do
-			active[id] = enabled_ok[id] and cond_ok[id]
-		end
-		local changed = true
-		while changed do
-			changed = false
-			for _, id in ipairs(inline_ids) do
-				if active[id] then
-					local parents = registry[id].dep_parents
-					local reachable = parents == nil or #parents == 0
-					if not reachable then
-						for _, parent_id in ipairs(parents) do
-							if active[parent_id] then
-								reachable = true
-								break
-							end
-						end
-					end
-					if not reachable then
-						active[id] = false
-						enabled_ok[id] = false
-						changed = true
+	if inline_ids then
+		local active_cache = {}
+		local function active(id)
+			if not (enabled_ok[id] and cond_ok[id]) then
+				return false
+			end
+			local entry = registry[id]
+			if not entry.inline_dep then
+				return true
+			end
+			local cached = active_cache[id]
+			if cached ~= nil then
+				return cached
+			end
+			active_cache[id] = false -- cycle guard; compile already rejects dependency cycles
+			local parents = entry.dep_parents
+			local reachable = parents == nil or #parents == 0
+			if not reachable then
+				for _, parent_id in ipairs(parents) do
+					if active(parent_id) then
+						reachable = true
+						break
 					end
 				end
 			end
+			active_cache[id] = reachable
+			return reachable
 		end
 		for _, id in ipairs(inline_ids) do
-			if not active[id] then
+			if not active(id) then
+				enabled_ok[id] = false
 				local entry = registry[id]
 				entry.eager = false
 				entry.pack_kind = "opt"

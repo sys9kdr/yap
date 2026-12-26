@@ -1115,9 +1115,10 @@ local function compile(specs, opts)
 	-- `after` names derived from deps live here, not on user specs: a spec table may be passed to lazy.nvim later.
 	local dep_after = {}
 	-- Inline dependency graph: top-level specs stay active per their own verdict; an expanded inline dep is active
-	-- only while at least one parent stays active (lazy.nvim drops a disabled plugin's inline deps).
-	local inline_specs = {}
-	local dep_parents_by_id = {}
+	-- only while at least one parent stays active (lazy.nvim drops a disabled plugin's inline deps). Allocated only
+	-- when a dependency actually appears, so dependency-free configs pay nothing.
+	local inline_specs
+	local dep_parents_by_id
 
 	--- Expand one spec's dependencies recursively, deepest first, so `after` always points at a registered id. Top-level
 	--- names are referenced, not re-registered (lazy.nvim's fragment merge is out of scope).
@@ -1159,6 +1160,7 @@ local function compile(specs, opts)
 			local existing_expanded = (dep_src and expanded_srcs[dep_src]) or (expanded_names[dep_name] and dep_name)
 			local target = existing_top or existing_expanded or dep_name
 			if parent_id then
+				dep_parents_by_id = dep_parents_by_id or {}
 				local parents = dep_parents_by_id[target]
 				if not parents then
 					parents = {}
@@ -1182,6 +1184,7 @@ local function compile(specs, opts)
 						cached_src[dep_spec] = dep_src
 					end
 					expand_dependencies(dep_spec, ("dependency %q"):format(dep_name))
+					inline_specs = inline_specs or {}
 					inline_specs[dep_spec] = true
 					expanded[#expanded + 1] = dep_spec
 				end
@@ -1367,7 +1370,7 @@ local function compile(specs, opts)
 			local_plugin = is_local,
 			init = spec.init,
 			config = config,
-			raw_config = spec.config,
+			spec = spec,
 			cond = spec.cond,
 			enabled = enabled,
 			after = after,
@@ -1387,14 +1390,10 @@ local function compile(specs, opts)
 			commit = spec.commit,
 			pin = spec.pin == true,
 			data = spec.data,
-			event = spec.event,
-			cmd = spec.cmd,
-			ft = spec.ft,
-			keys = spec.keys,
 			dependencies = dep_after[spec],
 			pkg = (not is_local) and pkg or nil,
-			inline_dep = inline_specs[spec] or nil,
-			dep_parents = inline_specs[spec] and dep_parents_by_id[name] or nil,
+			inline_dep = inline_specs and inline_specs[spec] or nil,
+			dep_parents = inline_specs and inline_specs[spec] and dep_parents_by_id[name] or nil,
 		}
 
 		ids[#ids + 1] = name
