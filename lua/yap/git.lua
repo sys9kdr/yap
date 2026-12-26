@@ -771,12 +771,16 @@ end
 
 --- A checkout must contain every tracked file at HEAD. Git can exit 0 after failing to unpack missing blobs
 --- (notably a local clone of a partial checkout loses its promisor config); diff catches missing files and
---- missing objects before a temporary checkout is swapped in or restored.
+--- missing objects before a temporary checkout is swapped in or restored. Only deletions/missing objects count as
+--- corruption: local modifications are preserved by update rather than treated as a broken checkout.
 ---@param cwd string
 function M.verify(cwd)
-	local res = M.run({ "diff", "--quiet", "--no-ext-diff", "--no-textconv", "HEAD", "--" }, { cwd = cwd })
+	local res = M.run(
+		{ "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--diff-filter=D", "HEAD", "--" },
+		{ cwd = cwd }
+	)
 	if res.code ~= 0 then
-		local detail = res.stderr ~= "" and res.stderr or "working tree does not match HEAD"
+		local detail = res.stderr ~= "" and res.stderr or "tracked files are missing from the working tree"
 		error(("checkout verification failed: %s"):format(detail), 0)
 	end
 end

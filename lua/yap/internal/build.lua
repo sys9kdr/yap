@@ -35,6 +35,33 @@ local function prepare_plugin(plugin)
 	return true
 end
 
+--- Was the Ex command invoked by `item` already defined before the build started? A missing command is retried only
+--- after preparation; an existing command whose callback raises an E492-like error must not be run twice.
+---@param item string
+---@return boolean
+local function command_defined(item)
+	local ok, parsed = pcall(vim.api.nvim_parse_cmd, item, {})
+	local name = ok and type(parsed) == "table" and parsed.cmd or nil
+	if type(name) ~= "string" or name == "" then
+		local missing = tostring(parsed):match("Not an editor command: ([^\n]+)")
+		if missing then
+			missing = missing:gsub("^%s*:?%s*", "")
+			missing = missing:gsub("^[%d%,%.%$%%'<>%-]+", "")
+			missing = missing:gsub("!.*$", "")
+			name = missing:match("^([%a_][%w_]*)")
+		end
+	end
+	if type(name) ~= "string" or name == "" then
+		local rest = item:gsub("^%s*:?%s*", "")
+		name = rest:match("^([%a_][%w_]*)")
+	end
+	if type(name) ~= "string" or name == "" then
+		-- Cannot prove the command was absent: be conservative and never retry.
+		return true
+	end
+	return vim.fn.exists(":" .. name) ~= 0
+end
+
 ---@param build string|fun(plugin: table)|(string|fun(plugin: table))[]
 ---@param plugin { name: string, dir: string, spec: table, prepare?: fun() }
 ---@return boolean ok
@@ -55,10 +82,11 @@ function M.run_sync(build, plugin)
 				return false, tostring(err)
 			end
 		elseif type(item) == "string" and item:sub(1, 1) == ":" then
+			local defined_before = command_defined(item)
 			local ok, err = with_cwd(plugin.dir, function()
 				return vim.cmd(item)
 			end)
-			if not ok and plugin.prepare and tostring(err):find("Not an editor command", 1, true) then
+			if not ok and not defined_before and plugin.prepare and tostring(err):find("Not an editor command", 1, true) then
 				local prepared, prep_err = with_cwd(plugin.dir, function()
 					local ok_prep, err_prep = pcall(plugin.prepare)
 					if not ok_prep then

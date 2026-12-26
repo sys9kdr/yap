@@ -4,6 +4,7 @@
 local atomic = require("yap.internal.atomic")
 local git = require("yap.git")
 local locklib = require("yap.lock")
+local pathlib = require("yap.internal.path")
 
 local uv = vim.uv
 local M = {}
@@ -149,7 +150,7 @@ local function clean_temps(opts)
 				if not name then
 					break
 				end
-				local base, tag, pid = atomic.parse_temp_name(name)
+				local base, tag, pid, seq = atomic.parse_temp_name(name)
 				if base then
 					local full = vim.fs.joinpath(dir, name)
 					local live = other_live_pid(pid)
@@ -166,7 +167,7 @@ local function clean_temps(opts)
 						if live then
 							group.live = true
 						else
-							group.paths[#group.paths + 1] = full
+							group.paths[#group.paths + 1] = { path = full, pid = pid or 0, seq = seq or 0 }
 						end
 					end
 				end
@@ -174,19 +175,27 @@ local function clean_temps(opts)
 			for base, group in pairs(backups) do
 				local dest = vim.fs.joinpath(dir, base)
 				local list = group.paths
-				table.sort(list)
+				table.sort(list, function(a, b)
+					if a.pid ~= b.pid then
+						return a.pid < b.pid
+					end
+					if a.seq ~= b.seq then
+						return a.seq < b.seq
+					end
+					return a.path < b.path
+				end)
 				if not group.live then
 					if not exists(dest) then
-						-- Restore the lexicographically last backup; if restore fails keep backups rather than deleting them.
+						-- Restore the highest numeric backup suffix; if restore fails keep backups rather than deleting them.
 						local restore = table.remove(list)
 						if restore then
 							pcall(vim.fn.mkdir, dir, "p")
-							uv.fs_rename(restore, dest)
+							uv.fs_rename(restore.path, dest)
 						end
 					end
 					if exists(dest) then
 						for _, backup in ipairs(list) do
-							pcall(rm, backup)
+							pcall(rm, backup.path)
 						end
 					end
 				elseif exists(dest) then
@@ -194,7 +203,7 @@ local function clean_temps(opts)
 					-- still be discarded when the destination is present. If the destination is missing, leave dead
 					-- backups for a later run instead of racing the live swap with a restore.
 					for _, backup in ipairs(list) do
-						pcall(rm, backup)
+						pcall(rm, backup.path)
 					end
 				end
 			end
@@ -304,6 +313,22 @@ end
 ---@return boolean
 local function origin_matches(cwd, src)
 	return origin_url(cwd) == src
+end
+
+--- Does `path` look like the checkout yap recorded in `data`? A lock entry alone is not enough: the directory must
+--- still be a git checkout whose origin matches the locked source, so a foreign repository at the other package-kind
+--- path is preserved instead of being moved or deleted.
+---@param path string
+---@param data table?
+---@return boolean
+local function managed_checkout(path, data)
+	if type(data) ~= "table" or type(data.src) ~= "string" or data.src == "" then
+		return false
+	end
+	if not exists(path) or not git.is_repo(path) then
+		return false
+	end
+	return origin_matches(path, data.src)
 end
 
 --- Copy remote-tracking refs from an existing checkout to its local clone. `git clone <existing>` maps local branches to
@@ -424,15 +449,25 @@ end
 ---@param name string
 ---@return boolean
 local function module_in_temp(temp, name)
-	if type(name) ~= "string" or name == "" or name:find("[^%w_%.%-]") then
+	if type(name) ~= "string" or name == "" or name:find("[^%w_%./%-]") then
 		return false
 	end
 	local rel = name:gsub("%.", "/")
 	if rel:find("//", 1, true) or rel:sub(1, 1) == "/" or rel:sub(-1) == "/" then
 		return false
 	end
+	for segment in (rel .. "/"):gmatch("([^/]*)/") do
+		if segment == "" or segment == "." or segment == ".." then
+			return false
+		end
+	end
 	for _, root in ipairs({ temp .. "/lua/", temp .. "/after/lua/" }) do
-		if uv.fs_stat(root .. rel .. ".lua") or uv.fs_stat(root .. rel .. "/init.lua") then
+		if
+			uv.fs_stat(root .. rel .. ".lua")
+			or uv.fs_stat(root .. rel .. "/init.lua")
+			or uv.fs_stat(root .. rel .. ".so")
+			or uv.fs_stat(root .. rel .. ".dll")
+		then
 			return true
 		end
 	end
@@ -442,10 +477,19 @@ end
 ---@param temp string
 ---@param before table<string, any>
 local function clear_temp_modules(temp, before)
+	local changed = {}
 	for name, value in pairs(package.loaded) do
 		if before[name] ~= value and module_in_temp(temp, name) then
-			package.loaded[name] = nil
+			changed[name] = true
 		end
+	end
+	for name, value in pairs(before) do
+		if package.loaded[name] ~= value and module_in_temp(temp, name) then
+			changed[name] = true
+		end
+	end
+	for name in pairs(changed) do
+		package.loaded[name] = before[name]
 	end
 end
 
@@ -477,19 +521,20 @@ local function run_build(entry, temp)
 	--- side effects are intentional (a `:` build command may be defined by plugin/) and cannot be undone safely in
 	--- general. We do restore 'runtimepath' and unload Lua modules resolved from the temporary checkout afterwards.
 	local prepared = false
+	local original_rtp = vim.o.runtimepath
 	local function ensure_prepared()
 		if prepared then
 			return
 		end
 		prepared = true
-		vim.opt.rtp:prepend(temp)
+		pathlib.prepend_rtp(temp)
 		if vim.fn.isdirectory(temp .. "/after") == 1 then
-			vim.opt.rtp:append(temp .. "/after")
+			pathlib.append_rtp(temp .. "/after")
 		end
+		local escaped = pathlib.glob_escape(temp)
 		for _, pattern in ipairs({ "/plugin/**/*.{lua,vim}", "/ftdetect/*.{lua,vim}" }) do
-			local escaped = temp:gsub("[\\%[%]{}*?]", "\\%0")
 			for _, file in ipairs(vim.fn.glob(escaped .. pattern, true, true)) do
-				pcall(vim.cmd.source, file)
+				pcall(pathlib.safe_source, file)
 			end
 		end
 	end
@@ -508,13 +553,7 @@ local function run_build(entry, temp)
 	end
 	pcall(clear_temp_modules, temp, loaded_before)
 	if prepared then
-		local keep = {}
-		for _, p in ipairs(vim.opt.rtp:get()) do
-			if p ~= temp and p ~= temp .. "/after" then
-				keep[#keep + 1] = p
-			end
-		end
-		vim.opt.rtp = keep
+		vim.o.runtimepath = original_rtp
 	end
 	if not ok then
 		return false, tostring(err)
@@ -557,6 +596,7 @@ function M.sync(compiled, opts)
 	local existing = {} ---@type table[]
 	local failures = {} ---@type table[]
 	local relocations = {} ---@type table[]
+	local reloc_by_id = {}
 
 	local source_changed = {}
 	for _, id in ipairs(ordered_ids(compiled)) do
@@ -587,11 +627,14 @@ function M.sync(compiled, opts)
 			end
 
 			-- A plugin that changed start/opt placement can be moved without a network round trip. Only move a
-			-- checkout recorded in the lockfile; leave unmanaged directories alone. Defer the rename until after
-			-- confirmation so cancelling leaves both directories and the manifest untouched.
+			-- checkout recorded in the lockfile whose origin still matches that entry; leave foreign directories
+			-- alone. Defer the rename until after confirmation/validation so cancelling or failing leaves both
+			-- directories and the manifest untouched.
 			if not skip and not path_exists and exists(other) and not changed and git.is_repo(other) then
-				if data ~= nil then
-					relocations[#relocations + 1] = { entry = entry, from = other, to = path }
+				if managed_checkout(other, data) then
+					local reloc = { entry = entry, from = other, to = path }
+					relocations[#relocations + 1] = reloc
+					reloc_by_id[id] = reloc
 					installed = true
 					check_path = other
 				else
@@ -620,34 +663,24 @@ function M.sync(compiled, opts)
 			end
 		end
 	end
-	if #installs > 0 and not confirm(installs, ("Install %d plugin(s)"):format(#installs), opts) then
-		return { installed = {}, repaired = {}, failed = {}, cancelled = true }
-	end
-
-	if #relocations > 0 then
-		local blocked = {}
-		for _, reloc in ipairs(relocations) do
-			pcall(vim.fn.mkdir, vim.fs.dirname(reloc.to), "p")
-			local ok, err = uv.fs_rename(reloc.from, reloc.to)
-			if ok then
-				manifest_dirty = true
-			else
-				blocked[reloc.entry.id] = true
-				failures[#failures + 1] = { id = reloc.entry.id, err = ("move failed: %s"):format(tostring(err)) }
-			end
+	if #installs > 0 or #relocations > 0 then
+		local confirm_entries = {}
+		for _, entry in ipairs(installs) do
+			confirm_entries[#confirm_entries + 1] = entry
 		end
-		if next(blocked) then
-			local function filter_blocked(list)
-				local out = {}
-				for _, item in ipairs(list) do
-					if not blocked[item.id] then
-						out[#out + 1] = item
-					end
-				end
-				return out
-			end
-			installs = filter_blocked(installs)
-			existing = filter_blocked(existing)
+		for _, reloc in ipairs(relocations) do
+			confirm_entries[#confirm_entries + 1] = reloc.entry
+		end
+		local action
+		if #installs > 0 and #relocations > 0 then
+			action = ("Install %d plugin(s) and relocate %d"):format(#installs, #relocations)
+		elseif #installs > 0 then
+			action = ("Install %d plugin(s)"):format(#installs)
+		else
+			action = ("Relocate %d plugin(s)"):format(#relocations)
+		end
+		if not confirm(confirm_entries, action, opts) then
+			return { installed = {}, repaired = {}, failed = {}, cancelled = true }
 		end
 	end
 
@@ -681,9 +714,14 @@ function M.sync(compiled, opts)
 			if build_ok and built then
 				local swap_ok, swap_err = pcall(swap, prep.temp, M.install_path(entry, opts))
 				if swap_ok then
+					local reloc = reloc_by_id[entry.id]
+					if reloc and exists(reloc.from) then
+						rm(reloc.from)
+					end
 					if source_changed[entry.id] then
 						local other = other_kind_path(entry, opts)
-						if exists(other) and git.is_repo(other) then
+						local old_data = lock.plugins[entry.id]
+						if managed_checkout(other, old_data) then
 							rm(other)
 						end
 					end
@@ -715,12 +753,15 @@ function M.sync(compiled, opts)
 	local repaired = {}
 	local broken
 	for _, entry in ipairs(existing) do
-		local path = M.install_path(entry, opts)
+		local reloc = reloc_by_id[entry.id]
+		local path = reloc and reloc.from or M.install_path(entry, opts)
 		local ok, head = pcall(git.head, path)
 		if ok and head then
 			local data = lock.plugins[entry.id]
+			local entry_failed = false
 			if not lock_entry_matches(entry, data, head) then
 				if data and data.rev and data.rev ~= head then
+					entry_failed = true
 					failures[#failures + 1] = {
 						id = entry.id,
 						err = ("lock mismatch: checkout HEAD %s does not match locked revision %s"):format(
@@ -729,6 +770,7 @@ function M.sync(compiled, opts)
 						),
 					}
 				elseif not head_satisfies_constraint(entry, path, head) then
+					entry_failed = true
 					failures[#failures + 1] = {
 						id = entry.id,
 						err = ("checkout HEAD %s does not satisfy the declared revision constraint"):format(head:sub(1, 8)),
@@ -740,6 +782,18 @@ function M.sync(compiled, opts)
 					lock_dirty = true
 					manifest_dirty = true
 					repaired[#repaired + 1] = entry.id
+				end
+			end
+			if reloc and not entry_failed then
+				pcall(vim.fn.mkdir, vim.fs.dirname(reloc.to), "p")
+				local moved, move_err = uv.fs_rename(reloc.from, reloc.to)
+				if moved then
+					manifest_dirty = true
+				else
+					failures[#failures + 1] = {
+						id = entry.id,
+						err = ("move failed: %s"):format(tostring(move_err)),
+					}
 				end
 			end
 		else
@@ -782,6 +836,7 @@ function M.update(compiled, names, opts)
 	local selflib = require("yap.internal.self")
 	local lock_dirty = false
 	local manifest_dirty = false
+	clean_temps(opts)
 	-- yap itself, when installed as a git clone, is updated in place alongside the plugins (disable with `self = false`).
 	-- Skipped for `target = "lockfile"`: a revert run must not advance anything.
 	local self_entry = opts.self ~= false and opts.target ~= "lockfile" and selflib.detect(opts) or nil
@@ -813,6 +868,7 @@ function M.update(compiled, names, opts)
 
 	local results = {}
 	local self_result ---@type table?
+	local pending_relocs = {}
 	local tasks = {}
 	if #candidates > 0 or (self_entry and (not filter or filter["yap"])) then
 		git.version()
@@ -833,30 +889,27 @@ function M.update(compiled, names, opts)
 			local other = other_kind_path(entry, opts)
 			local path_exists = exists(path)
 			local is_installed = path_exists and git.is_repo(path)
+			local check_path = path
 			local fail_err
 			if path_exists and not is_installed and data.src == nil then
 				fail_err = "install path exists and is not a yap-managed checkout"
 			end
 			if not fail_err and not is_installed and exists(other) and git.is_repo(other) then
-				if data.src == entry.src then
-					vim.fn.mkdir(vim.fs.dirname(path), "p")
-					local ok, err = uv.fs_rename(other, path)
-					if ok then
-						is_installed = true
-						manifest_dirty = true
-					else
-						fail_err = ("move failed: %s"):format(tostring(err))
-					end
+				if data.src == entry.src and managed_checkout(other, data) then
+					-- Defer the move until after validation and confirmation; operations below use the old location.
+					pending_relocs[id] = { entry = entry, from = other, to = path }
+					is_installed = true
+					check_path = other
 				elseif data.src == nil then
 					fail_err = "install path exists at the other package kind and is not yap-managed"
 				end
 			end
-			if not fail_err and is_installed and data.src == nil and not origin_matches(path, entry.src) then
+			if not fail_err and is_installed and data.src == nil and not origin_matches(check_path, entry.src) then
 				fail_err = "existing checkout origin does not match declared source"
 			end
 			local source_switched = is_installed and data.src ~= nil and data.src ~= entry.src
 			-- Legacy partial checkouts are always replaced by a fresh full clone, even at the same revision.
-			local partial = is_installed and git.is_partial(path)
+			local partial = is_installed and git.is_partial(check_path)
 
 			tasks[i] = function()
 				if fail_err then
@@ -877,7 +930,7 @@ function M.update(compiled, names, opts)
 							new_rev = prep.rev,
 							label = prep.label,
 							install = not is_installed,
-							old_rev = source_switched and select(2, pcall(git.head, path)) or nil,
+							old_rev = source_switched and select(2, pcall(git.head, check_path)) or nil,
 						}
 					else
 						results[i] = { kind = "fail", err = tostring(prep) }
@@ -888,14 +941,14 @@ function M.update(compiled, names, opts)
 				local ok, res_or_err = pcall(function()
 					if not opts.offline then
 						progress(("yap: fetching %s"):format(id))
-						git.fetch(path)
+						git.fetch(check_path)
 					end
-					local old_rev = git.head(path)
-					local new_rev, label = git.resolve(entry, path, { locked_rev = locked })
+					local old_rev = git.head(check_path)
+					local new_rev, label = git.resolve(entry, check_path, { locked_rev = locked })
 					if new_rev == old_rev and not partial then
 						-- Explicit updates verify the existing working tree; a checkout with missing/corrupt tracked files
 						-- falls through to a fresh local clone/checkout repair. No-op sync stays verification-free.
-						if pcall(git.verify, path) then
+						if pcall(git.verify, check_path) then
 							return { kind = "unchanged", old_rev = old_rev }
 						end
 					end
@@ -905,8 +958,8 @@ function M.update(compiled, names, opts)
 					local temp = temp_path(entry, opts)
 					rm(temp)
 					local clone_ok, clone_err = pcall(function()
-						git.clone(entry.src, temp, { existing = path })
-						copy_remote_refs(path, temp)
+						git.clone(entry.src, temp, { existing = check_path })
+						copy_remote_refs(check_path, temp)
 						git.checkout(temp, new_rev)
 					end)
 					if not clone_ok then
@@ -950,6 +1003,7 @@ function M.update(compiled, names, opts)
 
 	local changes = {} ---@type table[]
 	local failures = {} ---@type table[]
+	local unchanged_relocs = {} ---@type table[]
 	for i, entry in ipairs(candidates) do
 		local r = results[i]
 		if not r then
@@ -957,12 +1011,18 @@ function M.update(compiled, names, opts)
 		elseif r.kind == "unchanged" then
 			unchanged[#unchanged + 1] = entry.id
 			local data = lock.plugins[entry.id]
+			local reloc = pending_relocs[entry.id]
 			if not lock_entry_matches(entry, data, r.old_rev) then
 				data = data or {}
 				update_lock_entry(entry, data, r.old_rev)
 				lock.plugins[entry.id] = data
 				lock_dirty = true
-				manifest_dirty = true
+				if not reloc then
+					manifest_dirty = true
+				end
+			end
+			if reloc then
+				unchanged_relocs[#unchanged_relocs + 1] = { id = entry.id, reloc = reloc }
 			end
 		elseif r.kind == "change" then
 			changes[#changes + 1] = r
@@ -971,10 +1031,27 @@ function M.update(compiled, names, opts)
 		end
 	end
 
+	local function apply_unchanged_relocs()
+		for _, item in ipairs(unchanged_relocs) do
+			local reloc = item.reloc
+			pcall(vim.fn.mkdir, vim.fs.dirname(reloc.to), "p")
+			local moved, move_err = uv.fs_rename(reloc.from, reloc.to)
+			if moved then
+				manifest_dirty = true
+			else
+				failures[#failures + 1] = {
+					id = item.id,
+					err = ("move failed: %s"):format(tostring(move_err)),
+				}
+			end
+		end
+	end
+
 	local self_change = self_result ~= nil and self_result.state == "update-available" and self_result or nil
 	local self_report = self_result
 
 	if #changes == 0 and not self_change then
+		apply_unchanged_relocs()
 		if manifest_dirty or not exists(manifestlib.path(root)) then
 			rebuild_manifest(root, nil, failures)
 		end
@@ -1037,11 +1114,18 @@ function M.update(compiled, names, opts)
 			rm(c.temp)
 		else
 			local path = M.install_path(c.entry, opts)
+			local reloc = pending_relocs[c.entry.id]
+			local old_data = lock.plugins[c.entry.id]
 			local ok, err = pcall(function()
 				swap(c.temp, path)
-				local other = other_kind_path(c.entry, opts)
-				if exists(other) and git.is_repo(other) then
-					rm(other)
+				if reloc and exists(reloc.from) then
+					rm(reloc.from)
+				end
+				if old_data and old_data.src ~= nil and old_data.src ~= c.entry.src then
+					local other = other_kind_path(c.entry, opts)
+					if managed_checkout(other, old_data) then
+						rm(other)
+					end
 				end
 				local data = lock.plugins[c.entry.id] or {}
 				update_lock_entry(c.entry, data, c.new_rev)
@@ -1061,6 +1145,8 @@ function M.update(compiled, names, opts)
 			end
 		end
 	end
+
+	apply_unchanged_relocs()
 
 	if self_change then
 		local ok, old_or_err, new =
@@ -1180,6 +1266,13 @@ function M.status(compiled, opts)
 				elseif not data then
 					info.state = "unmanaged"
 					unmanaged[#unmanaged + 1] = id
+				elseif data.src ~= entry.src then
+					info.state = "mismatch"
+					info.error = ("lock source %s does not match declared source %s"):format(
+						tostring(data.src),
+						tostring(entry.src)
+					)
+					mismatch[#mismatch + 1] = id
 				elseif info.locked_rev and info.rev and info.locked_rev ~= info.rev then
 					info.state = "mismatch"
 					mismatch[#mismatch + 1] = id

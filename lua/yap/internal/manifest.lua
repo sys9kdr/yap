@@ -118,6 +118,78 @@ function M.build(pack_dir, broken)
 	return { version = MANIFEST_VERSION, plugins = plugins }
 end
 
+---@param value any
+---@return boolean
+local function has_control(value)
+	if type(value) ~= "string" then
+		return true
+	end
+	for i = 1, #value do
+		local b = value:byte(i)
+		if b < 32 or b == 127 then
+			return true
+		end
+	end
+	return false
+end
+
+---@param value any
+---@return boolean
+local function is_dense_array(value)
+	if type(value) ~= "table" then
+		return false
+	end
+	if vim.islist and not vim.islist(value) then
+		return false
+	end
+	local n = #value
+	local count = 0
+	for key in pairs(value) do
+		if type(key) ~= "number" or key < 1 or key > n or key % 1 ~= 0 then
+			return false
+		end
+		count = count + 1
+	end
+	return count == n
+end
+
+---@param value any
+---@return boolean
+local function safe_main(value)
+	if type(value) ~= "string" or value == "" or has_control(value) then
+		return false
+	end
+	if value == "." or value == ".." or value:find("%.%.") or value:find("[/\\]") or value:match("^%a:") then
+		return false
+	end
+	return true
+end
+
+---@param value any
+---@return boolean
+local function safe_after_file(value)
+	if type(value) ~= "string" or value == "" or has_control(value) then
+		return false
+	end
+	if value:sub(1, 1) == "/" or value:find("\\", 1, true) or value:match("^%a:") then
+		return false
+	end
+	local prefix = "after/plugin/"
+	if value:sub(1, #prefix) ~= prefix then
+		return false
+	end
+	local rest = value:sub(#prefix + 1)
+	if rest == "" or rest:find("//", 1, true) or rest:sub(-1) == "/" then
+		return false
+	end
+	for segment in (rest .. "/"):gmatch("([^/]*)/") do
+		if segment == "" or segment == "." or segment == ".." then
+			return false
+		end
+	end
+	return true
+end
+
 ---@param pack_dir string
 ---@return table?
 function M.read(pack_dir)
@@ -136,18 +208,18 @@ function M.read(pack_dir)
 		if entry.kind ~= "start" and entry.kind ~= "opt" then
 			return nil
 		end
-		if entry.main ~= nil and entry.main ~= false and type(entry.main) ~= "string" then
+		if entry.main ~= nil and entry.main ~= false and not safe_main(entry.main) then
 			return nil
 		end
 		if type(entry.has_after_dir) ~= "boolean" then
 			return nil
 		end
 		if entry.after_files ~= nil then
-			if type(entry.after_files) ~= "table" then
+			if not is_dense_array(entry.after_files) then
 				return nil
 			end
 			for i = 1, #entry.after_files do
-				if type(entry.after_files[i]) ~= "string" then
+				if not safe_after_file(entry.after_files[i]) then
 					return nil
 				end
 			end

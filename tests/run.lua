@@ -600,6 +600,155 @@ test("installer: sync defers start/opt relocation until after confirmation", fun
 	end
 end)
 
+test("installer: sync confirms relocation-only changes", function()
+	local repo = make_repo("sync-reloc-only", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-sync-reloc-only"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local manifest_path = vim.fs.joinpath(pack_dir, ".yap-manifest.json")
+	local url = "file://" .. repo
+	yap.setup({ { url = url, name = "demo", lazy = true } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local start_dir = vim.fs.joinpath(pack_dir, "start", "demo")
+	local opt_dir = vim.fs.joinpath(pack_dir, "opt", "demo")
+	assert(vim.fn.isdirectory(opt_dir) == 1 and vim.fn.isdirectory(start_dir) == 0, "initial kind wrong")
+	assert(vim.json.decode(read(manifest_path)).plugins.demo.kind == "opt", "initial manifest kind mismatch")
+
+	local orig_uis = vim.api.nvim_list_uis
+	local orig_confirm = vim.fn.confirm
+	local ok, err = pcall(function()
+		vim.api.nvim_list_uis = function()
+			return { {} }
+		end
+		local asked = 0
+		vim.fn.confirm = function()
+			asked = asked + 1
+			return 2
+		end
+		yap.setup({ { url = url, name = "demo" } }, opts)
+		local cancelled = yap.sync({ confirm = true })
+		assert(cancelled.cancelled == true and asked == 1, vim.inspect(cancelled))
+		assert(
+			vim.fn.isdirectory(opt_dir) == 1 and vim.fn.isdirectory(start_dir) == 0,
+			"cancelled relocation-only sync moved checkout"
+		)
+		assert(
+			vim.json.decode(read(manifest_path)).plugins.demo.kind == "opt",
+			"cancelled relocation-only sync changed manifest"
+		)
+		vim.fn.confirm = function()
+			asked = asked + 1
+			return 1
+		end
+		local applied = yap.sync({ confirm = true })
+		assert(#applied.failed == 0 and asked == 2, vim.inspect(applied))
+		assert(
+			vim.fn.isdirectory(start_dir) == 1 and vim.fn.isdirectory(opt_dir) == 0,
+			"confirmed relocation-only sync did not move checkout"
+		)
+		assert(
+			vim.json.decode(read(manifest_path)).plugins.demo.kind == "start",
+			"confirmed relocation-only sync manifest kind wrong"
+		)
+	end)
+	vim.api.nvim_list_uis = orig_uis
+	vim.fn.confirm = orig_confirm
+	if not ok then
+		error(err, 0)
+	end
+end)
+
+test("installer: update defers relocation until confirmation", function()
+	local repo = make_repo("update-reloc-confirm", {
+		{ tag = "v1.0.0", value = "one" },
+		{ tag = "v1.1.0", value = "two" },
+	})
+	local pack_dir = vim.fs.joinpath(new_dir("pack-update-reloc-confirm"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local manifest_path = vim.fs.joinpath(pack_dir, ".yap-manifest.json")
+	local opts = setup_opts(pack_dir)
+	local url = "file://" .. repo
+	yap.setup({ { url = url, name = "demo", version = "1.0.0" } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local start_dir = vim.fs.joinpath(pack_dir, "start", "demo")
+	local opt_dir = vim.fs.joinpath(pack_dir, "opt", "demo")
+	local lock_before = read(lock_path)
+	assert(vim.json.decode(read(manifest_path)).plugins.demo.kind == "start", "initial manifest kind mismatch")
+
+	local orig_uis = vim.api.nvim_list_uis
+	local orig_confirm = vim.fn.confirm
+	local ok, err = pcall(function()
+		vim.api.nvim_list_uis = function()
+			return { {} }
+		end
+		local asked = 0
+		vim.fn.confirm = function()
+			asked = asked + 1
+			return 2
+		end
+		yap.setup({ { url = url, name = "demo", lazy = true } }, opts)
+		local cancelled = yap.update(nil, { confirm = true, self = false })
+		assert(cancelled.cancelled == true and asked == 1, vim.inspect(cancelled))
+		assert(
+			vim.fn.isdirectory(start_dir) == 1 and vim.fn.isdirectory(opt_dir) == 0,
+			"cancelled update relocated checkout"
+		)
+		assert(read(lock_path) == lock_before, "cancelled update rewrote lockfile")
+		assert(vim.json.decode(read(manifest_path)).plugins.demo.kind == "start", "cancelled update changed manifest kind")
+		assert(
+			#vim.fn.glob(vim.fs.joinpath(pack_dir, "start/*.yap-tmp-*"), false, true) == 0,
+			"cancelled update left temporary checkout"
+		)
+		vim.fn.confirm = function()
+			asked = asked + 1
+			return 1
+		end
+		local applied = yap.update(nil, { confirm = true, self = false })
+		assert(#applied.updated == 1 and #applied.failed == 0 and asked == 2, vim.inspect(applied))
+		assert(
+			vim.fn.isdirectory(start_dir) == 0 and vim.fn.isdirectory(opt_dir) == 1,
+			"confirmed update did not relocate checkout"
+		)
+		assert(read(vim.fs.joinpath(opt_dir, "lua/demo.lua")):find("two"), "confirmed update did not advance")
+		assert(vim.json.decode(read(manifest_path)).plugins.demo.kind == "opt", "confirmed update manifest kind wrong")
+	end)
+	vim.api.nvim_list_uis = orig_uis
+	vim.fn.confirm = orig_confirm
+	if not ok then
+		error(err, 0)
+	end
+end)
+
+test("installer: offline partial relocation failure preserves old package kind and manifest", function()
+	local f = make_partial_install("partial-reloc")
+	local manifest_path = vim.fs.joinpath(f.pack_dir, ".yap-manifest.json")
+	local start_dir = vim.fs.joinpath(f.pack_dir, "start", "demo")
+	local opt_dir = vim.fs.joinpath(f.pack_dir, "opt", "demo")
+	assert(vim.fn.isdirectory(start_dir) == 1, "partial fixture not installed at start")
+	assert(vim.json.decode(read(manifest_path)).plugins.demo.kind == "start", "initial manifest kind mismatch")
+	yap.setup({ { url = f.url, name = "demo", lazy = true } }, f.opts)
+
+	local updated = yap.update(nil, { force = true, offline = true, self = false })
+	assert(#updated.updated == 0 and #updated.failed == 1, vim.inspect(updated))
+	assert(
+		vim.fn.isdirectory(start_dir) == 1 and vim.fn.isdirectory(opt_dir) == 0,
+		"failed offline update relocated partial checkout"
+	)
+	assert(read(f.lock_path) == f.lock_v1, "failed offline update rewrote lockfile")
+	assert(
+		vim.json.decode(read(manifest_path)).plugins.demo.kind == "start",
+		"failed offline update changed manifest kind"
+	)
+
+	local synced = yap.sync({ offline = true })
+	assert(#synced.installed == 0 and #synced.failed == 1, vim.inspect(synced))
+	assert(
+		vim.fn.isdirectory(start_dir) == 1 and vim.fn.isdirectory(opt_dir) == 0,
+		"failed offline sync relocated partial checkout"
+	)
+	assert(read(f.lock_path) == f.lock_v1, "failed offline sync rewrote lockfile")
+	assert(vim.json.decode(read(manifest_path)).plugins.demo.kind == "start", "failed offline sync changed manifest kind")
+end)
+
 ---------------------------------------------------------------------------
 -- Partial-clone safety / recovery
 ---------------------------------------------------------------------------
@@ -2601,6 +2750,157 @@ test("installer: failing Lua build file aborts install and preserves old checkou
 	assert(vim.fn.isdirectory(vim.fs.joinpath(pack2, "opt/build-lua-fail")) == 0, "failed fresh build swapped in")
 end)
 
+test("installer: build preparation and cleanup handle special-character paths and escaped runtimepath", function()
+	local repo = make_repo("build-special-path", { { tag = "v1.0.0", value = "one" } })
+	write(
+		vim.fs.joinpath(repo, "ftdetect/special.lua"),
+		"vim.g.build_special_ftdetect = (vim.g.build_special_ftdetect or 0) + 1\n"
+	)
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "add ftdetect" }, repo)
+	local root = new_dir("pack-build-special")
+	local pack_dir = vim.fs.joinpath(root, "we`ird,pack$HOME#%[]{}*?", "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local original_rtp = vim.o.runtimepath
+	local custom_entry = vim.fs.joinpath(root, "escaped,dir$HOME#%`x")
+	local escaped_entry = custom_entry:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1")
+	local custom_rtp = escaped_entry .. "," .. original_rtp
+	vim.o.runtimepath = custom_rtp
+	package.loaded["demo"] = nil
+	vim.g.demo_plugin = 0
+	local ok, err = pcall(function()
+		vim.g.build_special_ftdetect = 0
+		vim.g.build_special_ok = false
+		yap.setup({
+			{
+				url = "file://" .. repo,
+				name = "build-special",
+				lazy = true,
+				build = function(plugin)
+					assert(require("demo").v == "one", "plugin module not resolvable from special path")
+					assert(vim.g.demo_plugin == 1, "plugin file not sourced from special path")
+					assert(vim.g.build_special_ftdetect == 1, "ftdetect file not sourced from special path")
+					local escaped_temp = plugin.dir:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1")
+					assert(vim.o.runtimepath:find(escaped_temp, 1, true), "escaped temporary runtimepath entry missing")
+					vim.g.build_special_ok = true
+				end,
+			},
+		}, opts)
+		local report = yap.sync()
+		assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+		assert(vim.g.build_special_ok, "special-path build did not run")
+		assert(vim.o.runtimepath == custom_rtp, "build cleanup did not restore exact runtimepath")
+	end)
+	vim.o.runtimepath = original_rtp
+	package.loaded["demo"] = nil
+	if not ok then
+		error(err, 0)
+	end
+end)
+
+test("installer: build command retry only runs missing commands", function()
+	local repo = make_repo("build-retry-src", { { tag = "v1.0.0", value = "one" } })
+	write(
+		vim.fs.joinpath(repo, "plugin/prepared.lua"),
+		table.concat({
+			"vim.api.nvim_create_user_command('YapBuildPrepared', function()",
+			"  vim.g.build_prepared_ran = (vim.g.build_prepared_ran or 0) + 1",
+			"end, { force = true })",
+		}, "\n")
+	)
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "prepared command" }, repo)
+	local pack_dir = vim.fs.joinpath(new_dir("pack-build-retry"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local url = "file://" .. repo
+
+	vim.g.build_prepared_ran = 0
+	pcall(vim.api.nvim_del_user_command, "YapBuildPrepared")
+	yap.setup({ { url = url, name = "build-retry", lazy = true, build = ":YapBuildPrepared" } }, opts)
+	local report = yap.sync()
+	assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+	assert(
+		vim.g.build_prepared_ran == 1,
+		"missing build command was not retried after preparation: " .. tostring(vim.g.build_prepared_ran)
+	)
+	pcall(vim.api.nvim_del_user_command, "YapBuildPrepared")
+
+	vim.g.build_e492_count = 0
+	vim.api.nvim_create_user_command("YapBuildE492", function()
+		vim.g.build_e492_count = vim.g.build_e492_count + 1
+		error("E492: Not an editor command: YapBuildE492")
+	end, { force = true })
+	yap.setup({ { url = url, name = "build-e492", lazy = true, build = ":YapBuildE492" } }, opts)
+	local failed = yap.sync()
+	assert(#failed.failed == 1 and #failed.installed == 0, vim.inspect(failed))
+	assert(
+		vim.g.build_e492_count == 1,
+		"existing E492 command callback was retried: " .. tostring(vim.g.build_e492_count)
+	)
+	pcall(vim.api.nvim_del_user_command, "YapBuildE492")
+end)
+
+test("installer: build module cleanup restores preloaded modules and handles C and slash names", function()
+	local repo = make_repo("build-module-edge", { { tag = "v1.0.0", value = "one" } })
+	write(vim.fs.joinpath(repo, "lua/demo/sub.lua"), "return { v = 'sub' }\n")
+	write(vim.fs.joinpath(repo, "lua/ns/sub.lua"), "return { v = 'slash' }\n")
+	write(vim.fs.joinpath(repo, "lua/cmod.so"), "fake\n")
+	write(vim.fs.joinpath(repo, "lua/dmod.dll"), "fake\n")
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "module edge fixtures" }, repo)
+	local url = "file://" .. repo
+
+	local old_demo = { v = "preloaded" }
+	package.loaded["demo"] = old_demo
+	package.loaded["demo.sub"] = nil
+	package.loaded["ns/sub"] = nil
+	package.loaded["cmod"] = nil
+	package.loaded["dmod"] = nil
+	local pack_dir = vim.fs.joinpath(new_dir("pack-build-module-edge"), "pack", "yap")
+	yap.setup({
+		{
+			url = url,
+			name = "module-edge",
+			lazy = true,
+			build = function()
+				package.loaded["demo"] = nil
+				assert(require("demo").v == "one", "temporary demo module did not load")
+				package.loaded["demo.sub"] = require("demo.sub")
+				package.loaded["ns/sub"] = require("ns.sub")
+				package.loaded["cmod"] = {}
+				package.loaded["dmod"] = {}
+			end,
+		},
+	}, setup_opts(pack_dir))
+	local report = yap.sync()
+	assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+	assert(package.loaded["demo"] == old_demo, "pre-existing package.loaded value not restored")
+	assert(package.loaded["demo.sub"] == nil, "temporary submodule leaked")
+	assert(package.loaded["ns/sub"] == nil, "slash-named temporary module leaked")
+	assert(package.loaded["cmod"] == nil, "temporary .so module leaked")
+	assert(package.loaded["dmod"] == nil, "temporary .dll module leaked")
+
+	local old_fail = { v = "old-fail" }
+	package.loaded["demo"] = old_fail
+	local pack_fail = vim.fs.joinpath(new_dir("pack-build-module-edge-fail"), "pack", "yap")
+	yap.setup({
+		{
+			url = url,
+			name = "module-edge-fail",
+			lazy = true,
+			build = function()
+				package.loaded["demo"] = nil
+				require("demo")
+				error("build boom")
+			end,
+		},
+	}, setup_opts(pack_fail))
+	local failed = yap.sync()
+	assert(#failed.failed == 1 and #failed.installed == 0, vim.inspect(failed))
+	assert(package.loaded["demo"] == old_fail, "failed build did not restore pre-existing package.loaded value")
+	package.loaded["demo"] = nil
+end)
+
 test("installer: build modules loaded from the temporary checkout are cleared", function()
 	local repo = make_repo("build-module-clean", { { tag = "v1.0.0", value = "one" } })
 	write(vim.fs.joinpath(repo, "lua/demo/sub.lua"), "return { v = 'sub' }\n")
@@ -2956,6 +3256,102 @@ test("manifest: corrupt and invalid manifests fall back to runtime main and afte
 	)
 	assert(manifestlib.read(pack_dir) == nil, "manifest with null after_files was accepted")
 	run_child("manifest-null-after", child_setup, child_body)
+
+	write(
+		manifest_path,
+		vim.json.encode({
+			version = 1,
+			plugins = {
+				demo = {
+					kind = "opt",
+					main = "demo",
+					has_after_dir = true,
+					after_files = { "after/plugin/demo.lua" },
+				},
+			},
+		})
+	)
+	assert(manifestlib.read(pack_dir) ~= nil, "valid manifest was rejected")
+
+	for _, bad in ipairs({
+		{
+			version = 1,
+			plugins = {
+				demo = {
+					kind = "opt",
+					main = false,
+					has_after_dir = true,
+					after_files = { "after/plugin/../evil.lua" },
+				},
+			},
+		},
+		{
+			version = 1,
+			plugins = {
+				demo = {
+					kind = "opt",
+					main = false,
+					has_after_dir = true,
+					after_files = { "after/plugin/../../evil.lua" },
+				},
+			},
+		},
+		{
+			version = 1,
+			plugins = {
+				demo = { kind = "opt", main = false, has_after_dir = true, after_files = { "/after/plugin/abs.lua" } },
+			},
+		},
+		{
+			version = 1,
+			plugins = {
+				demo = { kind = "opt", main = false, has_after_dir = true, after_files = { "plugin/demo.lua" } },
+			},
+		},
+		{
+			version = 1,
+			plugins = {
+				demo = {
+					kind = "opt",
+					main = false,
+					has_after_dir = true,
+					after_files = { "after/plugin/bad\n.lua" },
+				},
+			},
+		},
+		{
+			version = 1,
+			plugins = {
+				demo = { kind = "opt", main = false, has_after_dir = true, after_files = { "after/plugin/./demo.lua" } },
+			},
+		},
+		{
+			version = 1,
+			plugins = {
+				demo = {
+					kind = "opt",
+					main = false,
+					has_after_dir = true,
+					after_files = { "after/plugin/demo.lua", "after/plugin/../evil.lua" },
+				},
+			},
+		},
+		{
+			version = 1,
+			plugins = { demo = { kind = "opt", main = "../../evil", has_after_dir = false } },
+		},
+		{ version = 1, plugins = { demo = { kind = "opt", main = "/abs", has_after_dir = false } } },
+		{ version = 1, plugins = { demo = { kind = "opt", main = "bad\nname", has_after_dir = false } } },
+		{ version = 1, plugins = { demo = { kind = "opt", main = "a/b", has_after_dir = false } } },
+	}) do
+		write(manifest_path, vim.json.encode(bad))
+		assert(manifestlib.read(pack_dir) == nil, "unsafe manifest was accepted: " .. vim.inspect(bad))
+	end
+	write(
+		manifest_path,
+		'{"version":1,"plugins":{"demo":{"kind":"opt","main":false,"has_after_dir":true,"after_files":{"1":"after/plugin/a.lua","3":"after/plugin/b.lua"}}}}'
+	)
+	assert(manifestlib.read(pack_dir) == nil, "non-dense after_files was accepted")
 end)
 
 test("lockfile: corrupt or non-object lockfiles fail loudly without mutating installs", function()
@@ -2996,6 +3392,37 @@ test("lockfile: corrupt or non-object lockfiles fail loudly without mutating ins
 	end
 	assert(read(vim.fs.joinpath(install_dir, "lua/demo.lua")):find("one"), "corrupt lockfile mutated checkout")
 	assert(read(lock_path) == "{ broken", "corrupt lockfile was overwritten")
+end)
+
+test("lockfile: directory lock path errors before mutating installs", function()
+	local repo = make_repo("lock-dir", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-lock-dir"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local opts = setup_opts(pack_dir)
+	vim.fn.mkdir(lock_path, "p")
+	yap.setup({ { url = "file://" .. repo, name = "demo" } }, opts)
+	local actions = {
+		function()
+			return yap.status()
+		end,
+		function()
+			return yap.sync()
+		end,
+		function()
+			return yap.update(nil, { force = true, self = false })
+		end,
+		function()
+			return yap.clean()
+		end,
+	}
+	for _, action in ipairs(actions) do
+		local ok, err = pcall(action)
+		assert(not ok and tostring(err):find("invalid lockfile"), tostring(err))
+	end
+	assert(
+		vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start", "demo")) == 0,
+		"directory lock path mutated installs before failing"
+	)
 end)
 
 test("lockfile: missing version or plugins shape is normalized and sync repairs it", function()
@@ -3284,6 +3711,30 @@ test("status/clean: disabled plugins, stale lock entries, unmanaged and local di
 	local after_status = yap.status()
 	assert(#after_status.stale == 0, "stale remained after clean")
 	assert(vim.tbl_contains(after_status.unmanaged, "orphan"), "orphan should remain unmanaged")
+end)
+
+test("status: reports a lock source that differs from the declared source as mismatch", function()
+	local repo_a = make_repo("status-src-a", { { tag = "v1.0.0", value = "one" } })
+	local repo_b = make_repo("status-src-b", { { tag = "v1.0.0", value = "two" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-status-src-mismatch"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local opts = setup_opts(pack_dir)
+	local url_a = "file://" .. repo_a
+	yap.setup({ { url = url_a, name = "demo", lazy = true } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local lock = vim.json.decode(read(lock_path))
+	lock.plugins.demo.src = "file://" .. repo_b
+	write(lock_path, vim.json.encode(lock))
+	yap.setup({ { url = url_a, name = "demo", lazy = true } }, opts)
+	local status = yap.status()
+	local demo
+	for _, plugin in ipairs(status.plugins) do
+		if plugin.id == "demo" then
+			demo = plugin
+		end
+	end
+	assert(demo and demo.state == "mismatch", "lock source mismatch state: " .. vim.inspect(demo))
+	assert(vim.tbl_contains(status.mismatch, "demo"), "lock source mismatch not listed: " .. vim.inspect(status.mismatch))
 end)
 
 test("self: status reports up-to-date, behind, dirty, off-branch and no remote ref", function()
@@ -3930,6 +4381,13 @@ test("lockfile: unsafe ids and malformed entries are rejected; clean cannot esca
 		'{"version":1,"plugins":{"demo":true}}',
 		'{"version":1,"plugins":{"demo":{"rev":123}}}',
 		'{"version":1,"plugins":{"demo":{"pin":"yes"}}}',
+		"[]",
+		'[{"version":1,"plugins":{}}]',
+		'{"version":2,"plugins":{}}',
+		'{"version":"1","plugins":{}}',
+		'{"version":1,"plugins":{"demo":{"src":"x","rev":""}}}',
+		'{"version":1,"plugins":{"demo":{"src":"x","rev":"nothex"}}}',
+		'{"version":1,"plugins":{"demo":{"src":"x","rev":"abc xyz"}}}',
 	}) do
 		write(lock_path, raw)
 		local bad_ok, bad_err = pcall(locklib.read, lock_path)
@@ -4026,6 +4484,64 @@ test("installer: clean_temps skips other live process temp and backup dirs", fun
 	end
 end)
 
+test("installer: update recovers crash backups with highest numeric suffix and preserves live pids", function()
+	local repo = make_repo("update-clean-temps", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-update-clean-temps"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local url = "file://" .. repo
+	yap.setup({ { url = url, name = "demo", lazy = true } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local dir = vim.fs.joinpath(pack_dir, "opt", "demo")
+	local backup9 = dir .. ".yap-old-999-9"
+	local backup10 = dir .. ".yap-old-999-10"
+	sh({ "cp", "-a", dir, backup9 })
+	sh({ "cp", "-a", dir, backup10 })
+	write(vim.fs.joinpath(backup9, "which"), "nine")
+	write(vim.fs.joinpath(backup10, "which"), "ten")
+	vim.fn.delete(dir, "rf")
+	local restored = yap.update(nil, { force = true, offline = true, self = false })
+	assert(#restored.failed == 0, vim.inspect(restored))
+	assert(
+		read(vim.fs.joinpath(dir, "which")) == "ten",
+		"update restored lexicographic backup instead of highest numeric suffix"
+	)
+	assert(vim.fn.isdirectory(backup9) == 0 and vim.fn.isdirectory(backup10) == 0, "update left backups behind")
+
+	local exited = false
+	local handle, pid = vim.uv.spawn("sleep", { args = { "30" } }, function()
+		exited = true
+	end)
+	assert(handle and type(pid) == "number", tostring(pid))
+	local ok, err = pcall(function()
+		local live_tmp = dir .. ".yap-tmp-" .. pid .. "-1"
+		local live_old = dir .. ".yap-old-" .. pid .. "-1"
+		write(vim.fs.joinpath(live_tmp, "marker"), "live tmp")
+		write(vim.fs.joinpath(live_old, "marker"), "live old")
+		local report = yap.update(nil, { force = true, offline = true, self = false })
+		assert(#report.failed == 0, vim.inspect(report))
+		assert(
+			vim.fn.isdirectory(live_tmp) == 1 and vim.fn.isdirectory(live_old) == 1,
+			"update deleted live process temp/backup dirs"
+		)
+		assert(vim.uv.kill(pid, 15) == 0, "could not stop helper process")
+		assert(
+			vim.wait(2000, function()
+				return exited
+			end, 10),
+			"helper process did not exit"
+		)
+		handle:close()
+		handle = nil
+	end)
+	if handle then
+		vim.uv.kill(pid, 9)
+		pcall(handle.close, handle)
+	end
+	if not ok then
+		error(err, 0)
+	end
+end)
+
 test("installer: foreign non-git paths and unmanaged relocations are protected", function()
 	local repo = make_repo("foreign-protect", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-foreign-protect"), "pack", "yap")
@@ -4047,6 +4563,63 @@ test("installer: foreign non-git paths and unmanaged relocations are protected",
 	assert(#report.failed == 1, vim.inspect(report))
 	assert(vim.fn.isdirectory(relocated) == 1, "sync moved an unmanaged checkout")
 	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "opt/unmanaged-reloc")) == 0, "sync adopted unmanaged checkout")
+end)
+
+test("installer: update and source-switch sync preserve foreign repos at the other package kind", function()
+	local repo_a = make_repo("foreign-other-a", {
+		{ tag = "v1.0.0", value = "alpha" },
+		{ tag = "v1.1.0", value = "beta" },
+	})
+	local repo_b = make_repo("foreign-other-b", { { tag = "v1.0.0", value = "gamma" } })
+	local foreign_src = make_repo("foreign-other-src", { { tag = "v1.0.0", value = "foreign" } })
+	local url_a = "file://" .. repo_a
+	local url_b = "file://" .. repo_b
+
+	-- Update at the same package kind must not delete a foreign repository at the other kind path.
+	local pack_dir = vim.fs.joinpath(new_dir("pack-foreign-other-update"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({ { url = url_a, name = "demo", version = "1.0.0" } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local foreign = vim.fs.joinpath(pack_dir, "opt", "demo")
+	sh({ "git", "clone", "-q", foreign_src, foreign })
+	write(vim.fs.joinpath(foreign, "marker"), "keep update")
+	yap.setup({ { url = url_a, name = "demo" } }, opts)
+	local updated = yap.update(nil, { force = true, self = false })
+	assert(#updated.updated == 1 and #updated.failed == 0, vim.inspect(updated))
+	assert(read(vim.fs.joinpath(foreign, "marker")) == "keep update", "update deleted foreign other-kind repo")
+
+	-- Source-switch sync must also leave a foreign repository at the other kind path alone.
+	local pack_switch = vim.fs.joinpath(new_dir("pack-foreign-other-sync"), "pack", "yap")
+	local opts2 = setup_opts(pack_switch)
+	yap.setup({ { url = url_a, name = "demo", lazy = true, version = "1.0.0" } }, opts2)
+	assert(#yap.sync().installed == 1, "initial lazy install failed")
+	local managed_target = vim.fs.joinpath(pack_switch, "opt", "demo")
+	vim.fn.delete(managed_target, "rf")
+	local foreign_start = vim.fs.joinpath(pack_switch, "start", "demo")
+	sh({ "git", "clone", "-q", foreign_src, foreign_start })
+	write(vim.fs.joinpath(foreign_start, "marker"), "keep sync")
+	yap.setup({ { url = url_b, name = "demo", lazy = true } }, opts2)
+	local switched = yap.sync()
+	assert(#switched.installed == 1 and switched.installed[1] == "demo" and #switched.failed == 0, vim.inspect(switched))
+	assert(
+		read(vim.fs.joinpath(foreign_start, "marker")) == "keep sync",
+		"source-switch sync deleted foreign other-kind repo"
+	)
+	assert(
+		read(vim.fs.joinpath(managed_target, "lua/demo.lua")):find("gamma"),
+		"source-switch sync did not install new source"
+	)
+
+	-- The old managed checkout at the other kind path is still cleaned up after a source switch.
+	local pack_cleanup = vim.fs.joinpath(new_dir("pack-foreign-other-managed"), "pack", "yap")
+	local opts3 = setup_opts(pack_cleanup)
+	yap.setup({ { url = url_a, name = "demo", version = "1.0.0" } }, opts3)
+	assert(#yap.sync().installed == 1, "initial managed install failed")
+	yap.setup({ { url = url_b, name = "demo", lazy = true } }, opts3)
+	local switched2 = yap.sync()
+	assert(#switched2.installed == 1 and #switched2.failed == 0, vim.inspect(switched2))
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_cleanup, "start", "demo")) == 0, "managed old kind left behind")
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_cleanup, "opt", "demo")) == 1, "new source not installed at opt")
 end)
 
 test("installer: update relocates start/opt, keeps remote refs fresh offline, and repairs lock metadata", function()
@@ -4092,7 +4665,17 @@ test("installer: update repairs a checkout with missing working-tree files at th
 	assert(#yap.sync().installed == 1, "initial install failed")
 	local dir = vim.fs.joinpath(pack_dir, "opt", "demo")
 	local rev = git_rev(dir, "HEAD")
+
+	-- Local modifications and untracked files are not corruption and must survive a same-revision update.
+	write(vim.fs.joinpath(dir, "lua/demo.lua"), "return { v = 'local-patch' }\n")
+	write(vim.fs.joinpath(dir, "untracked.txt"), "keep")
+	local local_only = yap.update(nil, { force = true, offline = true, self = false })
+	assert(#local_only.failed == 0 and #local_only.updated == 0, vim.inspect(local_only))
+	assert(read(vim.fs.joinpath(dir, "lua/demo.lua")):find("local%-patch"), "update reverted a local modification")
+	assert(read(vim.fs.joinpath(dir, "untracked.txt")) == "keep", "update discarded an untracked file")
+	vim.fn.delete(vim.fs.joinpath(dir, "untracked.txt"))
 	vim.fn.delete(vim.fs.joinpath(dir, "lua/demo.lua"))
+
 	local report = yap.update(nil, { force = true, offline = true, self = false })
 	assert(#report.failed == 0, vim.inspect(report))
 	assert(read(vim.fs.joinpath(dir, "lua/demo.lua")):find("one"), "update did not repair missing tracked file")

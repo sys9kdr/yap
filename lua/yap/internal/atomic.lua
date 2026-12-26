@@ -19,33 +19,40 @@ end
 ---@return string? base
 ---@return "tmp"|"old"|nil kind
 ---@return integer? pid
+---@return integer? seq
 function M.parse_temp_name(name)
-	local base, pid = name:match("^(.-)%.yap%-tmp%-(%d+)%-%d+$")
+	local base, pid, seq = name:match("^(.-)%.yap%-tmp%-(%d+)%-(%d+)$")
 	if base and base ~= "" then
-		return base, "tmp", tonumber(pid)
+		return base, "tmp", tonumber(pid), tonumber(seq)
 	end
-	base, pid = name:match("^(.-)%.yap%-old%-(%d+)%-%d+$")
+	base, pid, seq = name:match("^(.-)%.yap%-old%-(%d+)%-(%d+)$")
 	if base and base ~= "" then
-		return base, "old", tonumber(pid)
+		return base, "old", tonumber(pid), tonumber(seq)
 	end
 	return nil, nil
 end
 
---- Read the entire file at `path` (or nil when it cannot be opened). Reads in chunks so files larger than the first
---- buffer are not truncated.
+--- Read the entire file at `path`. Returns nil plus an error message when it cannot be opened or read; an existing
+--- empty file returns "" (EOF is not an error). Reads in chunks so files larger than the first buffer are not
+--- truncated.
 ---@param path string
----@return string?
+---@return string? data
+---@return string? err
 function M.read_all(path)
-	local fd = uv.fs_open(path, "r", 438)
+	local fd, open_err = uv.fs_open(path, "r", 438)
 	if not fd then
-		return nil
+		return nil, tostring(open_err or "cannot open file")
 	end
 	local chunks = {}
 	local offset = 0
 	local chunk_size = 65536
 	while true do
-		local chunk = uv.fs_read(fd, chunk_size, offset)
-		if not chunk or chunk == "" then
+		local chunk, read_err = uv.fs_read(fd, chunk_size, offset)
+		if chunk == nil then
+			uv.fs_close(fd)
+			return nil, tostring(read_err or "read failed")
+		end
+		if chunk == "" then
 			break
 		end
 		chunks[#chunks + 1] = chunk
