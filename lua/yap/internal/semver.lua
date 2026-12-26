@@ -224,8 +224,8 @@ end
 
 --- lazy.nvim's SemverRange:matches requires the candidate's prerelease to equal the lower bound's; vim.version.range
 --- does not, so `>1.2.3` would otherwise include `1.2.4-alpha`. Wrap only `has`; the range check stays Neovim's.
---- Hyphen ranges in npm/lazy.nvim have an inclusive exact upper bound, while vim.version.range's `to` is exclusive;
---- include the exact upper bound here when the hyphen right-hand side is a full version.
+--- Neovim intentionally clears the prerelease tag on computed `^`/`~` upper bounds (e.g. `~1.2.3-alpha` has upper
+--- bound `1.3.0`), whereas lazy.nvim keeps it on the upper bound; tests document this intentional Neovim difference.
 ---@param spec string
 ---@param range vim.VersionRange
 ---@return vim.VersionRange
@@ -237,21 +237,9 @@ local function with_lower_prerelease(spec, range)
 		range = normalized
 	end
 	local lower = spec
-	local inclusive_upper = false
 	local hyphen = spec:find(" - ", 1, true)
 	if hyphen then
 		lower = spec:sub(1, hyphen - 1)
-		local upper = spec:sub(hyphen + 3)
-		local upper_ok, upper_range = pcall(vim.version.range, upper:lower())
-		if
-			upper_ok
-			and type(upper_range) == "table"
-			and upper_range.from ~= nil
-			and upper_range.to ~= nil
-			and upper_range.from == upper_range.to
-		then
-			inclusive_upper = true
-		end
 	end
 	-- lazy.nvim lowercases the whole bound (`spec:lower()` in lazy/manage/semver.lua), so its prerelease tag is
 	-- case-insensitive: `1.2.3-RC.1` accepts `1.2.3-rc.1` and rejects the uppercase spelling. Keep parity.
@@ -276,10 +264,7 @@ local function with_lower_prerelease(spec, range)
 		if (version_obj.prerelease or nil) ~= want then
 			return false
 		end
-		if range:has(version_obj) then
-			return true
-		end
-		return inclusive_upper and range.to ~= nil and version_obj == range.to
+		return range:has(version_obj)
 	end
 	return setmetatable(wrapper, {
 		__index = range,

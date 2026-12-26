@@ -534,7 +534,7 @@ end
 --- One variant per (lhs, mode, ft, options); a `mode` array expands in declaration order. Each variant is an
 --- independent trigger map, so an n-mode press cannot fire a v-only declaration. Options are kept per plugin entry so
 --- a disabled plugin's rhs/desc cannot leak to an active plugin sharing the key; plan.lua unions active entries.
---- `rhs = false` cancels earlier bindings for the equivalent key/mode/ft across declaration order.
+--- `rhs = false` removes this plugin's earlier binding for the equivalent key/mode/ft in declaration order.
 local function add_to_key_route(route_map, keys, plugin_id, warn)
 	local key_count = dense_array_len(keys) or 0
 	for i = 1, key_count do
@@ -559,9 +559,10 @@ local function add_to_key_route(route_map, keys, plugin_id, warn)
 				end
 				local want = ft_id(ft)
 				if ke.rhs == false then
-					-- lazy.nvim resolves keys into one handler per canonical key/mode/ft: a later false removes that
-					-- handler (declaration order matters), and a later binding re-adds it. Match equivalent spellings
-					-- such as `<C-h>` / `<c-H>` too.
+					-- lazy.nvim resolves a plugin's own keys into an id-keyed map: a later false removes this plugin's
+					-- id (declaration order matters within the list), and a later binding re-adds it. A shared variant
+					-- only loses this plugin's id; other plugins keep the key. Match equivalent spellings such as
+					-- `<C-h>` / `<c-H>` because lazy's handler id is termcoded.
 					local canon = canonical_lhs(lhs)
 					local matching = {}
 					for existing_lhs in pairs(route_map) do
@@ -574,7 +575,14 @@ local function add_to_key_route(route_map, keys, plugin_id, warn)
 						for k = #variants, 1, -1 do
 							local variant = variants[k]
 							if variant.mode == mode and ft_id(variant.ft) == want then
-								table.remove(variants, k)
+								for n = #variant.ids, 1, -1 do
+									if variant.ids[n] == plugin_id then
+										table.remove(variant.ids, n)
+									end
+								end
+								if #variant.ids == 0 then
+									table.remove(variants, k)
+								end
 							end
 						end
 						if #variants == 0 then

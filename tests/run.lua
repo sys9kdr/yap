@@ -4181,8 +4181,8 @@ test("compile: disabled/throwing function triggers and key route cancellation", 
 	})
 	assert(cancelled.routes.keys["<C-h>"] == nil and cancelled.routes.keys["<c-H>"] == nil, "equivalent lhs not canceled")
 
-	-- Mixed function/static declaration order for rhs=false cancellation.
-	local fn_then_false = yap.compile({
+	-- rhs=false cancels only this plugin's own binding (lazy.nvim resolves keys per plugin), not another plugin's.
+	local fn_not_canceled = yap.compile({
 		{
 			"author/fn-key",
 			name = "fn-key",
@@ -4192,21 +4192,58 @@ test("compile: disabled/throwing function triggers and key route cancellation", 
 		},
 		{ "author/static-false", name = "static-false", keys = { { "<F5>", rhs = false } } },
 	})
-	assert(fn_then_false.routes.keys["<F5>"] == nil, "later static false did not cancel function key")
-	local false_then_fn = yap.compile({
+	assert(
+		vim.tbl_contains((fn_not_canceled.routes.keys["<F5>"] or {})[1].ids or {}, "fn-key"),
+		"other plugin's false canceled a function key"
+	)
+	local static_not_canceled = yap.compile({
+		{ "author/static-key", name = "static-key", keys = { "<F5>" } },
 		{ "author/static-false", name = "static-false", keys = { { "<F5>", rhs = false } } },
+	})
+	assert(
+		vim.tbl_contains((static_not_canceled.routes.keys["<F5>"] or {})[1].ids or {}, "static-key"),
+		"other plugin's false canceled a static key"
+	)
+
+	-- Mixed function/static declaration order within one plugin's key list for rhs=false cancellation.
+	local canceled_mixed = yap.compile({
 		{
-			"author/fn-key",
-			name = "fn-key",
-			keys = function()
-				return "<F5>"
-			end,
+			"author/mixed-fn-false",
+			name = "mixed-fn-false",
+			keys = {
+				{ "<F9>", rhs = function() end },
+				{ "<F9>", rhs = false },
+			},
+		},
+	})
+	assert(canceled_mixed.routes.keys["<F9>"] == nil, "later false did not cancel function rhs binding")
+	local readded_mixed = yap.compile({
+		{
+			"author/mixed-false-fn",
+			name = "mixed-false-fn",
+			keys = {
+				{ "<F9>", rhs = false },
+				{ "<F9>", rhs = function() end },
+			},
 		},
 	})
 	assert(
-		vim.tbl_contains((false_then_fn.routes.keys["<F5>"] or {})[1].ids or {}, "fn-key"),
-		"later function binding did not re-add canceled key"
+		vim.tbl_contains((readded_mixed.routes.keys["<F9>"] or {})[1].ids or {}, "mixed-false-fn"),
+		"later function rhs binding did not re-add canceled key"
 	)
+	local canceled_fn_list = yap.compile({
+		{
+			"author/mixed-list",
+			name = "mixed-list",
+			keys = function()
+				return {
+					{ "<F9>", rhs = function() end },
+					{ "<F9>", rhs = false },
+				}
+			end,
+		},
+	})
+	assert(canceled_fn_list.routes.keys["<F9>"] == nil, "later false did not cancel function trigger list entry")
 
 	-- Statically disabled plugin options/rhs must not leak onto an active shared key.
 	local shared = yap.compile({
@@ -4258,7 +4295,7 @@ test("compile: disabled/throwing function triggers and key route cancellation", 
 	)
 end)
 
-test("semver: wildcard hyphen ranges, inclusive upper bound and strict string candidates", function()
+test("semver: wildcard hyphen ranges, prerelease upper bounds and strict string candidates", function()
 	local semver = require("yap.internal.semver")
 	local function range(spec)
 		return semver.to_semver_range(spec)
@@ -4279,21 +4316,34 @@ test("semver: wildcard hyphen ranges, inclusive upper bound and strict string ca
 	assert(range("1 - x"):has("2.0.0"), "1 - x failed")
 	assert(range("* - *"):has("0.0.0") and range("* - *"):has("5.0.0"), "* - * failed")
 
-	-- Hyphen upper bound is inclusive for a full version (npm/lazy.nvim), unlike vim.version.range's exclusive `to`.
-	local inclusive = range("1.2.3 - 2.0.0")
-	assert(inclusive:has("1.2.3") and inclusive:has("2.0.0"), "exact hyphen upper bound excluded")
-	assert(not inclusive:has("2.0.1"), "hyphen range included above upper bound")
+	-- Both lazy.nvim and Neovim treat the hyphen upper bound as exclusive (`to`).
+	local hyphen_upper = range("1.2.3 - 2.0.0")
+	assert(hyphen_upper:has("1.2.3") and hyphen_upper:has("1.2.4"), "hyphen range missing lower versions")
+	assert(not hyphen_upper:has("2.0.0"), "exclusive hyphen upper bound was included")
+	assert(not hyphen_upper:has("2.0.1"), "hyphen range included above upper bound")
 	local partial_upper = range("1.2 - 2")
 	assert(partial_upper:has("2.9.9"), "partial hyphen upper excluded 2.x")
 	assert(not partial_upper:has("3.0.0"), "partial hyphen upper included next major")
 
-	-- lazy.nvim parity: candidate prerelease must equal the lower bound's prerelease tag, including the exact upper bound.
+	-- lazy.nvim parity: candidate prerelease must equal the lower bound's prerelease tag; the upper bound is exclusive.
 	local prerelease = range("1.2.3-alpha - 2.0.0-alpha")
-	assert(prerelease:has("1.2.3-alpha") and prerelease:has("2.0.0-alpha"), "prerelease hyphen bounds failed")
+	assert(prerelease:has("1.2.3-alpha"), "prerelease hyphen lower bound failed")
+	assert(not prerelease:has("2.0.0-alpha"), "exclusive prerelease hyphen upper bound was included")
 	assert(not prerelease:has("2.0.0-beta") and not prerelease:has("2.0.0"), "prerelease parity mismatch")
 	local stable_lower = range("1.2.3 - 2.0.0-alpha")
 	assert(stable_lower:has("1.2.3"), "stable lower bound missing")
 	assert(not stable_lower:has("2.0.0-alpha") and not stable_lower:has("2.0.0"), "stable lower accepted prerelease")
+
+	-- Neovim intentionally clears the prerelease tag on computed ^/~ upper bounds (`~1.2.3-rc` => <1.3.0), while
+	-- lazy.nvim retains it on the upper bound; the exact upper prerelease therefore matches here but not in lazy.nvim.
+	local tilde_pre = range("~1.2.3-alpha")
+	assert(tilde_pre:has("1.2.9-alpha"), "tilde prerelease lower range failed")
+	assert(tilde_pre:has("1.3.0-alpha"), "Neovim clears prerelease on ~ upper bound")
+	assert(not tilde_pre:has("1.3.0"), "tilde upper accepted stable release with prerelease lower")
+	local caret_pre = range("^1.2.3-alpha")
+	assert(caret_pre:has("1.2.9-alpha"), "caret prerelease lower range failed")
+	assert(caret_pre:has("2.0.0-alpha"), "Neovim clears prerelease on ^ upper bound")
+	assert(not caret_pre:has("2.0.0"), "caret upper accepted stable release with prerelease lower")
 
 	-- String candidates use strict full-semver parsing; only an optional v/V prefix is accepted.
 	local caret = range("^1.2.3")
