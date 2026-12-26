@@ -624,3 +624,27 @@ A separate paired yap-vs-lazy run measured 11.03ms vs 11.66ms (**-5.4%**), consi
 ~4.5–5.5% lead from the earlier session. No startup win is claimed for the rollback/special-path
 correctness work itself; the paired lead is retained while those safety paths are covered by the
 CI audit.
+
+## Shift-left verification and precomputed metadata (2026-12-27)
+
+CI now runs `make static-audit` before the test suite. It lexes the Lua sources to enforce the
+top-level require allowlist for `yap`, `yap.spec`, `yap.plan`, rejects `vim.loop`, shell-string
+execution APIs and Lua 5.2+ APIs in `lua/`, checks that literal `yap.*` require targets resolve,
+and verifies `NOTICE`/`LICENSE` plus the no-require `after/plugin/yap.lua` contract. It is
+deterministic, offline, takes ~0.16s and needs no temporary files.
+
+On the runtime side, compile/annotate now precompute normalized module lists and
+special-path/native-runtime flags on entries, and the load path uses them with runtime fallbacks
+only for direct/manual compiled tables. Duplicate `entry`/`enabled`/`cond` guards were removed
+from `load_plugin` where `load_with_deps` already gates every call path, and rollback keymap
+snapshots check raw `maparg` existence before fetching the dictionary. Measured effects:
+
+- fresh-process 20-key trigger plan benchmark (interleaved n=31): **311.28µs → 306.92µs
+  (-4.36µs, -1.4%)**
+- keymap snapshot microbenchmark: ~**0.91µs/key → 0.80µs/key**
+- artificial 20-spec all-local-with-module compile fixture: ~**68–78µs → 82–95µs** (+13–17µs)
+  from allocating normalized metadata; ordinary configs without `module` fields avoid most of
+  that cost, and the tradeoff is accepted for simpler/faster load-time paths.
+
+`make test` passes with 203 tests, `make startup-audit` still reports only `yap`, `yap.plan` and
+`yap.spec` in the normal startup graph, and the audit's rollback/special-path smoke checks pass.
