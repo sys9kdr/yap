@@ -1592,8 +1592,14 @@ local function build_plan(compiled, opts)
 							if prefound_dir and phase == "before" then
 								-- A package found in the other kind directory is not part of Neovim's start scan. Put it on
 								-- 'runtimepath' directly so the native startup plugin/after passes still source it once,
-								-- avoiding the cost of :packadd! scanning the whole packpath.
-								prepend_plugin_rtp_tracked(r, plugin_dir)
+								-- avoiding the cost of :packadd! scanning the whole packpath. Defer to the eager-pass batch
+								-- when possible so mixed local/moved packages share one runtimepath rewrite in activation
+								-- order.
+								if deferred_local_rtp then
+									deferred_local_rtp[#deferred_local_rtp + 1] = { dir = plugin_dir, id = id }
+								else
+									prepend_plugin_rtp_tracked(r, plugin_dir)
+								end
 								rtp_index = nil
 							else
 								-- During `before` (init.lua), use `:packadd!` so load_plugins() sources plugin/ and after/plugin/
