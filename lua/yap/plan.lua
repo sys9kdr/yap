@@ -1170,6 +1170,41 @@ local function build_plan(compiled, opts)
 		-- own groups: they are registered earlier and must outlive this clear.
 		local routes_group = vim.api.nvim_create_augroup("yap_routes", { clear = true })
 
+		-- lazy.nvim parity: selecting a colorscheme that exists only in an unloaded plugin loads that plugin before
+		-- Neovim tries to source colors/<name>.{lua,vim}. Skip when an active runtimepath already provides the name.
+		vim.api.nvim_create_autocmd("ColorSchemePre", {
+			group = routes_group,
+			callback = function(ev)
+				local name = ev.match
+				if type(name) ~= "string" or name == "" then
+					return
+				end
+				if vim.tbl_contains(vim.fn.getcompletion("", "color"), name) then
+					return
+				end
+				local best_id, best_dir
+				local suffix = "/colors/" .. name
+				for id, entry in pairs(registry) do
+					if enabled_ok[id] and cond_ok[id] then
+						local r = loader.by_id[id]
+						if not (r and r.processed) then
+							local dir = find_plugin_dir(entry)
+							if
+								dir
+								and (uv.fs_stat(dir .. suffix .. ".lua") or uv.fs_stat(dir .. suffix .. ".vim"))
+								and (best_id == nil or id < best_id)
+							then
+								best_id, best_dir = id, dir
+							end
+						end
+					end
+				end
+				if best_id and best_dir then
+					load_with_deps(best_id)
+				end
+			end,
+		})
+
 		-- Register the VimEnter finalizer before any trigger/user VimEnter autocmds so deferred hooks run first. When
 		-- the after/plugin hook below gets there first, this one finds nothing left to do.
 		ensure_finalizer()

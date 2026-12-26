@@ -261,7 +261,8 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
 - Requiring a Lua module provided by an unloaded plugin (`lua/<module>.lua` or
   `lua/<module>/init.lua`) loads that plugin automatically, like lazy.nvim. Set `module = false`
   to opt out, or declare `module` explicitly for a module name that does not match the checkout
-  layout.
+  layout. Selecting `:colorscheme <name>` likewise loads the first unloaded plugin that provides
+  `colors/<name>.{lua,vim}`.
 - Lazy triggers activate dependencies first, then `:packadd` the plugin, then handle that
   plugin's `after/plugin` scripts. Once a plugin loads (by any path), its key triggers and
   command stubs are removed before its files are sourced, so they cannot shadow mappings or

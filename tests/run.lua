@@ -1309,6 +1309,35 @@ test("startup: requiring a lazy plugin's Lua module loads it automatically", fun
 	)
 end)
 
+test("startup: selecting a lazy plugin's colorscheme loads the plugin", function()
+	local dir = new_dir("auto-colorscheme")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		"vim.g.auto_colorscheme_loaded = (vim.g.auto_colorscheme_loaded or 0) + 1\n"
+	)
+	write(
+		vim.fs.joinpath(dir, "colors/autocolorscheme.lua"),
+		"vim.g.auto_colorscheme_file = (vim.g.auto_colorscheme_file or 0) + 1\n"
+	)
+	run_child(
+		"auto-colorscheme",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'auto-colorscheme', lazy = true, config = function() vim.g.auto_colorscheme_config = (vim.g.auto_colorscheme_config or 0) + 1 end },"):format(
+				dir
+			),
+			"})",
+			"local color_ok, color_err = pcall(vim.cmd, 'colorscheme autocolorscheme')",
+			"assert(color_ok, tostring(color_err))",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.auto_colorscheme_loaded == 1, 'plugin count ' .. tostring(vim.g.auto_colorscheme_loaded))",
+			"assert(vim.g.auto_colorscheme_config == 1, 'config count ' .. tostring(vim.g.auto_colorscheme_config))",
+			"assert(vim.g.auto_colorscheme_file == 1, 'colorscheme count ' .. tostring(vim.g.auto_colorscheme_file))",
+		}, "\n")
+	)
+end)
+
 test("startup: key triggers detach when another path loads the plugin", function()
 	local dir = new_dir("keys-detach")
 	write(
