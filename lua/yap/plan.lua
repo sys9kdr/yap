@@ -1351,7 +1351,7 @@ local function build_plan(compiled, opts)
 		if needs_manifest_main == nil then
 			needs_manifest_main = entry.config ~= nil
 				and entry.auto_main == true
-				and entry.main == nil
+				and type(entry.main) ~= "string"
 				and not entry.local_plugin
 		end
 		if needs_manifest_main then
@@ -2385,7 +2385,9 @@ local function build_plan(compiled, opts)
 		-- plan closure but must not re-run init hooks that already ran for an id in this process.
 		local init_ids = {}
 		for id, entry in pairs(registry) do
-			if entry.init and enabled_ok[id] and cond_ok[id] and not ran_inits[id] then
+			-- Fast-path policy: only function-valued init hooks run; malformed non-function values are ignored instead of
+			-- reporting a caught "attempt to call" runtime error.
+			if type(entry.init) == "function" and enabled_ok[id] and cond_ok[id] and not ran_inits[id] then
 				table.insert(init_ids, id)
 			end
 		end

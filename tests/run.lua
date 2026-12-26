@@ -8478,6 +8478,173 @@ test("compile: typed contract valid shapes and relaxed fast-path scalar types", 
 	still_fails({ "author/a", version = "^1.0.0 || ^2.0.0" }, "semver range")
 end)
 
+test("compile: malformed function-trigger returns fail deterministically for every trigger field", function()
+	local spec_lib = require("yap.spec")
+	local expected = {
+		event = {
+			"event[1] must be a string, event list, or { event, pattern } table",
+			"event[1] must not be empty",
+		},
+		ft = { "ft[1] must be a string", "ft[1] must not be empty" },
+		cmd = { "cmd[1] must be a string", "cmd[1] must not be empty" },
+		keys = { "keys[1] must be a string or an entry table", "keys[1] must not be empty" },
+	}
+	local malformed_values = { { 42, 1 }, { true, 1 }, { "", 2 } }
+	for field, needles in pairs(expected) do
+		for _, entry in ipairs(malformed_values) do
+			local value, needle = entry[1], needles[entry[2]]
+			local spec = { "author/" .. field .. "-fn", name = field .. "-fn" }
+			spec[field] = function()
+				return value
+			end
+			local ok, err = pcall(spec_lib.compile, { spec })
+			assert(not ok, ("malformed %s function return %s was accepted"):format(field, tostring(value)))
+			assert(tostring(err):find(needle, 1, true), ("%s not in %s"):format(needle, tostring(err)))
+		end
+	end
+
+	-- Map-shaped returns are rejected by the retained shape checks for every field.
+	local map_needles = {
+		event = "must be a dense array of event specs",
+		ft = "must be a string or array",
+		cmd = "must be a string or array",
+		keys = "must be a string or dense array of key entries",
+	}
+	for field, needle in pairs(map_needles) do
+		local spec = { "author/" .. field .. "-map", name = field .. "-map" }
+		spec[field] = function()
+			return { foo = "bar" }
+		end
+		local ok, err = pcall(spec_lib.compile, { spec })
+		assert(not ok, ("map-shaped %s function return was accepted"):format(field))
+		assert(tostring(err):find(needle, 1, true), ("%s not in %s"):format(needle, tostring(err)))
+	end
+
+	-- nil/false/empty table mean "no trigger" and stay lazy, matching lazy.nvim.
+	local empty = yap.compile({
+		{
+			"author/fn-empty-all",
+			name = "fn-empty-all",
+			event = function()
+				return nil
+			end,
+			ft = function()
+				return false
+			end,
+			cmd = function()
+				return {}
+			end,
+			keys = function()
+				return nil
+			end,
+		},
+	})
+	assert(empty.registry["fn-empty-all"].pack_kind == "opt", "empty function triggers must stay lazy")
+	assert(next(empty.routes.events) == nil, "nil event function registered a route")
+	assert(next(empty.routes.fts) == nil, "false ft function registered a route")
+	assert(next(empty.routes.cmds) == nil, "empty cmd function registered a route")
+	assert(next(empty.routes.keys) == nil, "nil keys function registered a route")
+
+	-- Direct setup surfaces the same deterministic compile diagnostic and rolls back options.
+	local pack_dir = vim.fs.joinpath(new_dir("relaxed-fn-setup"), "pack", "yap")
+	local rtp_before, packpath_before = vim.o.runtimepath, vim.o.packpath
+	local ok_setup, err_setup = pcall(yap.setup, {
+		{
+			"author/fn-setup-bad",
+			name = "fn-setup-bad",
+			cmd = function()
+				return 42
+			end,
+		},
+	}, { pack_dir = pack_dir })
+	assert(not ok_setup, "setup accepted malformed cmd function return")
+	assert(tostring(err_setup):find("cmd[1] must be a string", 1, true), tostring(err_setup))
+	assert(vim.o.runtimepath == rtp_before, "failed setup changed runtimepath")
+	assert(vim.o.packpath == packpath_before, "failed setup changed packpath")
+end)
+
+test("startup: malformed relaxed fast-path fields are ignored safely at runtime", function()
+	local function make_plugin(label, plugin_script, module_script)
+		local dir = new_dir(label)
+		write(vim.fs.joinpath(dir, "plugin/plugin.lua"), plugin_script)
+		if module_script then
+			write(vim.fs.joinpath(dir, "lua/probe.lua"), module_script)
+		end
+		return dir
+	end
+	local init_dir = make_plugin("relaxed-init", "vim.g.relaxed_init_plugin = true\n")
+	local opts_dir = make_plugin(
+		"relaxed-opts",
+		"vim.g.relaxed_opts_plugin = true\n",
+		"return { setup = function() vim.g.relaxed_opts_auto_setup = true end }\n"
+	)
+	local opts_config_dir = make_plugin("relaxed-opts-config", "vim.g.relaxed_opts_config_plugin = true\n")
+	local main_dir = make_plugin(
+		"relaxed-main",
+		"vim.g.relaxed_main_plugin = true\n",
+		"return { setup = function(o) vim.g.relaxed_main_setup = o and o.x end }\n"
+	)
+	local cond_dir = make_plugin("relaxed-cond", "vim.g.relaxed_cond_plugin = true\n")
+	local lazy_dir = make_plugin(
+		"relaxed-lazy",
+		"vim.g.relaxed_lazy_plugin = true\nvim.api.nvim_create_user_command('RelaxedLazyCmd', function() vim.g.relaxed_lazy_cmd_ran = true end, { force = true })\n"
+	)
+	local submodules_dir = make_plugin("relaxed-submodules", "vim.g.relaxed_submodules_plugin = true\n")
+	local priority_dir = make_plugin("relaxed-priority", "vim.g.relaxed_priority_plugin = true\n")
+	local triggers_dir = make_plugin("relaxed-triggers", "vim.g.relaxed_triggers_plugin = true\n")
+	local mixed_dir = make_plugin(
+		"relaxed-mixed",
+		"vim.g.relaxed_mixed_plugin = true\nvim.api.nvim_create_user_command('RelaxedMixedCmd', function() vim.g.relaxed_mixed_cmd_ran = true end, { force = true })\n"
+	)
+	local pack_dir = vim.fs.joinpath(new_dir("relaxed-runtime-pack"), "pack", "yap")
+
+	local pre = table.concat({
+		"vim.g.relaxed_notes = ''",
+		"vim.notify = function(msg) vim.g.relaxed_notes = vim.g.relaxed_notes .. tostring(msg) .. '\\n' end",
+		"yap.setup({",
+		("  { dir = %q, name = 'init-bad', lazy = false, init = 42, config = function() vim.g.relaxed_init_config = true end },"):format(
+			init_dir
+		),
+		("  { dir = %q, name = 'opts-bad', lazy = false, opts = 42, main = 'optsbad' },"):format(opts_dir),
+		("  { dir = %q, name = 'opts-config-bad', lazy = false, opts = 42, config = function(p, o) vim.g.relaxed_opts_config_arg = type(o) == 'table' and next(o) == nil end },"):format(
+			opts_config_dir
+		),
+		("  { dir = %q, name = 'main-bad', lazy = false, opts = { x = 7 }, main = 42 },"):format(main_dir),
+		("  { dir = %q, name = 'cond-bad', lazy = false, cond = 'yes', enabled = {}, config = function() vim.g.relaxed_cond_config = true end },"):format(
+			cond_dir
+		),
+		("  { dir = %q, name = 'lazy-bad', lazy = 'no', cmd = 'RelaxedLazyCmd' },"):format(lazy_dir),
+		("  { dir = %q, name = 'submodules-bad', lazy = false, submodules = 'yes' },"):format(submodules_dir),
+		("  { dir = %q, name = 'priority-bad', lazy = false, priority = 'high', init = function(p) vim.g.relaxed_priority_init = p.priority end, config = function(p) vim.g.relaxed_priority_config = p.priority end },"):format(
+			priority_dir
+		),
+		("  { dir = %q, name = 'triggers-bad', lazy = false, event = 42, ft = true, cmd = 42, keys = 42, init = function() vim.g.relaxed_triggers_init = true end, config = function() vim.g.relaxed_triggers_config = true end },"):format(
+			triggers_dir
+		),
+		("  { dir = %q, name = 'mixed-bad', event = 42, ft = 42, cmd = 'RelaxedMixedCmd', keys = 42 },"):format(mixed_dir),
+		("}, { pack_dir = %q })"):format(pack_dir),
+	}, "\n")
+	local body = table.concat({
+		"local notes = vim.g.relaxed_notes or ''",
+		"assert(notes == '', 'malformed relaxed fields emitted warnings: ' .. notes)",
+		"assert(vim.g.relaxed_init_plugin == true and vim.g.relaxed_init_config == true, 'malformed init broke plugin/config')",
+		"assert(vim.g.relaxed_opts_plugin == true and vim.g.relaxed_opts_auto_setup == nil, 'malformed opts triggered implicit config')",
+		"assert(vim.g.relaxed_opts_config_plugin == true and vim.g.relaxed_opts_config_arg == true, 'config did not receive empty opts table')",
+		"assert(vim.g.relaxed_main_plugin == true and vim.g.relaxed_main_setup == 7, 'malformed main did not fall back to auto main: ' .. tostring(vim.g.relaxed_main_setup))",
+		"assert(vim.g.relaxed_cond_plugin == true and vim.g.relaxed_cond_config == true, 'malformed cond/enabled disabled plugin')",
+		"assert(vim.g.relaxed_submodules_plugin == true, 'malformed submodules broke load')",
+		"assert(vim.g.relaxed_priority_plugin == true and vim.g.relaxed_priority_init == 50 and vim.g.relaxed_priority_config == 50, 'malformed priority did not normalize to 50')",
+		"assert(vim.g.relaxed_triggers_plugin == true and vim.g.relaxed_triggers_init == true and vim.g.relaxed_triggers_config == true, 'malformed triggers broke eager plugin/hooks')",
+		"assert(vim.g.relaxed_lazy_plugin == nil, 'malformed lazy plugin loaded eagerly despite cmd trigger')",
+		"assert(vim.g.relaxed_mixed_plugin == nil, 'malformed trigger sibling loaded eagerly despite cmd route')",
+		"vim.cmd('RelaxedLazyCmd')",
+		"assert(vim.g.relaxed_lazy_plugin == true and vim.g.relaxed_lazy_cmd_ran == true, 'cmd trigger on malformed lazy spec failed')",
+		"vim.cmd('RelaxedMixedCmd')",
+		"assert(vim.g.relaxed_mixed_plugin == true and vim.g.relaxed_mixed_cmd_ran == true, 'valid sibling cmd route lost after malformed scalar fields')",
+	}, "\n")
+	run_child("relaxed-fastpath-runtime", pre, body)
+end)
+
 test("compile: early key mode validation and lazy.nvim mode edge shapes", function()
 	local spec_lib = require("yap.spec")
 	local function fails(spec, needle)

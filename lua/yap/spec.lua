@@ -2427,14 +2427,16 @@ local function compile(specs, opts)
 
 		-- opts without config, and config = true, desugar to require(main).setup(opts) at load. main is resolved at load
 		-- time because the plugin is not installed during compile. The closure captures only pure values, so recompiles are
-		-- deterministic.
+		-- deterministic. Fast-path policy: malformed opts/main shapes are ignored rather than triggering an implicit
+		-- config call or handing a non-string module name to require().
 		local config = spec.config
-		if config == nil and spec.opts ~= nil then
+		local spec_opts = spec.opts
+		if config == nil and (type(spec_opts) == "table" or type(spec_opts) == "function") then
 			config = true
 		end
 		local auto_main = config == true
 		if config == true then
-			local explicit_main = spec.main
+			local explicit_main = type(spec.main) == "string" and spec.main or nil
 			local plugin_name = name
 			config = function(plugin, config_opts)
 				local main = explicit_main

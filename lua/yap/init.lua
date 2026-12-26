@@ -163,7 +163,7 @@ local function annotate(compiled, pack_dir)
 			end
 			entry.view_lazy = lazy
 			if entry.config ~= nil then
-				entry.needs_manifest_main = entry.auto_main == true and entry.main == nil and not entry.local_plugin
+				entry.needs_manifest_main = entry.auto_main == true and type(entry.main) ~= "string" and not entry.local_plugin
 				entry.opts_is_function = type(entry.opts) == "function"
 				entry.opts_is_table = type(entry.opts) == "table"
 			end
