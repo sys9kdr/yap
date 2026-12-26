@@ -395,7 +395,7 @@ function M.sync(compiled, opts)
 			local locked_rev = (not source_changed[entry.id] and data.src == entry.src) and data.rev or nil
 			tasks[i] = function()
 				progress(("yap: installing %s"):format(entry.id))
-				local ok, prep = pcall(prepare, entry, opts, { locked_rev = locked_rev })
+				local ok, prep = pcall(prepare, entry, opts, { locked_rev = locked_rev, offline = opts.offline })
 				prep_results[i] = { ok = ok, res = prep }
 			end
 		end

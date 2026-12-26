@@ -2213,6 +2213,509 @@ test("startup: init and config failures warn but do not abort other plugins", fu
 	)
 end)
 
+test("manifest: corrupt and invalid manifests fall back to runtime main and after/plugin discovery", function()
+	local repo = new_dir("manifest-src")
+	sh({ "git", "init", "-q", "-b", "main" }, repo)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, repo)
+	sh({ "git", "config", "user.name", "yap tests" }, repo)
+	write(vim.fs.joinpath(repo, "lua/demo.lua"), "return { setup = function(opts) vim.g.manifest_setup = opts.x end }\n")
+	write(vim.fs.joinpath(repo, "plugin/demo.lua"), "vim.g.manifest_plugin = (vim.g.manifest_plugin or 0) + 1\n")
+	write(vim.fs.joinpath(repo, "after/plugin/demo.lua"), "vim.g.manifest_after = (vim.g.manifest_after or 0) + 1\n")
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "v1.0.0" }, repo)
+	sh({ "git", "tag", "v1.0.0" }, repo)
+
+	local pack_dir = vim.fs.joinpath(new_dir("manifest-pack"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local manifestlib = require("yap.internal.manifest")
+	local manifest_path = manifestlib.path(pack_dir)
+	local url = "file://" .. repo
+
+	yap.setup({
+		{ url = url, name = "demo", event = "User ManifestLoad", opts = { x = 7 } },
+	}, opts)
+	local synced = yap.sync()
+	assert(#synced.installed == 1 and #synced.failed == 0, vim.inspect(synced))
+	local manifest = vim.json.decode(read(manifest_path))
+	assert(manifest.plugins.demo and manifest.plugins.demo.main == "demo", vim.inspect(manifest))
+
+	local child_setup = ("yap.setup({ { url = %q, name = 'demo', event = 'User ManifestLoad', opts = { x = 7 } } }, { pack_dir = %q })"):format(
+		url,
+		pack_dir
+	)
+	local child_body = table.concat({
+		"vim.api.nvim_exec_autocmds('User', { pattern = 'ManifestLoad' })",
+		"assert(vim.g.manifest_plugin == 1, 'plugin files: ' .. tostring(vim.g.manifest_plugin))",
+		"assert(vim.g.manifest_after == 1, 'after/plugin fallback failed: ' .. tostring(vim.g.manifest_after))",
+		"assert(vim.g.manifest_setup == 7, 'main module fallback failed: ' .. tostring(vim.g.manifest_setup))",
+	}, "\n")
+
+	write(manifest_path, "{ not valid json")
+	assert(manifestlib.read(pack_dir) == nil, "corrupt manifest was accepted")
+	run_child("manifest-corrupt", child_setup, child_body)
+
+	write(
+		manifest_path,
+		vim.json.encode({
+			version = 99,
+			plugins = { demo = { main = "wrong", after_files = { "after/plugin/wrong.lua" } } },
+		})
+	)
+	assert(manifestlib.read(pack_dir) == nil, "manifest with wrong version was accepted")
+	run_child("manifest-bad-version", child_setup, child_body)
+
+	write(manifest_path, '{"version":1,"plugins":"not-a-table"}')
+	assert(manifestlib.read(pack_dir) == nil, "manifest with invalid plugins shape was accepted")
+end)
+
+test("lockfile: corrupt or non-object lockfiles fail loudly without mutating installs", function()
+	local repo = make_repo("lock-corrupt", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-lock-corrupt"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local locklib = require("yap.lock")
+	local opts = setup_opts(pack_dir)
+
+	yap.setup({ { url = "file://" .. repo, name = "demo" } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local install_dir = vim.fs.joinpath(pack_dir, "start/demo")
+
+	for _, raw in ipairs({ "{ broken", '"not-an-object"' }) do
+		write(lock_path, raw)
+		local ok, err = pcall(locklib.read, lock_path)
+		assert(not ok and tostring(err):find("invalid lockfile"), tostring(err))
+	end
+
+	write(lock_path, "{ broken")
+	local actions = {
+		function()
+			return yap.status()
+		end,
+		function()
+			return yap.sync()
+		end,
+		function()
+			return yap.update(nil, { force = true, self = false })
+		end,
+		function()
+			return yap.clean()
+		end,
+	}
+	for _, action in ipairs(actions) do
+		local ok, err = pcall(action)
+		assert(not ok and tostring(err):find("invalid lockfile"), tostring(err))
+	end
+	assert(read(vim.fs.joinpath(install_dir, "lua/demo.lua")):find("one"), "corrupt lockfile mutated checkout")
+	assert(read(lock_path) == "{ broken", "corrupt lockfile was overwritten")
+end)
+
+test("lockfile: missing version or plugins shape is normalized and sync repairs it", function()
+	local repo = make_repo("lock-shape", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-lock-shape"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local locklib = require("yap.lock")
+	local opts = setup_opts(pack_dir)
+
+	yap.setup({ { url = "file://" .. repo, name = "demo" } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local dir = vim.fs.joinpath(pack_dir, "start/demo")
+
+	write(lock_path, '{"plugins":{}}')
+	local parsed = locklib.read(lock_path)
+	assert(parsed.version == 1 and type(parsed.plugins) == "table", vim.inspect(parsed))
+	local status = yap.status()
+	local state
+	for _, plugin in ipairs(status.plugins) do
+		if plugin.id == "demo" then
+			state = plugin.state
+		end
+	end
+	assert(state == "unmanaged", "missing lock entry state: " .. tostring(state))
+
+	write(lock_path, '{"version":1}')
+	parsed = locklib.read(lock_path)
+	assert(parsed.version == 1 and next(parsed.plugins) == nil, vim.inspect(parsed))
+
+	write(lock_path, '{"version":1,"plugins":"bad"}')
+	parsed = locklib.read(lock_path)
+	assert(parsed.version == 1 and next(parsed.plugins) == nil, vim.inspect(parsed))
+
+	-- sync repairs lock metadata for an existing checkout and writes a valid version/plugins shape.
+	write(lock_path, '{"version":1}')
+	local report = yap.sync()
+	assert(vim.tbl_contains(report.repaired, "demo"), vim.inspect(report))
+	local repaired = vim.json.decode(read(lock_path))
+	assert(repaired.version == 1 and repaired.plugins.demo and repaired.plugins.demo.rev, vim.inspect(repaired))
+	assert(read(vim.fs.joinpath(dir, "lua/demo.lua")):find("one"), "sync changed existing checkout")
+end)
+
+test("installer: offline sync and update preserve installs and fail without network", function()
+	local f = make_partial_install("offline-edge")
+	-- A legacy partial checkout cannot be repaired offline: sync must fail without cloning or moving HEAD.
+	yap.setup({ { url = f.url, name = "demo", version = "1.0.0" } }, f.opts)
+	local partial_sync = yap.sync({ offline = true })
+	assert(#partial_sync.installed == 0 and #partial_sync.failed == 1, vim.inspect(partial_sync))
+	assert(tostring(partial_sync.failed[1].err):find("offline"), partial_sync.failed[1].err)
+	assert(read(vim.fs.joinpath(f.install_dir, "lua/demo.lua")):find("one"), "offline sync altered partial checkout")
+	assert(git_rev(f.install_dir, "HEAD") == f.v10, "offline sync moved HEAD")
+	assert(read(f.lock_path) == f.lock_v1, "offline sync rewrote lockfile")
+	assert(
+		#vim.fn.glob(vim.fs.joinpath(f.pack_dir, "start/demo.yap-tmp-*"), false, true) == 0,
+		"offline sync left a temporary checkout"
+	)
+
+	-- Source switch offline: both sync and update fail and preserve the old checkout and lock entry.
+	local other = make_repo("offline-other", { { tag = "v1.0.0", value = "other" } })
+	local other_url = "file://" .. other
+	yap.setup({ { url = other_url, name = "demo" } }, f.opts)
+	local switched_sync = yap.sync({ offline = true })
+	assert(#switched_sync.installed == 0 and #switched_sync.failed == 1, vim.inspect(switched_sync))
+	assert(tostring(switched_sync.failed[1].err):find("offline"), switched_sync.failed[1].err)
+	assert(
+		read(vim.fs.joinpath(f.install_dir, "lua/demo.lua")):find("one"),
+		"offline source-switch sync replaced checkout"
+	)
+	assert(git_rev(f.install_dir, "HEAD") == f.v10, "offline source-switch sync moved HEAD")
+	assert(read(f.lock_path) == f.lock_v1, "offline source-switch sync rewrote lockfile")
+
+	local switched_update = yap.update(nil, { force = true, offline = true, self = false })
+	assert(#switched_update.updated == 0 and #switched_update.failed == 1, vim.inspect(switched_update))
+	assert(
+		read(vim.fs.joinpath(f.install_dir, "lua/demo.lua")):find("one"),
+		"offline source-switch update replaced checkout"
+	)
+	assert(git_rev(f.install_dir, "HEAD") == f.v10, "offline source-switch update moved HEAD")
+	assert(read(f.lock_path) == f.lock_v1, "offline source-switch update rewrote lockfile")
+
+	-- Missing plugin offline: sync, update and locked restore fail without creating a checkout.
+	vim.fn.delete(f.install_dir, "rf")
+	yap.setup({ { url = other_url, name = "demo" } }, f.opts)
+	local missing_sync = yap.sync({ offline = true })
+	assert(#missing_sync.installed == 0 and #missing_sync.failed == 1, vim.inspect(missing_sync))
+	assert(tostring(missing_sync.failed[1].err):find("offline"), missing_sync.failed[1].err)
+	assert(vim.fn.isdirectory(f.install_dir) == 0, "offline sync installed a missing plugin")
+	assert(read(f.lock_path) == f.lock_v1, "offline missing sync rewrote lockfile")
+
+	local missing_update = yap.update(nil, { force = true, offline = true, self = false })
+	assert(
+		#missing_update.installed == 0 and #missing_update.updated == 0 and #missing_update.failed == 1,
+		vim.inspect(missing_update)
+	)
+	assert(vim.fn.isdirectory(f.install_dir) == 0, "offline update installed a missing plugin")
+
+	yap.setup({ { url = f.url, name = "demo" } }, f.opts)
+	local locked_update = yap.update(nil, { target = "lockfile", force = true, offline = true, self = false })
+	assert(
+		#locked_update.installed == 0 and #locked_update.updated == 0 and #locked_update.failed == 1,
+		vim.inspect(locked_update)
+	)
+	assert(vim.fn.isdirectory(f.install_dir) == 0, "offline locked restore installed a missing plugin")
+	assert(read(f.lock_path) == f.lock_v1, "offline locked restore rewrote lockfile")
+end)
+
+test("status/clean: disabled plugins, stale lock entries, unmanaged and local directories", function()
+	local repo = make_repo("status-clean", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-status-clean"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{ url = "file://" .. repo, name = "alpha" },
+		{ url = "file://" .. repo, name = "beta" },
+		{ url = "file://" .. repo, name = "switch" },
+	}, opts)
+	local synced = yap.sync()
+	assert(#synced.installed == 3 and #synced.failed == 0, vim.inspect(synced))
+	local switch_dir = vim.fs.joinpath(pack_dir, "start/switch")
+	assert(vim.fn.isdirectory(switch_dir) == 1, "managed switch install missing")
+	local local_dir = make_local_plugin("status-clean-local", "L")
+
+	-- Disable alpha and switch `switch` to a local directory. sync leaves alpha's existing install alone.
+	yap.setup({
+		{
+			url = "file://" .. repo,
+			name = "alpha",
+			enabled = function()
+				return false
+			end,
+		},
+		{ url = "file://" .. repo, name = "beta" },
+		{ dir = local_dir, name = "switch" },
+	}, opts)
+	local resync = yap.sync()
+	assert(#resync.installed == 0 and #resync.failed == 0, vim.inspect(resync))
+	assert(read(vim.fs.joinpath(pack_dir, "start/alpha/lua/demo.lua")):find("one"), "disabled existing install changed")
+
+	-- Add stale lock entries, an unmanaged directory, and a declared checkout with no lock entry.
+	local lock = vim.json.decode(read(lock_path))
+	lock.plugins.ghost = { src = "https://example.invalid/ghost", rev = string.rep("1", 40) }
+	lock.plugins.zombie = { src = "https://example.invalid/zombie", rev = string.rep("2", 40) }
+	write(lock_path, vim.json.encode(lock))
+	write(vim.fs.joinpath(pack_dir, "start/ghost/marker"), "stale")
+	local foreign = vim.fs.joinpath(pack_dir, "start/foreign")
+	write(vim.fs.joinpath(foreign, "marker"), "keep me")
+	local orphan = vim.fs.joinpath(pack_dir, "start/orphan")
+	sh({ "git", "clone", "-q", repo, orphan })
+	yap.setup({
+		{
+			url = "file://" .. repo,
+			name = "alpha",
+			enabled = function()
+				return false
+			end,
+		},
+		{ url = "file://" .. repo, name = "beta" },
+		{ url = "file://" .. repo, name = "orphan" },
+		{ dir = local_dir, name = "switch" },
+	}, opts)
+
+	local status = yap.status()
+	local by_id = {}
+	for _, plugin in ipairs(status.plugins) do
+		by_id[plugin.id] = plugin
+	end
+	assert(by_id.alpha.state == "ok", "disabled installed plugin state: " .. tostring(by_id.alpha.state))
+	assert(by_id.beta.state == "ok", "beta state: " .. tostring(by_id.beta.state))
+	assert(
+		by_id.switch.kind == "local" and by_id.switch.state == "local",
+		"local switch state: " .. vim.inspect(by_id.switch)
+	)
+	assert(by_id.orphan.state == "unmanaged", "unmanaged declared state: " .. tostring(by_id.orphan.state))
+	assert(vim.tbl_contains(status.unmanaged, "orphan"), "unmanaged list missing orphan")
+	assert(#status.stale == 3, "stale entries: " .. vim.inspect(status.stale))
+	assert(
+		status.stale[1].id == "ghost" and status.stale[2].id == "switch" and status.stale[3].id == "zombie",
+		vim.inspect(status.stale)
+	)
+	assert(status.stale[1].src == "https://example.invalid/ghost", "stale metadata lost")
+	assert(status.summary.stale == 3, "summary stale: " .. tostring(status.summary.stale))
+
+	local cleaned = yap.clean()
+	for _, id in ipairs({ "ghost", "switch", "zombie" }) do
+		assert(vim.tbl_contains(cleaned.removed, id), "clean did not remove " .. id .. ": " .. vim.inspect(cleaned))
+	end
+	assert(vim.fn.isdirectory(switch_dir) == 0, "clean kept stale managed checkout after local switch")
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/ghost")) == 0, "clean kept stale ghost checkout")
+	assert(vim.fn.isdirectory(orphan) == 1, "clean removed unmanaged declared checkout")
+	assert(read(vim.fs.joinpath(foreign, "marker")) == "keep me", "clean removed foreign directory")
+	assert(vim.fn.isdirectory(local_dir) == 1, "clean touched local plugin dir")
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/alpha")) == 1, "clean removed disabled declared plugin")
+	local after = vim.json.decode(read(lock_path))
+	assert(
+		not after.plugins.ghost and not after.plugins.switch and not after.plugins.zombie,
+		"stale lock entries survived clean"
+	)
+	assert(after.plugins.alpha and after.plugins.beta, "declared lock entries removed by clean")
+	local after_status = yap.status()
+	assert(#after_status.stale == 0, "stale remained after clean")
+	assert(vim.tbl_contains(after_status.unmanaged, "orphan"), "orphan should remain unmanaged")
+end)
+
+test("self: status reports up-to-date, behind, dirty, off-branch and no remote ref", function()
+	local upstream = new_dir("self-status-upstream")
+	sh({ "git", "init", "-q", "-b", "main" }, upstream)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, upstream)
+	sh({ "git", "config", "user.name", "yap tests" }, upstream)
+	write(vim.fs.joinpath(upstream, "lua/yap/init.lua"), "return {}\n")
+	sh({ "git", "add", "-A" }, upstream)
+	sh({ "git", "commit", "-qm", "one" }, upstream)
+	local clone = vim.fs.joinpath(new_dir("self-status-clone"), "checkout")
+	sh({ "git", "clone", "-q", upstream, clone })
+	local initial = git_rev(clone, "HEAD")
+
+	local inst = require("yap.installer")
+	local selfmod = require("yap.internal.self")
+	local pack = new_dir("self-status-pack")
+	local base = { pack_dir = pack, lock_path = vim.fs.joinpath(pack, "yap-lock.json") }
+	local compiled = { registry = {}, order = {} }
+	local function self_state(dir)
+		local opts = vim.tbl_extend("force", base, { self_dir = dir })
+		return inst.status(compiled, opts).self
+	end
+
+	local st = self_state(clone)
+	assert(st and st.state == "up-to-date", vim.inspect(st))
+	assert(st.branch == "main" and st.default_branch == "main", vim.inspect(st))
+	assert(st.rev == initial and st.remote_rev == initial, vim.inspect(st))
+
+	write(vim.fs.joinpath(upstream, "lua/yap/init.lua"), "return { two = true }\n")
+	sh({ "git", "commit", "-qam", "two" }, upstream)
+	local tip = git_rev(upstream, "HEAD")
+	assert(self_state(clone).state == "up-to-date", "status fetched or ignored the local remote ref")
+	sh({ "git", "fetch", "-q", "origin" }, clone)
+	st = self_state(clone)
+	assert(st.state == "behind", vim.inspect(st))
+	assert(st.rev == initial and st.remote_rev == tip, vim.inspect(st))
+
+	write(vim.fs.joinpath(clone, "lua/yap/init.lua"), "return { dirty = true }\n")
+	assert(self_state(clone).state == "dirty", "dirty state missing")
+	sh({ "git", "checkout", "-q", "--", "lua/yap/init.lua" }, clone)
+
+	sh({ "git", "checkout", "-qb", "feature" }, clone)
+	st = self_state(clone)
+	assert(st.state == "off-branch", vim.inspect(st))
+	assert(st.branch == "feature" and st.default_branch == "main", vim.inspect(st))
+	sh({ "git", "checkout", "-q", "main" }, clone)
+
+	-- An origin with no fetched remote-tracking ref cannot be compared and is never fetched by status/update.
+	local noref = new_dir("self-status-noref")
+	sh({ "git", "init", "-q", "-b", "main" }, noref)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, noref)
+	sh({ "git", "config", "user.name", "yap tests" }, noref)
+	write(vim.fs.joinpath(noref, "lua/yap/init.lua"), "return {}\n")
+	sh({ "git", "add", "-A" }, noref)
+	sh({ "git", "commit", "-qm", "one" }, noref)
+	sh({ "git", "remote", "add", "origin", "file://" .. upstream }, noref)
+	local noref_head = git_rev(noref, "HEAD")
+	st = self_state(noref)
+	assert(st and st.state == "no-remote-ref", vim.inspect(st))
+	assert(st.branch == "main" and st.default_branch == "main", vim.inspect(st))
+	local noref_opts = vim.tbl_extend("force", base, { self_dir = noref, force = true })
+	local report = inst.update(compiled, nil, noref_opts)
+	assert(report.self and report.self.state == "skipped-no-remote-ref", vim.inspect(report.self))
+	assert(git_rev(noref, "HEAD") == noref_head, "no-remote-ref update moved HEAD")
+	local remote_ref = vim
+		.system({ "git", "-C", noref, "rev-parse", "--verify", "--quiet", "origin/main" }, { text = true })
+		:wait()
+	assert(remote_ref.code ~= 0, "no-remote-ref update fetched unexpectedly")
+
+	-- No origin at all: self-update detection is absent, not an error.
+	local noorigin = new_dir("self-status-noorigin")
+	sh({ "git", "init", "-q", "-b", "main" }, noorigin)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, noorigin)
+	sh({ "git", "config", "user.name", "yap tests" }, noorigin)
+	write(vim.fs.joinpath(noorigin, "lua/yap/init.lua"), "return {}\n")
+	sh({ "git", "add", "-A" }, noorigin)
+	sh({ "git", "commit", "-qm", "one" }, noorigin)
+	assert(selfmod.detect({ self_dir = noorigin }) == nil, "no-origin checkout was detected")
+	local noorigin_opts = vim.tbl_extend("force", base, { self_dir = noorigin, force = true })
+	assert(inst.status(compiled, noorigin_opts).self == nil, "no-origin status self not nil")
+	assert(inst.update(compiled, nil, noorigin_opts).self == nil, "no-origin update self not nil")
+end)
+
+test("update: self-update respects filters, offline mode and lockfile target", function()
+	local upstream = new_dir("self-filter-upstream")
+	sh({ "git", "init", "-q", "-b", "main" }, upstream)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, upstream)
+	sh({ "git", "config", "user.name", "yap tests" }, upstream)
+	write(vim.fs.joinpath(upstream, "lua/yap/init.lua"), "return {}\n")
+	sh({ "git", "add", "-A" }, upstream)
+	sh({ "git", "commit", "-qm", "one" }, upstream)
+	local clone = vim.fs.joinpath(new_dir("self-filter-clone"), "checkout")
+	sh({ "git", "clone", "-q", upstream, clone })
+	local initial = git_rev(clone, "HEAD")
+	write(vim.fs.joinpath(upstream, "lua/yap/init.lua"), "return { two = true }\n")
+	sh({ "git", "commit", "-qam", "two" }, upstream)
+	local tip = git_rev(upstream, "HEAD")
+
+	local inst = require("yap.installer")
+	local pack = new_dir("self-filter-pack")
+	local base = { pack_dir = pack, lock_path = vim.fs.joinpath(pack, "yap-lock.json"), force = true }
+	local local_dir = new_dir("self-filter-local")
+	local compiled = {
+		registry = { ["local"] = { id = "local", local_plugin = true, dir = local_dir } },
+		order = {},
+	}
+	local function run(extra, names)
+		return inst.update(compiled, names, vim.tbl_extend("force", base, extra or {}))
+	end
+
+	-- A plugin-name filter excludes yap itself.
+	local report = run({ self_dir = clone }, { "local" })
+	assert(report.self == nil, "filtered plugin update touched self: " .. vim.inspect(report.self))
+	assert(git_rev(clone, "HEAD") == initial, "filtered plugin update advanced self")
+	assert(report.updated and #report.updated == 0 and #report.failed == 0, vim.inspect(report))
+
+	-- Offline self-check skips without fetching or moving.
+	report = run({ self_dir = clone, offline = true }, { "yap" })
+	assert(report.self and report.self.state == "skipped-offline", vim.inspect(report.self))
+	assert(git_rev(clone, "HEAD") == initial, "offline self-update moved HEAD")
+
+	-- target = "lockfile" never advances yap itself.
+	report = run({ self_dir = clone, target = "lockfile" })
+	assert(report.self == nil, "lockfile target touched self: " .. vim.inspect(report.self))
+	assert(git_rev(clone, "HEAD") == initial, "lockfile target advanced self")
+
+	-- `yap` is only a known filter target when self-update is enabled/detected.
+	local ok, err = pcall(run, { self_dir = clone, self = false }, { "yap" })
+	assert(not ok and tostring(err):find("unknown plugin"), tostring(err))
+
+	-- Without a filter, the clean default-branch clone fast-forwards.
+	report = run({ self_dir = clone })
+	assert(report.self and report.self.state == "updated", vim.inspect(report.self))
+	assert(git_rev(clone, "HEAD") == tip, "self-update did not fast-forward")
+end)
+
+test("installer: update failure is isolated per plugin and preserves failed installs", function()
+	local repo_good = make_repo("atomic-good", {
+		{ tag = "v1.0.0", value = "one" },
+		{ tag = "v1.1.0", value = "two" },
+	})
+	local repo_bad = make_repo("atomic-bad", {
+		{ tag = "v1.0.0", value = "alpha" },
+		{ tag = "v1.1.0", value = "beta" },
+	})
+	local pack_dir = vim.fs.joinpath(new_dir("pack-atomic-update"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{ url = "file://" .. repo_good, name = "good", version = "1.0.0" },
+		{ url = "file://" .. repo_bad, name = "bad", version = "1.0.0" },
+	}, opts)
+	assert(#yap.sync().installed == 2, "initial install failed")
+	local good_dir = vim.fs.joinpath(pack_dir, "start/good")
+	local bad_dir = vim.fs.joinpath(pack_dir, "start/bad")
+	local lock_before = vim.json.decode(read(lock_path))
+
+	-- bad's build fails while good updates: bad keeps its old checkout and lock entry; good advances.
+	yap.setup({
+		{ url = "file://" .. repo_good, name = "good" },
+		{ url = "file://" .. repo_bad, name = "bad", build = "exit 9" },
+	}, opts)
+	local report = yap.update(nil, { force = true, self = false })
+	assert(#report.updated == 1 and report.updated[1].id == "good", vim.inspect(report))
+	assert(#report.failed == 1 and report.failed[1].id == "bad", vim.inspect(report))
+	assert(read(vim.fs.joinpath(good_dir, "lua/demo.lua")):find("two"), "good did not update")
+	assert(read(vim.fs.joinpath(bad_dir, "lua/demo.lua")):find("alpha"), "failed bad update replaced checkout")
+	local lock_after = vim.json.decode(read(lock_path))
+	assert(lock_after.plugins.good.rev ~= lock_before.plugins.good.rev, "good lock entry not updated")
+	assert(lock_after.plugins.bad.rev == lock_before.plugins.bad.rev, "failed bad lock entry changed")
+	assert(lock_after.plugins.bad.src == lock_before.plugins.bad.src, "failed bad lock src changed")
+	assert(#vim.fn.glob(vim.fs.joinpath(pack_dir, "start/*.yap-tmp-*"), false, true) == 0, "failed update left temp")
+	assert(#vim.fn.glob(vim.fs.joinpath(pack_dir, "start/*.yap-old-*"), false, true) == 0, "failed update left backup")
+end)
+
+test("installer: sync source-switch failure is isolated and preserves the old checkout", function()
+	local repo_a = make_repo("atomic-sync-a", { { tag = "v1.0.0", value = "alpha" } })
+	local repo_b = make_repo("atomic-sync-b", { { tag = "v1.0.0", value = "beta" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-atomic-sync"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local opts = setup_opts(pack_dir)
+	yap.setup({ { url = "file://" .. repo_a, name = "flip" } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local dir = vim.fs.joinpath(pack_dir, "start/flip")
+	local lock_before = read(lock_path)
+	local missing_src = "file://" .. repo_a .. "-missing"
+
+	-- flip switches to an unreachable source; fresh installs successfully in the same sync.
+	yap.setup({
+		{ url = missing_src, name = "flip" },
+		{ url = "file://" .. repo_b, name = "fresh" },
+	}, opts)
+	local report = yap.sync()
+	assert(#report.installed == 1 and report.installed[1] == "fresh", vim.inspect(report))
+	assert(#report.failed == 1 and report.failed[1].id == "flip", vim.inspect(report))
+	assert(read(vim.fs.joinpath(dir, "lua/demo.lua")):find("alpha"), "failed source switch replaced old checkout")
+	assert(read(lock_path) ~= lock_before, "fresh install did not write lockfile")
+	local lock = vim.json.decode(read(lock_path))
+	local old = vim.json.decode(lock_before)
+	assert(
+		lock.plugins.flip.src == old.plugins.flip.src and lock.plugins.flip.rev == old.plugins.flip.rev,
+		"failed flip lock entry changed"
+	)
+	assert(lock.plugins.fresh and lock.plugins.fresh.rev, "fresh lock entry missing")
+	assert(read(vim.fs.joinpath(pack_dir, "start/fresh/lua/demo.lua")):find("beta"), "fresh did not install")
+	assert(#vim.fn.glob(vim.fs.joinpath(pack_dir, "start/*.yap-tmp-*"), false, true) == 0, "failed sync left temp")
+end)
+
 ---------------------------------------------------------------------------
 -- Runner (sequential, sharded, or cost-balanced parallel workers)
 ---------------------------------------------------------------------------
