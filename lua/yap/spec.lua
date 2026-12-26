@@ -190,8 +190,24 @@ local function derive_name(src)
 	if src:byte(e) == 47 then -- "/"
 		e = e - 1
 	end
+	local trimmed = e ~= #src
 	if e >= 4 and src:byte(e - 3) == 46 and src:byte(e - 2) == 103 and src:byte(e - 1) == 105 and src:byte(e) == 116 then
 		e = e - 4 -- trailing ".git"
+		trimmed = true
+	end
+	if not trimmed then
+		-- Fast path for the common `owner/repo` or plain name: C pattern extraction and validation replace the
+		-- per-byte Lua loop. Any unusual character falls through to the exact-reason byte scan below.
+		local name = src:match("([^/:]+)$")
+		if
+			name
+			and name ~= "."
+			and name ~= ".."
+			and not name:find("[\\/%*%?%[%]{}%c%s]")
+			and not name:find(".yap-", 1, true)
+		then
+			return name
+		end
 	end
 	if e < 1 then
 		return "", "must be a non-empty string"
@@ -621,6 +637,10 @@ end
 ---@return string
 local function canonical_lhs(lhs)
 	if type(lhs) ~= "string" then
+		return lhs
+	end
+	-- Only `<...>` key notation can change under nvim_replace_termcodes; plain lhs values are already canonical.
+	if not lhs:find("<", 1, true) then
 		return lhs
 	end
 	if type(vim) == "table" and type(vim.api) == "table" and type(vim.api.nvim_replace_termcodes) == "function" then
@@ -1959,6 +1979,7 @@ local function compile(specs, opts)
 	-- `after` names derived from deps live here, not on user specs: a spec table may be passed to lazy.nvim later.
 	local dep_after = {}
 	local dependency_cache = {}
+	local string_dep_cache = {}
 	-- Inline dependency graph: top-level specs stay active per their own verdict; an expanded inline dep is active
 	-- only while at least one parent stays active (lazy.nvim drops a disabled plugin's inline deps). Allocated only
 	-- when a dependency actually appears, so dependency-free configs pay nothing.
@@ -2004,26 +2025,49 @@ local function compile(specs, opts)
 		local parent_id = cached_name[spec]
 		for i = 1, #deps do
 			local dep = deps[i]
-			if type(dep) ~= "string" and type(dep) ~= "table" then
+			local dep_type = type(dep)
+			if dep_type ~= "string" and dep_type ~= "table" then
 				error(label .. ": dependencies[" .. i .. "] must be a string or spec table", 0)
 			end
-			local dep_spec = type(dep) == "string" and { dep } or dep
-			if is_unsupported_only(dep_spec) then
-				local raw = dep_spec.import ~= nil and dep_spec.import or dep_spec.specs
-				local dep_spec_id = type(raw) == "string" and raw or (dep_spec.import ~= nil and "import" or "specs")
-				warn_unsupported(dep_spec, idx, dep_spec_id, warned, notify_kd)
+			local dep_spec, dep_name, dep_name_reason, dep_src, is_string_dep, skip_dep
+			if dep_type == "string" then
+				is_string_dep = true
+				local cached = string_dep_cache[dep]
+				if cached then
+					dep_spec, dep_name, dep_name_reason, dep_src = cached.spec, cached.name, cached.reason, cached.src
+				else
+					dep_spec = { dep }
+					dep_name, dep_name_reason = derive_name(dep)
+					-- A non-empty string source always resolves (to itself or a GitHub shorthand URL); no pcall needed.
+					dep_src = resolve_remote(dep, nil)
+					string_dep_cache[dep] = {
+						spec = dep_spec,
+						name = dep_name,
+						reason = dep_name_reason,
+						src = dep_src,
+					}
+				end
 			else
-				-- Same derivation as the compile loop, so dir/url-only inline deps resolve to the id the registry will use.
-				local dep_raw_src = dep_spec[1] or dep_spec.src
-				local dep_base = dep_raw_src or dep_spec.dir or dep_spec.url
-				local dep_name, dep_name_reason = spec_identity(dep_spec.name, dep_base or "")
-				local dep_src
-				if dep_base then
-					local ok, resolved = pcall(resolve_src, dep_raw_src, dep_spec.dir, dep_spec.url)
-					if ok then
-						dep_src = resolved
+				dep_spec = dep
+				if is_unsupported_only(dep_spec) then
+					local raw = dep_spec.import ~= nil and dep_spec.import or dep_spec.specs
+					local dep_spec_id = type(raw) == "string" and raw or (dep_spec.import ~= nil and "import" or "specs")
+					warn_unsupported(dep_spec, idx, dep_spec_id, warned, notify_kd)
+					skip_dep = true
+				else
+					-- Same derivation as the compile loop, so dir/url-only inline deps resolve to the id the registry will use.
+					local dep_raw_src = dep_spec[1] or dep_spec.src
+					local dep_base = dep_raw_src or dep_spec.dir or dep_spec.url
+					dep_name, dep_name_reason = spec_identity(dep_spec.name, dep_base or "")
+					if dep_base then
+						local ok, resolved = pcall(resolve_src, dep_raw_src, dep_spec.dir, dep_spec.url)
+						if ok then
+							dep_src = resolved
+						end
 					end
 				end
+			end
+			if not skip_dep then
 				-- Prefer a top-level spec by name, then by resolved source (a renamed spec must not be re-registered under its
 				-- repo name), then an already-expanded dep.
 				local existing_top = (spec_names[dep_name] and dep_name) or (dep_src and spec_srcs[dep_src])
@@ -2053,7 +2097,9 @@ local function compile(specs, opts)
 							expanded_srcs[dep_src] = dep_name
 							cached_src[dep_spec] = dep_src
 						end
-						expand_dependencies(dep_spec, ("dependency %q"):format(dep_name), idx)
+						if not is_string_dep then
+							expand_dependencies(dep_spec, ("dependency %q"):format(dep_name), idx)
+						end
 						inline_specs = inline_specs or {}
 						inline_specs[dep_spec] = true
 						expanded[#expanded + 1] = dep_spec
