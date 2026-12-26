@@ -693,3 +693,50 @@ key-group/entry metadata account for the plan-phase reduction without weakening 
 smoke checks. Recent `make startup-audit` medians on the merged tree are ~0.54ms wrapper self,
 ~7.5ms total startup and ~0.63ms aggregate yap require self, with the require graph still
 `yap`, `yap.plan`, `yap.spec`.
+
+## Fast-path hardening, validation fast path and paired startup check (2026-12-27)
+
+A follow-up workstream pinned malformed relaxed-field behavior with adversarial tests and fixed
+three unsafe paths: non-function `init` is ignored, malformed non-table/non-function `opts` no
+longer desugars to implicit `config = true`, and non-string `main` no longer reaches `require()`
+(falling back to manifest/auto-main discovery). Malformed `cond`/`enabled`, `lazy`, `priority`,
+top-level scalar triggers and function-trigger returns were already safe or deterministically
+diagnosed and are now covered by tests.
+
+A second workstream removed the fresh-process `vim.fn.getcompletion("", "event")` cache build
+(replaced by a constant canonical event-name table with a running-Neovim fallback), added a C
+pattern fast path for explicit-name validation, and skipped the cold `plan_cold`/`path` requires
+for plain-path `ftdetect` sourcing. Measurements on a realistic 25-spec fixture (fresh headless
+Neovim, isolated XDG, warm `vim.loader`, interleaved baseline `975bc8d` vs candidate):
+
+| probe | baseline | candidate | delta |
+|---|---:|---:|---:|
+| compile-only fresh process, n=41 (median / min) | 1027.7µs / 755.9µs | 857.6µs / 668.7µs | **-170.1µs (-16.6%)** |
+| setup phase, n=31 (median) | 1832.3µs | 1630.4µs | **-201.9µs (-11.0%)** |
+| compile phase, n=31 (median) | 1028.4µs | 877.3µs | **-151.1µs (-14.7%)** |
+| `run_plan` phase, n=31 (median) | 605.3µs | 499.0µs | **-106.3µs (-17.6%)** |
+| plain-`ftdetect` attribution, n=21 (median) | 569.1µs | 502.7µs | **-66.4µs (-11.7%)** |
+| full startup `NVIM STARTED`, n=41 (median) | 12.550ms | 12.264ms | **-0.286ms (-2.3%)** |
+| wrapper total / self, n=41 (median) | 3.080ms / 1.620ms | 2.833ms / 1.478ms | **-8.0% / -8.8%** |
+
+A second compile batch under heavier host load measured -148.1µs (-6.3%) median; the sign and
+rough magnitude were consistent across batches. Rejected ideas (measured, not kept): per-event
+`vim.fn.exists("##Event")` (case-insensitive, diverging from prior validation), a Lua event table
+literal (cold construction cost), key-entry boolean inlining, and deferring semver validation
+(required compile-time semantics).
+
+Paired real-config startup check on the merged tree (isolated XDG, warm `vim.loader`, n=21,
+interleaved, `NVIM STARTED`; host absolute numbers drift between sessions, so compare paired
+medians):
+
+| manager | median | min | max |
+|---|---:|---:|---:|
+| yap | **9.18ms** | 8.74ms | 9.70ms |
+| lazy.nvim | 9.54ms | 8.96ms | 10.63ms |
+| yap | **10.05ms** | 8.58ms | 31.51ms |
+| vim.pack | 13.80ms | 12.33ms | 50.60ms |
+
+In this paired run yap is ~3.8% faster than lazy.nvim and ~27% faster than vim.pack. CI also
+passes on the merged tree after configuring Git identity in the two self-update test clones
+(`46c3849`), which fixed the pre-existing GitHub Actions failure caused by runners having no
+global Git user identity.

@@ -259,9 +259,15 @@ dependency cycles; Git ref/commit/semver constraints; and lazy.nvim compatibilit
 (`keys` string/array, `mode = ""`/`mode = {}`, `rhs = false`/`vim.NIL`, `config = true` + `opts`,
 `build = false`/empty lists, sparse/map-shaped fields). Trigger validation and normalization are
 fused into one pass, and deterministic early checks run at compile time: key `mode` values are
-validated against Vim mode shortnames, and event names are checked against the cached Neovim
-event set (allowing `"User <pattern>"` custom patterns and synthetic `VeryLazy`). Invalid modes
-or unknown events therefore fail during compile rather than during plan application.
+validated against Vim mode shortnames, and event names are checked against a canonical event
+table with the running Neovim event list as fallback for newer events (allowing
+`"User <pattern>"` custom patterns and synthetic `VeryLazy`). Invalid modes or unknown events
+therefore fail during compile rather than during plan application. Malformed relaxed scalar
+fields are handled safely: non-function `init` is ignored, malformed `opts` does not trigger
+implicit config, non-string `main` falls back to manifest/auto-main discovery, malformed
+`cond`/`enabled` stay truthy-enabled, malformed `lazy` behaves like the default, non-number
+`priority` normalizes to `50`, and malformed top-level scalar triggers register no route.
+Malformed function-trigger returns still produce deterministic compile diagnostics.
 
 ### Precomputed plan metadata and rollback scope
 

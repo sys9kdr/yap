@@ -264,6 +264,13 @@ field handling). Key `mode` shortnames and Neovim event names are also validated
 known Neovim events are accepted (including `"User <pattern>"` and synthetic `VeryLazy`), and
 unknown events or invalid modes fail before plan application.
 
+Malformed values of relaxed scalar fields fail safely rather than producing raw runtime errors:
+a non-function `init` is ignored, malformed non-table/non-function `opts` does not trigger
+implicit `config = true`, non-string `main` falls back to manifest/auto-main discovery, malformed
+`cond`/`enabled` values stay truthy-enabled, malformed `lazy` behaves like the default,
+non-number `priority` normalizes to `50`, and malformed top-level scalar triggers register no
+route. Function-trigger return values still produce deterministic compile diagnostics.
+
 `init`, `cond`, function-valued `opts`, `config`, and function-valued triggers receive a plugin
 table populated from the spec: `name`, `dir`, `url`, `lazy`, `opts`, `main`, `pkg`, `priority`,
 `dev`, `dev_path`, the `branch`/`tag`/`commit`/`version`/`pin` fields, trigger/dependency fields
