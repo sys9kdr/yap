@@ -741,10 +741,10 @@ local ok, err = xpcall(function()
 			"      local ok_bad, err_bad = pcall(yap.setup, {",
 			"        { dir = "
 				.. lua_quote(rollback_old_dir)
-				.. ", name = 'audit-rollback-new', module = 'auditrollbacknewmod', event = 'User YapAuditRollbackNewEvent', keys = { { '<F6>', mode = 'z' } } },",
+				.. ", name = 'audit-rollback-new', module = 'auditrollbacknewmod', event = 'User YapAuditRollbackNewEvent', keys = { { '<F6>', rhs = '<Nop>', replace_keycodes = true } } },",
 			"      }, { pack_dir = " .. lua_quote(rollback_new_pack) .. " })",
-			"      assert(not ok_bad, 'invalid key mode accepted')",
-			"      assert(tostring(err_bad):find('Invalid mode', 1, true) or tostring(err_bad):find('load plan', 1, true), tostring(err_bad))",
+			"      assert(not ok_bad, 'late plan failure accepted')",
+			"      assert(tostring(err_bad):find('load plan', 1, true), tostring(err_bad))",
 			"      assert(vim.o.packpath == old_packpath, 'failed reload changed packpath')",
 			"      assert(vim.o.runtimepath == old_rtp, 'failed reload changed runtimepath')",
 			"      assert(vim.fn.maparg('<F5>', 'n') ~= '', 'old keymap lost on failed reload')",

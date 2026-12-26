@@ -1,0 +1,243 @@
+--- LuaCATS-only type definitions for yap's public spec/compile contract and internal plan/loader state.
+--- Annotation-only: never require this module at runtime. The normal startup require graph stays `yap`, `yap.spec`,
+--- `yap.plan`.
+
+---@class YapDevOpts
+---@field path? string Default local dev checkout root.
+---@field patterns? string[] Plain substrings matched against a plugin URL.
+---@field fallback? boolean Fall back to the remote source when a root-derived dev checkout is missing.
+
+---@class YapSetupOpts
+---@field pack_dir? string Package root; defaults to stdpath('data')/site/pack/yap. The lockfile lives inside it.
+---@field confirm? boolean Ask before replacing installations (needs a UI).
+---@field offline? boolean Never touch the network.
+---@field force? boolean Update even when the resolved revision is unchanged.
+---@field force_pin? boolean Update plugins declared with `pin = true` too.
+---@field target? string `"lockfile"` checks out the recorded revision instead of the remote tip.
+---@field self? boolean Set `false` to skip yap's self-update check.
+---@field self_dir? string Self-update checkout override (tests).
+---@field self_src? string Self-update remote override (tests).
+---@field dev_root? string Default local dev checkout root.
+---@field dev? YapDevOpts Dev checkout probing options.
+
+---@class YapExtrasOpts
+---@field use_command? boolean Register the `:Yap` user command (default true).
+
+---@class YapLastSetup
+---@field specs YapSpec[]|YapSpec|string
+---@field opts YapSetupOpts
+---@field compiled YapCompiled
+---@field pack_dir string
+---@field lock_path string
+
+---@alias YapTriggerFn fun(plugin: YapPluginView, values: any[]): any
+
+---@alias YapKeyRhs string|boolean|fun(plugin: YapPluginView): any
+---@class YapKeySpec
+---@field [1]? string Positional lhs.
+---@field [2]? YapKeyRhs Positional rhs.
+---@field lhs? string Left-hand side key notation.
+---@field rhs? YapKeyRhs String/function mapping rhs, or false/vim.NIL to cancel the trigger.
+---@field mode? string|string[] Vim mode shortname(s); `""` is multi-mode and `{}` creates no handler.
+---@field desc? string Mapping description.
+---@field silent? boolean Mapping silent option.
+---@field nowait? boolean Mapping nowait option.
+---@field noremap? boolean Mapping noremap option.
+---@field remap? boolean Mapping remap option.
+---@field expr? boolean Mapping expr option.
+---@field script? boolean Mapping script option.
+---@field replace_keycodes? boolean Mapping replace_keycodes option.
+---@field unique? boolean Mapping unique option.
+---@field ft? string|string[] Buffer-local filetype(s).
+
+---@alias YapKeyEntry string|YapKeySpec
+---@alias YapKeys string|YapKeyEntry[]|YapTriggerFn
+
+---@class YapEventPattern
+---@field event string|string[] Neovim event name(s), optionally `"User Pattern"` strings.
+---@field pattern? string|string[] Autocmd pattern(s).
+
+---@alias YapEventEntry string|YapEventPattern|string[]
+---@alias YapEvent string|YapEventPattern|YapEventEntry[]|YapTriggerFn
+---@alias YapFt string|string[]|YapTriggerFn
+---@alias YapCmd string|string[]|YapTriggerFn
+
+---@alias YapDependency string|YapSpec
+
+---@class YapSpec
+---@field [1]? string Positional repository URL or identifier.
+---@field src? string Repository URL or identifier.
+---@field url? string Repository URL.
+---@field dir? string Local checkout loaded in place; never installed or updated.
+---@field name? string Plugin identity, lockfile key and install directory name.
+---@field dev? boolean|string Use a local development checkout (true/root, path, or `""` ignored).
+---@field dev_path? string Local development checkout path.
+---@field branch? string Exact Git branch name.
+---@field tag? string Exact Git tag name.
+---@field commit? string Exact hex Git object id.
+---@field version? string|boolean Semver range string; false disables version selection.
+---@field pin? boolean Exclude from update() unless force_pin.
+---@field lazy? boolean false forces eagerness; a trigger also makes the plugin lazy.
+---@field enabled? boolean|fun(): boolean? Boolean or function; false skips loading and installation.
+---@field cond? boolean|fun(plugin: YapPluginView): boolean? Boolean or function verdict.
+---@field event? YapEvent Event trigger(s) or function returning them.
+---@field ft? YapFt Filetype trigger(s) or function returning them.
+---@field cmd? YapCmd Command trigger(s) or function returning them.
+---@field keys? YapKeys Key trigger(s) or function returning them.
+---@field dependencies? YapDependency|YapDependency[] Plugin ids/spec tables activated before this plugin.
+---@field after? string[] Additional load ordering dependencies.
+---@field module? string|string[]|boolean Explicit Lua module trigger(s); false disables automatic require loading.
+---@field init? fun(plugin: YapPluginView) Runs synchronously inside setup(), before anything loads.
+---@field opts? table|fun(plugin: YapPluginView, base: table): any Passed to require(main).setup(opts) unless config is given.
+---@field config? boolean|fun(plugin: YapPluginView, opts: any) true for the default setup(opts), or a config function.
+---@field main? string Module for opts/config = true (defaults to the plugin id).
+---@field build? boolean|string|fun(plugin: YapPluginView)|(string|fun(plugin: YapPluginView))[] Build command/list/function; false or {} disables builds.
+---@field priority? number Eager load order, higher first (default 50).
+---@field silent? boolean Suppress non-fatal yap warnings and compile diagnostics for this plugin.
+---@field data? any Arbitrary user data exposed on the plugin view.
+---@field optional? boolean Accepted for lazy.nvim parity (reported unsupported).
+---@field submodules? boolean Accepted for lazy.nvim parity (`false` reported unsupported).
+---@field import? string|string[] Accepted for lazy.nvim parity (reported unsupported).
+---@field specs? any Accepted for lazy.nvim parity (reported unsupported).
+
+---@class YapPluginView
+---@field name string
+---@field dir? string
+---@field url? string
+---@field lazy? boolean
+---@field opts? table|fun(plugin: YapPluginView, base: table): any
+---@field main? string
+---@field manifest_main? string
+---@field pkg? string
+---@field dev? boolean|string
+---@field dev_path? string
+---@field priority? number
+---@field branch? string
+---@field tag? string
+---@field commit? string
+---@field version? string|boolean
+---@field pin? boolean
+---@field enabled? boolean|fun(): boolean?
+---@field cond? boolean|fun(plugin: YapPluginView): boolean?
+---@field silent? boolean
+---@field after? string[]
+---@field build? boolean|string|fun(plugin: YapPluginView)|(string|fun(plugin: YapPluginView))[]
+---@field module? string|string[]|boolean
+---@field data? any
+---@field config? boolean|fun(plugin: YapPluginView, opts: any)
+---@field init? fun(plugin: YapPluginView)
+---@field event? YapEvent
+---@field cmd? YapCmd
+---@field ft? YapFt
+---@field keys? YapKeys
+---@field dependencies? string[]
+
+---@class YapDiagnostic
+---@field id? string
+---@field message? string
+---@field detail? string
+
+---@class YapEventRoute
+---@field pattern? string
+---@field ids string[]
+
+---@class YapKeyRoute
+---@field mode string
+---@field ids string[]
+---@field rhs? YapKeyRhs
+---@field desc? string
+---@field silent? boolean
+---@field nowait? boolean
+---@field noremap? boolean
+---@field remap? boolean
+---@field expr? boolean
+---@field script? boolean
+---@field replace_keycodes? boolean
+---@field unique? boolean
+---@field ft? string[]
+
+---@class YapRoutes
+---@field events table<string, YapEventRoute[]>
+---@field fts table<string, string[]>
+---@field cmds table<string, string[]>
+---@field keys table<string, YapKeyRoute[]>
+---@field modules table<string, string[]>
+
+---@class YapEntry
+---@field id string
+---@field src? string
+---@field local_plugin? boolean
+---@field config? fun(plugin: YapPluginView, opts: any)
+---@field spec YapSpec
+---@field enabled? boolean|fun(): boolean?
+---@field after? string[]
+---@field silent? boolean
+---@field priority? number
+---@field lazy? boolean
+---@field has_route? boolean
+---@field pin? boolean
+---@field pkg? string
+---@field dir? string
+---@field local_native_runtime_ok? boolean
+---@field init? fun(plugin: YapPluginView)
+---@field auto_main? boolean
+---@field cond? boolean|fun(plugin: YapPluginView): boolean?
+---@field build? boolean|string|fun(plugin: YapPluginView)|(string|fun(plugin: YapPluginView))[]
+---@field module? string|string[]|boolean
+---@field modules? string[]
+---@field main? string
+---@field opts? table|fun(plugin: YapPluginView, base: table): any
+---@field dev? boolean|string
+---@field dev_path? string
+---@field version? string
+---@field branch? string
+---@field tag? string
+---@field commit? string
+---@field data? any
+---@field dependencies? string[]
+---@field inline_dep? boolean
+---@field dep_parents? string[]
+---@field is_dep? boolean
+---@field eager? boolean
+---@field pack_kind? "start"|"opt"
+---@field install_dir? string
+---@field managed_native_start_ok? boolean
+---@field managed_start_native_plugin_ok? boolean
+
+---@class YapCompiled
+---@field registry table<string, YapEntry>
+---@field routes YapRoutes
+---@field diagnostics YapDiagnostic[]
+---@field enabled_ok? table<string, boolean>
+---@field cond_ok? table<string, boolean>
+
+---@alias YapPlan fun()
+
+---@class YapLoadPending
+---@field entry YapEntry
+---@field dir? string
+---@field start? number
+---@field hooks_ran boolean
+---@field source_later boolean
+---@field after_via_phase boolean -- the startup after/plugin round will source after/ (skip it in the finalizer)
+---@field after_later? boolean -- plugin/ was sourced early and after/ still needs sourcing
+---@field plugin_sourced? boolean -- plugin/ and ftdetect/ were already sourced early (colorscheme during init.lua)
+---@field native_start? boolean -- managed start/ package left to Neovim's native startup scan
+
+---@class YapLoadRecord
+---@field processed? boolean -- a load ran or is running for this id (the former `loaded` truthiness gate)
+---@field activated? boolean -- the plugin dir is on 'runtimepath'
+---@field sourced? boolean -- plugin/, ftdetect/ and after/plugin sourced (or Neovim's startup phase will source)
+---@field rtp_added? string[] -- directories this process added to 'runtimepath' for a pending load
+---@field hooks? boolean -- init/config ran; a config failure still counts as run (warn-only parity)
+---@field config_failed? boolean -- the last config run threw (warn-only, so hooks still count); cleared by a forced reload
+---@field failed? boolean -- a require/load error terminated the load (terminal until a forced reload)
+---@field native_start_pending? boolean -- fast-path eager start/ package whose files Neovim's packloadall has not sourced yet
+---@field pending? YapLoadPending -- startup deferral: sourcing and hooks wait for the startup finalizer
+
+---@class YapLoader
+---@field by_id table<string, YapLoadRecord>
+---@field pending_order string[] -- startup-finalizer queue; lives here so a plan rebuild cannot lose it
+---@field pending_replays fun()[] -- trigger replays waiting for startup pending loads to finish
+---@field pre_sourced_rtp table<string, boolean> -- plugin dirs sourced early during init.lua whose main rtp entry is temporarily hidden
+---@field finalizer_installed boolean

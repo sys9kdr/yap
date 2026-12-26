@@ -5,9 +5,6 @@
 --- to enabled when this module is set up.
 local M = {}
 
----@class YapExtrasOpts
----@field use_command? boolean Register the `:Yap` user command (default true).
-
 --- Register the `:Yap` user command (status/sync/update/clean/reload). Idempotent; safe on every startup and after
 --- `:Yap reload`. Requires setup() to have run for the command to do anything useful.
 ---@param opts? YapExtrasOpts

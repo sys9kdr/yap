@@ -1,39 +1,12 @@
 local uv = vim.uv
 
----@class YapLoadPending
----@field entry YapEntry
----@field dir? string
----@field start? number
----@field hooks_ran boolean
----@field source_later boolean
----@field after_via_phase boolean -- the startup after/plugin round will source after/ (skip it in the finalizer)
----@field plugin_sourced? boolean -- plugin/ and ftdetect/ were already sourced early (colorscheme during init.lua)
----@field native_start? boolean -- managed start/ package left to Neovim's native startup scan
-
----@class YapLoadRecord
----@field processed? boolean -- a load ran or is running for this id (the former `loaded` truthiness gate)
----@field activated? boolean -- the plugin dir is on 'runtimepath'
----@field sourced? boolean -- plugin/, ftdetect/ and after/plugin sourced (or Neovim's startup phase will source)
----@field rtp_added? string[] -- directories this process added to 'runtimepath' for a pending load
----@field hooks? boolean -- init/config ran; a config failure still counts as run (warn-only parity)
----@field config_failed? boolean -- the last config run threw (warn-only, so hooks still count); cleared by a forced reload
----@field failed? boolean -- a require/load error terminated the load (terminal until a forced reload)
----@field native_start_pending? boolean -- fast-path eager start/ package whose files Neovim's packloadall has not sourced yet
----@field pending? YapLoadPending -- startup deferral: sourcing and hooks wait for the startup finalizer
-
----@class YapLoader
----@field by_id table<string, YapLoadRecord>
----@field pending_order string[] -- startup-finalizer queue; lives here so a plan rebuild cannot lose it
----@field pending_replays fun()[] -- trigger replays waiting for startup pending loads to finish
----@field pre_sourced_rtp table<string, boolean> -- plugin dirs sourced early during init.lua whose main rtp entry is temporarily hidden
----@field finalizer_installed boolean
-
 -- Load-state owner kept in this hot module instead of a separate tiny module: avoiding one extra startup require
 -- saves parse/lookup overhead. setup() shares one instance so :Yap reload preserves load state; direct build_plan
 -- callers get a fresh instance per plan.
 local Loader = {}
 Loader.__index = Loader
 
+---@return YapLoader
 local function new_loader()
 	return setmetatable({
 		by_id = {},
@@ -45,7 +18,7 @@ local function new_loader()
 end
 
 ---@param id string
----@return table
+---@return YapLoadRecord
 function Loader:record(id)
 	local r = self.by_id[id]
 	if not r then
@@ -56,7 +29,7 @@ function Loader:record(id)
 end
 
 local shared_loader
----@return table
+---@return YapLoader
 local function shared_loader_instance()
 	if not shared_loader then
 		shared_loader = new_loader()
@@ -424,7 +397,7 @@ end
 ---@param entry YapEntry
 ---@param pack_dir string
 ---@param overrides? { dir?: string, manifest_main?: string }
----@return table
+---@return YapPluginView
 local function plugin_view(id, entry, pack_dir, overrides)
 	local lazy = entry.lazy
 	if lazy == nil then

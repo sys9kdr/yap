@@ -90,17 +90,6 @@ local function contains(list, value)
 	return false
 end
 
-local function normalize_array(v)
-	if v == nil then
-		return {}
-	elseif type(v) == "string" then
-		return { v }
-	elseif type(v) == "table" then
-		return copy_array(v)
-	end
-	return {}
-end
-
 -- Byte categories for the fused scan in derive_name: 1 = path separator, 2 = whitespace, 3 = Vim glob metacharacter,
 -- 4 = NUL/control byte. `:` is deliberately absent (`:packadd` globs it harmlessly); `/`, `\`, whitespace 9-13,
 -- control bytes 0-31/127 and `[]{}*?` match the per-byte check in invalid_pkg_name exactly.
@@ -1028,19 +1017,6 @@ local function warn_unsupported(spec, idx, spec_id, warned, notify)
 	end
 end
 
-local function is_string_array(v)
-	local n = dense_array_len(v)
-	if n == nil then
-		return false
-	end
-	for i = 1, n do
-		if type(v[i]) ~= "string" then
-			return false
-		end
-	end
-	return true
-end
-
 --- Normalize the supported `dependencies` shapes into a dense list of string ids / spec tables:
 ---   string, string[] / spec[], a single spec table `{ "author/d", name = ..., opts = ... }`,
 ---   or a map-only spec table `{ dir = ..., name = ... }`.
@@ -1116,40 +1092,121 @@ local function trigger_bad(idx, spec_id, field, msg)
 	require("yap.internal.diag").bad(idx, spec_id, field, msg)
 end
 
-local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value, keys_value, allow_functions)
+-- Vim mode shortnames accepted by nvim_set_keymap. `""` is lazy.nvim's multi-mode (normal/visual/operator) spelling;
+-- `mode = {}` is handled separately as a no-handler key declaration.
+local VALID_KEY_MODES = {
+	n = true,
+	v = true,
+	x = true,
+	s = true,
+	o = true,
+	i = true,
+	l = true,
+	c = true,
+	t = true,
+	["!"] = true,
+	[""] = true,
+}
+
+-- Cached Neovim event-name set, populated lazily on the first event trigger. `nil` = not loaded yet, `false` = no
+-- event API in this environment (plain-Lua tests): validation is skipped rather than rejecting custom names.
+local event_name_set
+local function load_event_names()
+	if type(vim) ~= "table" then
+		event_name_set = false
+		return nil
+	end
+	local names = {}
+	local have = false
+	local api = vim.api
+	if type(api) == "table" and type(api.nvim_get_events) == "function" then
+		local ok, events = pcall(api.nvim_get_events)
+		if ok and type(events) == "table" then
+			for i = 1, #events do
+				local name = events[i]
+				if type(name) == "string" then
+					names[name] = true
+				end
+			end
+			have = true
+		end
+	end
+	if not have then
+		local fn = vim.fn
+		if type(fn) == "table" and type(fn.getcompletion) == "function" then
+			local ok, events = pcall(fn.getcompletion, "", "event")
+			if ok and type(events) == "table" then
+				for i = 1, #events do
+					local name = events[i]
+					if type(name) == "string" then
+						names[name] = true
+					end
+				end
+				have = true
+			end
+		end
+	end
+	if not have then
+		event_name_set = false
+		return nil
+	end
+	event_name_set = names
+	return names
+end
+
+--- Validate one event string (which may be `"User Pattern"` or `"Event glob"`), preserving the caller's diagnostic
+--- wording. Returns parse_event_string's result so normalization does not scan the string a second time.
+local function validate_event_string(idx, spec_id, field, raw, empty_msg, control_prefix, unknown_prefix)
+	if raw == "" then
+		trigger_bad(idx, spec_id, field, empty_msg)
+	end
+	local reason = unsafe_text_reason(raw)
+	if reason then
+		trigger_bad(idx, spec_id, field, control_prefix .. reason)
+	end
+	local parsed = parse_event_string(raw)
+	local names = event_name_set
+	if names == nil then
+		names = load_event_names()
+	end
+	-- Synthetic lazy.nvim event emitted by plan.lua's UIEnter handler.
+	if names and parsed.event ~= "VeryLazy" and not names[parsed.event] then
+		trigger_bad(idx, spec_id, field, unknown_prefix .. ("must be a known Neovim event (%q)"):format(parsed.event))
+	end
+	return parsed
+end
+
+-- Shared read-only empty results for trigger-free specs (callers only inspect `#` and iterate).
+local EMPTY_TRIGGERS = {}
+
+--- Validate trigger values and build their normalized route inputs in one pass. Keeps retained diagnostics for
+--- security/shape/compatibility checks while skipping exhaustive scalar type validation for documented LuaCATS
+--- fields. Returns normalized event/ft/cmd/key arrays matching normalize_events/normalize_keys. When `normalize` is
+--- false (raw validation of a spec with function triggers, whose values are re-validated after evaluation) only
+--- validation runs and read-only empty tables are returned.
+local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value, keys_value, normalize)
 	-- A spec with no trigger fields has nothing to validate: every check below is guarded by a non-nil field. Testing the
 	-- four fields directly skips the two iterator loops (six field checks) and the `bad` closure for the trigger-free spec.
 	if event == nil and ft_value == nil and cmd_value == nil and keys_value == nil then
-		return
+		return EMPTY_TRIGGERS, EMPTY_TRIGGERS, EMPTY_TRIGGERS, EMPTY_TRIGGERS
 	end
 
 	-- Probed field by field instead of iterating TRIGGER_FIELDS: the iterator machinery is paid per triggered
 	-- spec and used by none of the four checks in the common case. Cache each type once per field.
 	local et, ft_t, cmd_t, keys_t = type(event), type(ft_value), type(cmd_value), type(keys_value)
-	if et == "function" then
-		if not allow_functions then
-			trigger_bad(idx, spec_id, "event", "must be a string or array")
-		end
-	elseif et ~= "nil" and et ~= "string" and et ~= "table" then
-		trigger_bad(idx, spec_id, "event", "must be a string or array")
-	elseif et == "string" then
-		if event == "" then
-			-- Would match everything (FileType "") or raise at plan time.
-			trigger_bad(idx, spec_id, "event", "must not be empty")
-		else
-			local reason = unsafe_text_reason(event)
-			if reason then
-				trigger_bad(idx, spec_id, "event", reason)
-			end
+	local norm_event, norm_ft, norm_cmd, norm_keys
+	if normalize then
+		norm_event, norm_ft, norm_cmd, norm_keys = {}, {}, {}, {}
+	else
+		norm_event, norm_ft, norm_cmd, norm_keys = EMPTY_TRIGGERS, EMPTY_TRIGGERS, EMPTY_TRIGGERS, EMPTY_TRIGGERS
+	end
+	if et == "string" then
+		local parsed = validate_event_string(idx, spec_id, "event", event, "must not be empty", "", "")
+		if normalize then
+			norm_event[1] = parsed
 		end
 	end
-	if ft_t == "function" then
-		if not allow_functions then
-			trigger_bad(idx, spec_id, "ft", "must be a string or array")
-		end
-	elseif ft_t ~= "nil" and ft_t ~= "string" and ft_t ~= "table" then
-		trigger_bad(idx, spec_id, "ft", "must be a string or array")
-	elseif ft_t == "string" then
+	if ft_t == "string" then
 		if ft_value == "" then
 			trigger_bad(idx, spec_id, "ft", "must not be empty")
 		else
@@ -1157,15 +1214,12 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 			if reason then
 				trigger_bad(idx, spec_id, "ft", reason)
 			end
+			if normalize then
+				norm_ft[1] = ft_value
+			end
 		end
 	end
-	if cmd_t == "function" then
-		if not allow_functions then
-			trigger_bad(idx, spec_id, "cmd", "must be a string or array")
-		end
-	elseif cmd_t ~= "nil" and cmd_t ~= "string" and cmd_t ~= "table" then
-		trigger_bad(idx, spec_id, "cmd", "must be a string or array")
-	elseif cmd_t == "string" then
+	if cmd_t == "string" then
 		if cmd_value == "" then
 			trigger_bad(idx, spec_id, "cmd", "must not be empty")
 		else
@@ -1173,15 +1227,12 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 			if reason then
 				trigger_bad(idx, spec_id, "cmd", reason)
 			end
+			if normalize then
+				norm_cmd[1] = cmd_value
+			end
 		end
 	end
-	if keys_t == "function" then
-		if not allow_functions then
-			trigger_bad(idx, spec_id, "keys", "must be a string or array")
-		end
-	elseif keys_t ~= "nil" and keys_t ~= "string" and keys_t ~= "table" then
-		trigger_bad(idx, spec_id, "keys", "must be a string or array")
-	elseif keys_t == "string" then
+	if keys_t == "string" then
 		if keys_value == "" then
 			trigger_bad(idx, spec_id, "keys", "must not be empty")
 		else
@@ -1189,21 +1240,20 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 			if reason then
 				trigger_bad(idx, spec_id, "keys", reason)
 			end
+			if normalize then
+				norm_keys[1] = { lhs = keys_value, mode = "n" }
+			end
 		end
 	end
 
 	if et == "table" then
 		local function check_event_spec(item, label)
+			local explicit_pattern = item.pattern
 			local ev = item.event
+			local single_parsed
+			local parsed_events
 			if type(ev) == "string" then
-				if ev == "" then
-					trigger_bad(idx, spec_id, label, "event must not be empty")
-				else
-					local reason = unsafe_text_reason(ev)
-					if reason then
-						trigger_bad(idx, spec_id, label, "event " .. reason)
-					end
-				end
+				single_parsed = validate_event_string(idx, spec_id, label, ev, "event must not be empty", "event ", "event ")
 			elseif type(ev) == "table" then
 				local n = dense_array_len(ev)
 				if n == nil then
@@ -1211,16 +1261,18 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 				elseif n == 0 then
 					trigger_bad(idx, spec_id, label, "event must not be empty")
 				else
+					if normalize then
+						parsed_events = {}
+					end
 					for j = 1, n do
 						local e = ev[j]
 						if type(e) ~= "string" then
 							trigger_bad(idx, spec_id, label, "event must be a string or string[]")
-						elseif e == "" then
-							trigger_bad(idx, spec_id, label, "event must not be empty")
 						else
-							local reason = unsafe_text_reason(e)
-							if reason then
-								trigger_bad(idx, spec_id, label, "event " .. reason)
+							local parsed =
+								validate_event_string(idx, spec_id, label, e, "event must not be empty", "event ", "event ")
+							if normalize then
+								parsed_events[j] = parsed
 							end
 						end
 					end
@@ -1228,7 +1280,7 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 			else
 				trigger_bad(idx, spec_id, label, "must have event = string | string[]")
 			end
-			local pattern = item.pattern
+			local pattern = explicit_pattern
 			if pattern ~= nil then
 				if type(pattern) == "string" then
 					if pattern == "" then
@@ -1264,6 +1316,36 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 					trigger_bad(idx, spec_id, label, "pattern must be a string or string[]")
 				end
 			end
+			if normalize then
+				if single_parsed then
+					local pat = explicit_pattern
+					if pat == nil then
+						pat = single_parsed.pattern
+					end
+					if type(pat) == "table" then
+						for k = 1, #pat do
+							norm_event[#norm_event + 1] = { event = single_parsed.event, pattern = pat[k] }
+						end
+					else
+						norm_event[#norm_event + 1] = { event = single_parsed.event, pattern = pat }
+					end
+				else
+					for j = 1, #parsed_events do
+						local parsed = parsed_events[j]
+						local pat = explicit_pattern
+						if pat == nil then
+							pat = parsed.pattern
+						end
+						if type(pat) == "table" then
+							for k = 1, #pat do
+								norm_event[#norm_event + 1] = { event = parsed.event, pattern = pat[k] }
+							end
+						else
+							norm_event[#norm_event + 1] = { event = parsed.event, pattern = pat }
+						end
+					end
+				end
+			end
 		end
 
 		if event.event ~= nil then
@@ -1289,14 +1371,14 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 							else
 								for j = 1, nested do
 									local ev = item[j]
+									local ev_label = label .. "[" .. j .. "]"
 									if type(ev) ~= "string" then
-										trigger_bad(idx, spec_id, label .. "[" .. j .. "]", "event must be a string")
-									elseif ev == "" then
-										trigger_bad(idx, spec_id, label .. "[" .. j .. "]", "event must not be empty")
+										trigger_bad(idx, spec_id, ev_label, "event must be a string")
 									else
-										local reason = unsafe_text_reason(ev)
-										if reason then
-											trigger_bad(idx, spec_id, label .. "[" .. j .. "]", "event " .. reason)
+										local parsed =
+											validate_event_string(idx, spec_id, ev_label, ev, "event must not be empty", "event ", "event ")
+										if normalize then
+											norm_event[#norm_event + 1] = { event = parsed.event, pattern = parsed.pattern }
 										end
 									end
 								end
@@ -1306,12 +1388,10 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 						end
 					elseif type(item) ~= "string" then
 						trigger_bad(idx, spec_id, label, "must be a string, event list, or { event, pattern } table")
-					elseif item == "" then
-						trigger_bad(idx, spec_id, label, "must not be empty")
 					else
-						local reason = unsafe_text_reason(item)
-						if reason then
-							trigger_bad(idx, spec_id, label, reason)
+						local parsed = validate_event_string(idx, spec_id, label, item, "must not be empty", "", "")
+						if normalize then
+							norm_event[#norm_event + 1] = parsed
 						end
 					end
 				end
@@ -1335,6 +1415,9 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 					if reason then
 						trigger_bad(idx, spec_id, "ft[" .. i .. "]", reason)
 					end
+					if normalize then
+						norm_ft[i] = item
+					end
 				end
 			end
 		end
@@ -1354,6 +1437,9 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 					local reason = unsafe_text_reason(item)
 					if reason then
 						trigger_bad(idx, spec_id, "cmd[" .. i .. "]", reason)
+					end
+					if normalize then
+						norm_cmd[i] = item
 					end
 				end
 			end
@@ -1451,22 +1537,82 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 							trigger_bad(idx, spec_id, "keys[" .. i .. "].ft", "must be a string or string[]")
 						end
 					end
-					-- lazy.nvim does not validate mode contents: "" makes a multi-mode mapping and {} yields no handler while the
-					-- plugin stays lazy. Match it instead of rejecting.
-					if item.mode ~= nil and type(item.mode) ~= "string" and not is_string_array(item.mode) then
-						trigger_bad(idx, spec_id, "keys[" .. i .. "]", "mode must be a string or string[]")
-					elseif type(item.mode) == "string" then
-						local reason = unsafe_text_reason(item.mode)
-						if reason then
-							trigger_bad(idx, spec_id, "keys[" .. i .. "].mode", reason)
-						end
-					elseif type(item.mode) == "table" then
-						for j = 1, #item.mode do
-							local reason = unsafe_text_reason(item.mode[j])
+					-- lazy.nvim compatibility: "" makes a multi-mode mapping and {} yields no handler while the plugin
+					-- stays lazy. Validate the mode shortname/content here so an invalid mode fails at compile instead
+					-- of inside nvim_set_keymap during plan application.
+					local mode = item.mode
+					if mode ~= nil then
+						local mode_field = "keys[" .. i .. "].mode"
+						if type(mode) == "string" then
+							local reason = unsafe_text_reason(mode)
 							if reason then
-								trigger_bad(idx, spec_id, "keys[" .. i .. "].mode", reason)
+								trigger_bad(idx, spec_id, mode_field, reason)
+							elseif not VALID_KEY_MODES[mode] then
+								trigger_bad(idx, spec_id, mode_field, ("invalid mode %q"):format(mode))
 							end
+						elseif type(mode) == "table" then
+							local n = dense_array_len(mode)
+							if n == nil then
+								trigger_bad(idx, spec_id, "keys[" .. i .. "]", "mode must be a string or string[]")
+							else
+								for j = 1, n do
+									local m = mode[j]
+									if type(m) ~= "string" then
+										trigger_bad(idx, spec_id, "keys[" .. i .. "]", "mode must be a string or string[]")
+									else
+										local reason = unsafe_text_reason(m)
+										if reason then
+											trigger_bad(idx, spec_id, mode_field, reason)
+										elseif not VALID_KEY_MODES[m] then
+											trigger_bad(idx, spec_id, mode_field, ("invalid mode %q"):format(m))
+										end
+									end
+								end
+							end
+						else
+							trigger_bad(idx, spec_id, "keys[" .. i .. "]", "mode must be a string or string[]")
 						end
+					end
+					if normalize then
+						local entry = { lhs = lhs, mode = mode or "n" }
+						local normalized_rhs = rhs
+						if is_nil then
+							normalized_rhs = false
+						end
+						if normalized_rhs ~= nil then
+							entry.rhs = normalized_rhs
+						end
+						if item.desc ~= nil then
+							entry.desc = item.desc
+						end
+						if item.silent ~= nil then
+							entry.silent = item.silent
+						end
+						if item.nowait ~= nil then
+							entry.nowait = item.nowait
+						end
+						if item.noremap ~= nil then
+							entry.noremap = item.noremap
+						end
+						if item.remap ~= nil then
+							entry.remap = item.remap
+						end
+						if item.expr ~= nil then
+							entry.expr = item.expr
+						end
+						if item.script ~= nil then
+							entry.script = item.script
+						end
+						if item.replace_keycodes ~= nil then
+							entry.replace_keycodes = item.replace_keycodes
+						end
+						if item.unique ~= nil then
+							entry.unique = item.unique
+						end
+						if item.ft ~= nil then
+							entry.ft = item.ft
+						end
+						norm_keys[#norm_keys + 1] = entry
 					end
 				elseif type(item) ~= "string" then
 					trigger_bad(idx, spec_id, "keys[" .. i .. "]", "must be a string or an entry table")
@@ -1477,14 +1623,19 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 					if reason then
 						trigger_bad(idx, spec_id, "keys[" .. i .. "]", reason)
 					end
+					if normalize then
+						norm_keys[#norm_keys + 1] = { lhs = item, mode = "n" }
+					end
 				end
 			end
 		end
 	end
+
+	return norm_event, norm_ft, norm_cmd, norm_keys
 end
 
-local function validate_triggers(spec, idx, spec_id)
-	validate_trigger_values(idx, spec_id, spec.event, spec.ft, spec.cmd, spec.keys, true)
+local function validate_triggers(spec, idx, spec_id, normalize)
+	return validate_trigger_values(idx, spec_id, spec.event, spec.ft, spec.cmd, spec.keys, normalize)
 end
 
 --- lazy.nvim `dev.patterns`: plain substring match against the plugin URL.
@@ -1510,21 +1661,20 @@ local function is_directory(path)
 	return vim.fn.isdirectory(path) == 1
 end
 
----@param spec YapSpec
 ---@param idx integer
----@param warned table<string, boolean>
----@param notify fun(id: string, detail: string)
----@param warn fun(message: string)
----@return vim.VersionRange|nil
+---@param msg string
 local function spec_at_diag(idx, msg)
 	require("yap.internal.diag").spec_at(idx, msg)
 end
 
+---@param idx integer
+---@param spec_id string
+---@param msg string
 local function spec_err(idx, spec_id, msg)
 	require("yap.internal.diag").spec(idx, spec_id, msg)
 end
 
-local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
+local function validate_spec(spec, idx, warned, notify, warn, dependency_cache, normalize)
 	local src1 = spec[1]
 	local src_alias = spec.src
 	if src1 == nil and src_alias == nil and not spec.dir and not spec.url then
@@ -1618,9 +1768,10 @@ local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
 		end
 	end
 
-	if spec.init ~= nil and type(spec.init) ~= "function" then
-		spec_err(idx, spec_id, "init must be a function")
-	end
+	-- Fast-path validation policy: fields typed by the LuaCATS contract (init/opts/cond/enabled/lazy/submodules/
+	-- priority, scalar trigger types) skip exhaustive runtime type rejection; plan/compile tolerate the shapes
+	-- without raw errors. Security checks (NUL/control bytes, paths, names, refs/semver), shape/compatibility checks
+	-- (sparse/map-shaped fields, mode/rhs/config/build edge shapes) and diagnostics for retained checks stay.
 	if spec.config ~= nil and type(spec.config) ~= "function" and spec.config ~= true then
 		-- The table form is lazy.nvim's removed opts alias, so name the
 		-- replacements instead of giving the generic type error.
@@ -1634,29 +1785,15 @@ local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
 			spec_err(idx, spec_id, "config must be a function or true")
 		end
 	end
-	if spec.opts ~= nil and type(spec.opts) ~= "table" and type(spec.opts) ~= "function" then
-		spec_err(idx, spec_id, "opts must be a table or function")
-	end
-	if spec.main ~= nil and (type(spec.main) ~= "string" or spec.main == "") then
-		spec_err(idx, spec_id, "main must be a non-empty string")
-	elseif type(spec.main) == "string" then
-		local reason = unsafe_text_reason(spec.main)
-		if reason then
-			spec_err(idx, spec_id, "main " .. reason)
+	if type(spec.main) == "string" then
+		if spec.main == "" then
+			spec_err(idx, spec_id, "main must be a non-empty string")
+		else
+			local reason = unsafe_text_reason(spec.main)
+			if reason then
+				spec_err(idx, spec_id, "main " .. reason)
+			end
 		end
-	end
-	-- lazy.nvim accepts boolean or function for both cond and enabled; lazy and submodules are boolean-only.
-	if spec.cond ~= nil and type(spec.cond) ~= "function" and type(spec.cond) ~= "boolean" then
-		spec_err(idx, spec_id, "cond must be a function or boolean")
-	end
-	if spec.enabled ~= nil and type(spec.enabled) ~= "function" and type(spec.enabled) ~= "boolean" then
-		spec_err(idx, spec_id, "enabled must be a function or boolean")
-	end
-	if spec.lazy ~= nil and type(spec.lazy) ~= "boolean" then
-		spec_err(idx, spec_id, "lazy must be a boolean")
-	end
-	if spec.submodules ~= nil and type(spec.submodules) ~= "boolean" then
-		spec_err(idx, spec_id, "submodules must be a boolean")
 	end
 	if spec.after ~= nil then
 		if type(spec.after) ~= "table" then
@@ -1749,9 +1886,6 @@ local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
 			end
 		end
 	end
-	if spec.priority ~= nil and type(spec.priority) ~= "number" then
-		spec_err(idx, spec_id, "priority must be a number")
-	end
 	local version = spec.version
 	if version ~= nil and version ~= false then
 		if type(version) ~= "string" then
@@ -1793,7 +1927,7 @@ local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
 		end
 	end
 
-	validate_triggers(spec, idx, spec_id)
+	return validate_triggers(spec, idx, spec_id, normalize)
 end
 
 -- lazy.nvim's Util.is_list: keys exactly 1..n; empty tables count. This is what makes `{ { "foo/bar" } }` a nested spec
@@ -1871,9 +2005,9 @@ end
 --- The plugin table handed to function-valued triggers at compile time. It mirrors plan.plugin_view's fields, using
 --- the planned install path for managed plugins (the checkout does not exist yet).
 ---@param id string
----@param entry table
+---@param entry YapEntry
 ---@param pack_dir string
----@return table
+---@return YapPluginView
 local function trigger_plugin_view(id, entry, pack_dir)
 	local lazy = entry.lazy
 	if lazy == nil then
@@ -1917,7 +2051,7 @@ end
 --- keep the base. A non-table result is wrapped as a one-item list. A throwing function is contained per field/plugin
 --- and reported as a warning, matching lazy.nvim instead of aborting the whole setup.
 ---@param fn function
----@param plugin table
+---@param plugin YapPluginView
 ---@return table? value
 ---@return string? err
 local function resolve_trigger_function(fn, plugin)
@@ -1934,7 +2068,7 @@ local function resolve_trigger_function(fn, plugin)
 end
 
 ---@param specs YapSpec[]|string|YapSpec
----@param opts? { pack_dir?: string, dev_root?: string, dev?: { path?: string, patterns?: string[], fallback?: boolean } }
+---@param opts? YapSetupOpts
 ---@return YapCompiled
 local function compile(specs, opts)
 	if specs == nil then
@@ -2236,7 +2370,12 @@ local function compile(specs, opts)
 
 	for pos, spec in ipairs(expanded) do
 		local idx = expanded_idx[pos]
-		validate_spec(spec, idx, warned, notify_kd, warn, dependency_cache)
+		local has_fn_trigger = type(spec.event) == "function"
+			or type(spec.ft) == "function"
+			or type(spec.cmd) == "function"
+			or type(spec.keys) == "function"
+		local validated_event, validated_ft, validated_cmd, validated_keys =
+			validate_spec(spec, idx, warned, notify_kd, warn, dependency_cache, not has_fn_trigger)
 
 		local src = spec[1] or spec.src
 		local dir = spec.dir
@@ -2315,16 +2454,9 @@ local function compile(specs, opts)
 			end
 		end
 
-		local has_fn_trigger = type(spec.event) == "function"
-			or type(spec.ft) == "function"
-			or type(spec.cmd) == "function"
-			or type(spec.keys) == "function"
 		local norm_event, norm_ft, norm_cmd, norm_keys
 		if not has_fn_trigger then
-			norm_event = normalize_events(spec.event)
-			norm_ft = normalize_array(spec.ft)
-			norm_cmd = normalize_array(spec.cmd)
-			norm_keys = normalize_keys(spec.keys)
+			norm_event, norm_ft, norm_cmd, norm_keys = validated_event, validated_ft, validated_cmd, validated_keys
 		end
 		local resolved_src = cached_src[spec] or resolve_src(src, dir, url)
 		local remote_src = cached_remote[spec]
@@ -2607,7 +2739,8 @@ local function compile(specs, opts)
 			if type(keys_value) == "function" then
 				keys_value = eval_trigger("keys", keys_value)
 			end
-			validate_trigger_values(item.idx, item.spec_id, event_value, ft_value, cmd_value, keys_value, false)
+			local norm_event, norm_ft, norm_cmd, norm_keys =
+				validate_trigger_values(item.idx, item.spec_id, event_value, ft_value, cmd_value, keys_value, true)
 			if keys_value ~= spec.keys and spec.silent ~= true then
 				local dropped = dropped_key_options(keys_value)
 				if dropped then
@@ -2621,10 +2754,6 @@ local function compile(specs, opts)
 					)
 				end
 			end
-			local norm_event = normalize_events(event_value)
-			local norm_ft = normalize_array(ft_value)
-			local norm_cmd = normalize_array(cmd_value)
-			local norm_keys = normalize_keys(keys_value)
 			if #norm_event > 0 then
 				add_to_event_route(routes.events, norm_event, name)
 			end

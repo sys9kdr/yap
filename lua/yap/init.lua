@@ -17,21 +17,6 @@ local plan_lib = require("yap.plan")
 
 local M = {}
 
----@class YapSetupOpts
----@field pack_dir? string Package root; defaults to stdpath('data')/site/pack/yap. The lockfile lives inside it.
----@field confirm? boolean Ask before replacing installations (needs a UI)
----@field offline? boolean Never touch the network
----@field force? boolean Update even when the resolved revision is unchanged
----@field dev_root? string
----@field dev? { path?: string, patterns?: string[], fallback?: boolean }
-
----@class YapLastSetup
----@field specs any
----@field opts YapSetupOpts
----@field compiled table
----@field pack_dir string
----@field lock_path string
-
 ---@type YapLastSetup?
 local last
 
@@ -147,7 +132,7 @@ end
 
 --- Attach the exact desired install path to every managed entry. The planner needs it for `cond`/`init` plugin views
 --- and for activation; keeping it on the entry avoids recomputing the layout in three modules.
----@param compiled table
+---@param compiled YapCompiled
 ---@param pack_dir string
 local function annotate(compiled, pack_dir)
 	-- Fast path: a normal pack_dir has no duplicate or trailing separators, so joining is plain concatenation. The
@@ -181,9 +166,9 @@ end
 
 --- Compile specifications and emit their diagnostics. Pure: no filesystem or network access beyond `dev` probing,
 --- which is part of normalization.
----@param specs any
+---@param specs YapSpec|YapSpec[]|string
 ---@param opts? YapSetupOpts
----@return table
+---@return YapCompiled
 function M.compile(specs, opts)
 	local compiled = spec_lib.compile(specs, opts or {})
 	if #compiled.diagnostics > 0 then
@@ -200,9 +185,9 @@ end
 --- `loadplugins` off before `setup()`, eager plugins load and configure immediately in the same order. If it is turned
 --- off after `setup()`, the VimEnter finalizer still runs `config` once even though native start packages are never
 --- sourced.
----@param specs any
+---@param specs YapSpec|YapSpec[]|string
 ---@param opts? YapSetupOpts
----@return table compiled
+---@return YapCompiled compiled
 function M.setup(specs, opts)
 	opts = opts or {}
 	if type(opts) ~= "table" then
@@ -274,7 +259,7 @@ function M.setup(specs, opts)
 end
 
 --- Last compiled plan, or nil before setup(). Do not mutate.
----@return table?
+---@return YapCompiled?
 function M.get_compiled()
 	return last and last.compiled
 end
@@ -333,8 +318,8 @@ end
 
 --- Re-run the last setup (specs and options) to refresh triggers. Loaded plugins stay loaded; a spec removed here is not
 --- unloaded. Mostly useful after changing specs in a development loop.
----@param specs? any
----@return table?
+---@param specs? YapSpec|YapSpec[]|string
+---@return YapCompiled?
 function M.reload(specs)
 	if not last and not specs then
 		require("yap.internal.diag").warn("reload: no setup has run yet")

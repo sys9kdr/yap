@@ -3401,12 +3401,12 @@ test("startup: failed setup/reload rolls back triggers, preloads, loader state a
 			"local old_packpath = vim.o.packpath",
 			"local old_rtp = vim.o.runtimepath",
 			"local ok, err = pcall(yap.setup, {",
-			("  { dir = %q, name = 'rollback-new', module = 'rollbacknewmod', event = 'User YapRollbackNewEvent', keys = { { '<F6>', mode = 'z' } } },"):format(
+			("  { dir = %q, name = 'rollback-new', module = 'rollbacknewmod', event = 'User YapRollbackNewEvent', keys = { { '<F6>', rhs = '<Nop>', replace_keycodes = true } } },"):format(
 				old_dir
 			),
 			("}, { pack_dir = %q })"):format(new_pack),
-			"assert(not ok, 'invalid key mode accepted')",
-			"assert(tostring(err):find('Invalid mode', 1, true) or tostring(err):find('load plan', 1, true), tostring(err))",
+			"assert(not ok, 'late plan failure accepted')",
+			"assert(tostring(err):find('load plan', 1, true), tostring(err))",
 			"assert(vim.o.packpath == old_packpath, 'failed reload changed packpath')",
 			"assert(vim.o.runtimepath == old_rtp, 'failed reload changed runtimepath')",
 			"assert(vim.fn.maparg('<F5>', 'n') ~= '', 'old keymap lost on failed reload')",
@@ -3424,8 +3424,8 @@ test("startup: failed setup/reload rolls back triggers, preloads, loader state a
 			"assert(vim.g.rollback_old_plugin == 1, 'new event trigger leaked')",
 			"local packpath_before_compile = vim.o.packpath",
 			"local rtp_before_compile = vim.o.runtimepath",
-			"local ok_compile, err_compile = pcall(yap.setup, { { 'author/bad', event = 42 } }, { pack_dir = new_pack })",
-			"assert(not ok_compile and tostring(err_compile):find('event', 1, true), tostring(err_compile))",
+			"local ok_compile, err_compile = pcall(yap.setup, { { 'author/bad', event = 'User Bad' .. string.char(0) .. 'Event' } }, { pack_dir = new_pack })",
+			"assert(not ok_compile and tostring(err_compile):find('control', 1, true), tostring(err_compile))",
 			"assert(vim.o.packpath == packpath_before_compile, 'compile failure changed packpath')",
 			"assert(vim.o.runtimepath == rtp_before_compile, 'compile failure changed runtimepath')",
 			"assert(yap.get_compiled() == old_compiled, 'compile failure replaced last plan')",
@@ -3453,12 +3453,12 @@ test("startup: failed setup restores pre-existing callback, empty, <Nop> and buf
 			"  if km.lhs == '<F8>' then before8 = km end",
 			"end",
 			"assert(before5.callback and before6.rhs == '' and before7.rhs == '<Nop>' and before8 and before8.callback, 'fixture maps missing')",
-			("local ok, err = pcall(yap.setup, { { dir = %q, name = 'rollback-user-maps', keys = { '<F5>', '<F6>', '<F7>', '<F8>', { '<F9>', mode = 'z' } } } }, { pack_dir = %q })"):format(
+			("local ok, err = pcall(yap.setup, { { dir = %q, name = 'rollback-user-maps', keys = { '<F5>', '<F6>', '<F7>', '<F8>', { '<F9>', rhs = '<Nop>', replace_keycodes = true } } } }, { pack_dir = %q })"):format(
 				dir,
 				pack
 			),
-			"assert(not ok, 'invalid key mode accepted')",
-			"assert(tostring(err):find('Invalid mode', 1, true) or tostring(err):find('load plan', 1, true), tostring(err))",
+			"assert(not ok, 'late plan failure accepted')",
+			"assert(tostring(err):find('load plan', 1, true), tostring(err))",
 			"assert(yap.get_compiled() == nil, 'failed initial setup installed last plan')",
 			"local after5 = vim.fn.maparg('<F5>', 'n', false, true)",
 			"local after6 = vim.fn.maparg('<F6>', 'n', false, true)",
@@ -3488,12 +3488,12 @@ test("startup: failed initial setup leaves no trigger groups or keymaps", functi
 		table.concat({
 			"local old_packpath = vim.o.packpath",
 			"local old_rtp = vim.o.runtimepath",
-			("local ok, err = pcall(yap.setup, { { dir = %q, name = 'rollback-initial', keys = { { '<F6>', mode = 'z' } } } }, { pack_dir = %q })"):format(
+			("local ok, err = pcall(yap.setup, { { dir = %q, name = 'rollback-initial', keys = { { '<F6>', rhs = '<Nop>', replace_keycodes = true } } } }, { pack_dir = %q })"):format(
 				dir,
 				pack
 			),
-			"assert(not ok, 'invalid key mode accepted')",
-			"assert(tostring(err):find('Invalid mode', 1, true) or tostring(err):find('load plan', 1, true), tostring(err))",
+			"assert(not ok, 'late plan failure accepted')",
+			"assert(tostring(err):find('load plan', 1, true), tostring(err))",
 			"assert(yap.get_compiled() == nil, 'failed initial setup installed last plan')",
 			"assert(vim.o.packpath == old_packpath, 'failed initial setup changed packpath')",
 			"assert(vim.o.runtimepath == old_rtp, 'failed initial setup changed runtimepath')",
@@ -8289,6 +8289,262 @@ test("compile: rejects control bytes in trigger fields and setup fails without h
 		}, "\n"),
 		nil,
 		15000
+	)
+end)
+
+test("compile: typed contract valid shapes and relaxed fast-path scalar types", function()
+	local spec_lib = require("yap.spec")
+	local compiled = spec_lib.compile({
+		{
+			"author/typed",
+			name = "typed",
+			lazy = true,
+			priority = 10,
+			silent = true,
+			enabled = true,
+			cond = function()
+				return true
+			end,
+			event = {
+				{ event = { "BufReadPost", "BufNewFile" }, pattern = { "*.rs", "*.toml" } },
+				"User TypedEvent",
+				"VeryLazy",
+			},
+			ft = { "lua", "python" },
+			cmd = { "TypedCmdA", "TypedCmdB" },
+			keys = {
+				{
+					lhs = "<F5>",
+					rhs = "ihi",
+					mode = { "n", "v" },
+					desc = "typed",
+					silent = true,
+					nowait = false,
+					noremap = true,
+					remap = false,
+					expr = false,
+					script = false,
+					replace_keycodes = false,
+					unique = false,
+					ft = { "lua" },
+				},
+				{ "<F6>", rhs = false },
+				{ "<F7>", mode = "" },
+				{ "<F8>", mode = {} },
+			},
+			dependencies = { "author/dep" },
+			after = { "dep" },
+			module = { "typed", "typed.sub" },
+			init = function() end,
+			opts = { x = 1 },
+			config = true,
+			main = "typed",
+			build = { "echo one", function() end },
+			branch = "main",
+			tag = "v1.0.0",
+			commit = "abcdef123456",
+			version = "^1.0.0",
+			data = { k = 1 },
+		},
+		{ "author/dep", name = "dep" },
+	})
+	local typed = compiled.registry.typed
+	assert(typed and typed.pack_kind == "opt", "typed lazy spec missing")
+	assert(type(typed.config) == "function" and typed.auto_main == true, "config=true did not desugar")
+	assert(vim.tbl_contains(compiled.routes.fts.lua or {}, "typed"), "typed ft route missing")
+	assert(vim.tbl_contains(compiled.routes.cmds.TypedCmdB or {}, "typed"), "typed cmd route missing")
+	local has_verylazy = false
+	for _, variant in ipairs(compiled.routes.events.VeryLazy or {}) do
+		if variant.pattern == nil and vim.tbl_contains(variant.ids, "typed") then
+			has_verylazy = true
+		end
+	end
+	assert(has_verylazy, "VeryLazy route missing")
+	local key_modes = {}
+	for _, variant in ipairs(compiled.routes.keys["<F5>"] or {}) do
+		key_modes[variant.mode] = variant
+	end
+	assert(
+		key_modes.n and key_modes.v and key_modes.n.rhs == "ihi" and key_modes.n.desc == "typed",
+		"typed key route wrong"
+	)
+	assert(compiled.routes.keys["<F6>"] == nil, "rhs=false key declaration registered a route")
+	assert(
+		#(compiled.routes.keys["<F7>"] or {}) == 1 and compiled.routes.keys["<F7>"][1].mode == "",
+		"mode='' route wrong"
+	)
+	assert(compiled.routes.keys["<F8>"] == nil, "mode={} route should have no handler")
+
+	local relaxed = spec_lib.compile({
+		{
+			"author/relaxed-options",
+			name = "relaxed-options",
+			init = 42,
+			opts = 42,
+			cond = "yes",
+			enabled = 0,
+			lazy = "no",
+			submodules = "yes",
+			priority = "high",
+			main = 42,
+			event = 42,
+			ft = 42,
+			cmd = 42,
+			keys = 42,
+		},
+	})
+	assert(relaxed.registry["relaxed-options"].priority == 50, "malformed priority did not fall back to 50")
+	assert(relaxed.registry["relaxed-options"].pack_kind == "opt", "relaxed trigger fields must stay lazy")
+	assert(next(relaxed.routes.events) == nil, "relaxed event types registered a route")
+	assert(next(relaxed.routes.fts) == nil, "relaxed ft types registered a route")
+	assert(next(relaxed.routes.cmds) == nil, "relaxed cmd types registered a route")
+	assert(next(relaxed.routes.keys) == nil, "relaxed key types registered a route")
+
+	-- Retained security/shape checks still fail after the fast-path relaxation.
+	local function still_fails(spec, needle)
+		local ok, err = pcall(spec_lib.compile, { spec })
+		assert(not ok, "expected retained failure for " .. needle)
+		assert(tostring(err):find(needle, 1, true), ("%s not in %s"):format(needle, tostring(err)))
+	end
+	still_fails({ "author/a", name = "bad*name" }, "glob")
+	still_fails({ "author/a", name = "foo.yap-tmp-1-2" }, "reserved")
+	still_fails({ "author/a", keys = { { "<F5>", mode = "n\0" } } }, "NUL")
+	still_fails({ "author/a", keys = { { "<F5>", mode = "z" } } }, "invalid mode")
+	still_fails({ "author/a", event = "NotAnEvent" }, "known Neovim event")
+	still_fails({ "author/a", ft = { [1] = "lua", [3] = "python" } }, "sparse")
+	still_fails({ "author/a", build = { cmd = "echo hi" } }, "map-shaped")
+	still_fails({ "author/a", branch = "main~1" }, "revision expressions")
+	still_fails({ "author/a", commit = "HEAD~1" }, "revision expressions")
+	still_fails({ "author/a", version = "^1.0.0 || ^2.0.0" }, "semver range")
+end)
+
+test("compile: early key mode validation and lazy.nvim mode edge shapes", function()
+	local spec_lib = require("yap.spec")
+	local function fails(spec, needle)
+		local ok, err = pcall(spec_lib.compile, { spec })
+		assert(not ok, "expected mode failure: " .. vim.inspect(spec))
+		assert(tostring(err):find(needle, 1, true), ("%s not in %s"):format(needle, tostring(err)))
+	end
+	fails({ "author/a", keys = { { "<F5>", mode = "z" } } }, "invalid mode")
+	fails({ "author/a", keys = { { "<F5>", mode = "nv" } } }, "invalid mode")
+	fails({ "author/a", keys = { { "<F5>", mode = " " } } }, "invalid mode")
+	fails({ "author/a", keys = { { "<F5>", mode = { "n", "z" } } } }, "invalid mode")
+	fails({ "author/a", keys = { { "<F5>", mode = { "n", 1 } } } }, "mode must be a string or string[]")
+	fails({ "author/a", keys = { { "<F5>", mode = { [1] = "n", [3] = "v" } } } }, "mode must be a string or string[]")
+	fails({ "author/a", keys = { { "<F5>", mode = 42 } } }, "mode must be a string or string[]")
+	fails({ "author/a", keys = { { "<F5>", mode = true } } }, "mode must be a string or string[]")
+
+	local allowed = spec_lib.compile({
+		{
+			"author/modes",
+			name = "modes",
+			keys = {
+				{ "<F5>", mode = "" },
+				{ "<F6>", mode = {} },
+				{ "<F7>", mode = { "n", "v", "n" } },
+				{ "<F8>", mode = "!" },
+			},
+		},
+	})
+	local f5 = allowed.routes.keys["<F5>"] or {}
+	assert(#f5 == 1 and f5[1].mode == "", "mode='' route missing")
+	assert(allowed.routes.keys["<F6>"] == nil, "mode={} must register no handler")
+	assert(allowed.registry.modes.pack_kind == "opt", "mode={} plugin must stay lazy")
+	local f7_modes = {}
+	for _, variant in ipairs(allowed.routes.keys["<F7>"] or {}) do
+		f7_modes[variant.mode] = true
+	end
+	assert(f7_modes.n and f7_modes.v, "mode array did not expand")
+	local f7_count = 0
+	for _ in pairs(f7_modes) do
+		f7_count = f7_count + 1
+	end
+	assert(f7_count == 2, "duplicate mode array entries were not deduplicated")
+	local f8 = allowed.routes.keys["<F8>"] or {}
+	assert(#f8 == 1 and f8[1].mode == "!", "mode='!' route missing")
+end)
+
+test("startup: key mode = '' maps multi-mode and mode = {} installs no handler", function()
+	local dir = new_dir("mode-edge")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.mode_edge_loaded = (vim.g.mode_edge_loaded or 0) + 1\n")
+	run_child(
+		"mode-edge",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'mode-edge', keys = { { '<F5>', mode = '' }, { '<F6>', mode = {} } } } })"):format(
+				dir
+			),
+		}, "\n"),
+		table.concat({
+			"assert(vim.fn.maparg('<F5>', 'n') ~= '', 'mode=\"\" did not map normal')",
+			"assert(vim.fn.maparg('<F5>', 'v') ~= '', 'mode=\"\" did not map visual')",
+			"assert(vim.fn.maparg('<F5>', 'i') == '', 'mode=\"\" unexpectedly mapped insert')",
+			"assert(vim.fn.maparg('<F6>', 'n') == '', 'mode={} installed a mapping')",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F5>', true, false, true), 'mx', false)",
+			"assert(vim.g.mode_edge_loaded == 1, 'mode=\"\" trigger did not load plugin')",
+		}, "\n")
+	)
+end)
+
+test("compile: early event validation accepts aliases, User patterns and VeryLazy; rejects unknown events", function()
+	local spec_lib = require("yap.spec")
+	local function fails(spec)
+		local ok, err = pcall(spec_lib.compile, { spec })
+		assert(not ok, "expected unknown event rejection: " .. vim.inspect(spec))
+		assert(tostring(err):find("known Neovim event", 1, true), tostring(err))
+	end
+	fails({ "author/a", event = "NotAnEvent" })
+	fails({ "author/a", event = "NotAnEvent *.rs" })
+	fails({ "author/a", event = { "BufReadPost", "NotAnEvent" } })
+	fails({ "author/a", event = { { event = "NotAnEvent", pattern = "*.rs" } } })
+	fails({ "author/a", event = { { event = { "BufReadPost", "NotAnEvent" } } } })
+	fails({ "author/a", event = { { "NotAnEvent" } } })
+	local compiled = spec_lib.compile({
+		{
+			"author/events",
+			name = "events",
+			event = {
+				"BufRead",
+				"BufCreate",
+				"BufWrite",
+				"VeryLazy",
+				"User CustomEvent",
+				"BufReadPre *.rs",
+				{ event = { "BufReadPost", "User Inline" }, pattern = { "*.rs", "*.toml" } },
+				{ "BufNewFile", "User Nested" },
+			},
+		},
+	})
+	local function has_event(event, pattern)
+		for _, variant in ipairs(compiled.routes.events[event] or {}) do
+			if variant.pattern == pattern and vim.tbl_contains(variant.ids, "events") then
+				return true
+			end
+		end
+		return false
+	end
+	assert(has_event("BufReadPost", nil), "BufRead alias not normalized")
+	assert(has_event("BufAdd", nil), "BufCreate alias not normalized")
+	assert(has_event("BufWritePre", nil), "BufWrite alias not normalized")
+	assert(has_event("VeryLazy", nil), "VeryLazy synthetic event missing")
+	assert(has_event("User", "CustomEvent"), "User custom pattern missing")
+	assert(has_event("User", "Nested"), "nested User pattern missing")
+	assert(has_event("User", "*.rs"), "inline User event with explicit pattern missing")
+	assert(has_event("BufReadPre", "*.rs"), "event string pattern missing")
+end)
+
+test("compile: event validation is skipped when Neovim event APIs are unavailable", function()
+	run_child(
+		"event-validation-unavailable",
+		"",
+		table.concat({
+			"local spec = require('yap.spec')",
+			"local saved_api, saved_fn = vim.api, vim.fn",
+			"vim.api, vim.fn = nil, nil",
+			"local ok, compiled = pcall(spec.compile, { { 'author/custom', name = 'custom', event = 'NotAnEvent' } })",
+			"vim.api, vim.fn = saved_api, saved_fn",
+			"assert(ok, tostring(compiled))",
+			"assert(compiled.registry.custom, 'compile failed without event APIs')",
+		}, "\n")
 	)
 end)
 
