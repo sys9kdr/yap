@@ -363,8 +363,13 @@ VeryLazy` is emitted at most once per process, including across reloads.
 
 `setup()` and `reload()` are transactional with respect to plan state: if compilation or plan
 application fails, newly added trigger augroups, keymaps, command stubs, module preloads/searcher
-state, loader records and `packpath`/`runtimepath` edits are rolled back, and the previously
-committed plan (if any) remains active (with `get_compiled()` unchanged).
+state, loader records and yap-owned `packpath`/`runtimepath` edits are rolled back, and the
+previously committed plan (if any) remains active (with `get_compiled()` unchanged). Option
+rollback restores only entries yap added or removed, preserving edits made by user hooks.
+Arbitrary hook/plugin side effects (sourced files, commands, globals, `package.loaded`, emitted
+`VeryLazy`) are not reverted; deferred command-proxy stubs created by a failed plan are not
+transactionally removed, and a pending hook partially run during a failed plan may run again at
+finalization.
 
 An event or key trigger that fires during `init.lua` activates the plugin with the startup-safe
 `:packadd!` path and defers its replay (event handlers, declared key rhs, or plugin mapping) until
@@ -440,7 +445,9 @@ on Neovim's native lookup: use a path without `$` or glob bracket/brace characte
 `require()`/`:colorscheme` resolution from the plugin directory is required.
 
 Requiring a module provided by an unloaded lazy plugin auto-loads the plugin for `.lua`,
-`init.lua`, `.so` and `.dll` modules under `lua/`. A plugin with `module = false` opts out;
+`init.lua`, `.so` and `.dll` modules under `lua/`. Candidate plugins are ordered by normalized
+plugin-name match priority and then deterministic id, preferring Lua providers over C libraries
+and the native platform extension when both exist. A plugin with `module = false` opts out;
 requiring a module that only such a plugin provides raises an explicit error naming the plugin
 instead of auto-loading it.
 
@@ -606,8 +613,10 @@ A failed operation should leave the previous installation intact.
 Builds run only for managed plugins during `sync()`/`update()`, in the temporary checkout before
 replacement. An explicit build string (shell command, `:` Ex command, or `.lua` file resolved
 relative to the checkout), list, or function runs with the checkout as `cwd`; `.lua` files and
-functions receive the plugin table and a prepared 'runtimepath'. Omitted `build` auto-detects
-`build.lua` then `build/init.lua`; `build = false` or an empty list disables builds. Preparing a
+functions receive the full spec-derived plugin table (with `dir` pointing at the temporary
+checkout) and a prepared 'runtimepath'. Shell build commands use `$SHELL`, then `'shell'`, then
+`sh` (with `/c` for `cmd.exe`). Omitted `build` auto-detects `build.lua` then `build/init.lua`;
+`build = false` or an empty list disables builds. Preparing a
 `:` command sources the checkout's `plugin/`/`ftdetect/` files, then restores 'runtimepath' and
 unloads Lua modules loaded from the temporary checkout; other sourced side effects (commands,
 mappings, autocommands, globals, jobs) remain for the session. Local `dir`/`dev` checkouts never
