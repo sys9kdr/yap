@@ -208,7 +208,7 @@ function M.setup(specs, opts)
 	-- left alone (clean only removes plugins that are no longer declared at all).
 	compiled.enabled_ok = enabled_ok
 	compiled.cond_ok = cond_ok
-	local loader = require("yap.internal.loader").shared()
+	local loader = plan_lib.shared_loader()
 	local plan_fn = plan_lib.build_plan(compiled, {
 		pack_dir = pack_dir,
 		loader = loader,

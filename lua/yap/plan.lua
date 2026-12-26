@@ -1,5 +1,40 @@
-local loader_lib = require("yap.internal.loader")
 local uv = vim.uv
+
+-- Load-state owner kept in this hot module instead of a separate tiny module: avoiding one extra startup require
+-- saves parse/lookup overhead. setup() shares one instance so :Yap reload preserves load state; direct build_plan
+-- callers get a fresh instance per plan.
+local Loader = {}
+Loader.__index = Loader
+
+local function new_loader()
+	return setmetatable({
+		by_id = {},
+		pending_order = {},
+		pending_replays = {},
+		pre_sourced_rtp = {},
+		finalizer_installed = false,
+	}, Loader)
+end
+
+---@param id string
+---@return table
+function Loader:record(id)
+	local r = self.by_id[id]
+	if not r then
+		r = {}
+		self.by_id[id] = r
+	end
+	return r
+end
+
+local shared_loader
+---@return table
+local function shared_loader_instance()
+	if not shared_loader then
+		shared_loader = new_loader()
+	end
+	return shared_loader
+end
 
 -- 'runtimepath' is a comma-separated option: a path containing a comma needs `\,`, and Neovim expands environment
 -- variables and wildcards in option entries, so literal `$` and glob metacharacters need a backslash as well.
@@ -578,7 +613,7 @@ local function build_plan(compiled, opts)
 	local pack_dir = opts.pack_dir or (vim.fn.stdpath("data") .. "/site/pack/yap")
 	-- Load state lives in the loader, not in this closure: setup() passes the shared instance so a plan rebuild
 	-- (:Yap reload) keeps sourced plugins sourced; direct build_plan callers get a fresh one per plan.
-	local loader = opts.loader or loader_lib.new()
+	local loader = opts.loader or new_loader()
 	local rtp_index = nil
 	local startup_cmd_calls = {}
 	-- Assigned once key/command/module trigger groups are built: detaches triggers whose plugins have all loaded.
@@ -2680,7 +2715,7 @@ local function build_plan(compiled, opts)
 	end
 end
 
-local M = { build_plan = build_plan, resolve_verdicts = resolve_verdicts }
+local M = { build_plan = build_plan, resolve_verdicts = resolve_verdicts, shared_loader = shared_loader_instance }
 
 --- Run the plan's deferred startup hooks from Neovim's after/plugin round (called by `after/plugin/yap.lua`).
 --- No-op when no plan is registered yet or when the hooks already ran.
