@@ -6,20 +6,15 @@ local function dense_array_len(v)
 	if type(v) ~= "table" then
 		return nil
 	end
-	local count, max = 0, 0
-	for k in pairs(v) do
-		if type(k) ~= "number" or k < 1 or k % 1 ~= 0 then
+	local n = #v
+	local count = 0
+	for k in next, v do
+		if type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then
 			return nil
 		end
 		count = count + 1
-		if k > max then
-			max = k
-		end
 	end
-	if count ~= max then
-		return nil
-	end
-	return max
+	return count == n and n or nil
 end
 
 --- Reject NUL and C0/DEL control bytes in names and path-like values: C APIs and Vimscript truncate at NUL,
@@ -27,16 +22,8 @@ end
 ---@param s string
 ---@return string? reason
 local function unsafe_text_reason(s)
-	local i, n = 1, #s
-	while i <= n do
-		local b = s:byte(i)
-		if b == 0 then
-			return "must not contain NUL or control characters"
-		end
-		if b < 32 or b == 127 then
-			return "must not contain NUL or control characters"
-		end
-		i = i + 1
+	if s:find("%c") then
+		return "must not contain NUL or control characters"
 	end
 	return nil
 end
@@ -44,8 +31,7 @@ end
 --- Copy so compile neither mutates nor shares input tables.
 local function copy_array(v)
 	local result = {}
-	local n = dense_array_len(v) or 0
-	for i = 1, n do
+	for i = 1, #v do
 		result[i] = v[i]
 	end
 	return result
@@ -258,6 +244,9 @@ local function is_url_src(src)
 	if src:sub(1, 4) == "git@" or src:sub(1, 5) == "ext::" then
 		return true
 	end
+	if not src:find(":", 1, true) then
+		return false
+	end
 	local n = #src
 	if n >= 4 then
 		local b = src:byte(1)
@@ -343,8 +332,7 @@ local function normalize_keys(v)
 		return { { lhs = v, mode = "n" } }
 	elseif type(v) == "table" then
 		local result = {}
-		local n = dense_array_len(v) or 0
-		for i = 1, n do
+		for i = 1, #v do
 			local item = v[i]
 			if type(item) == "string" then
 				table.insert(result, { lhs = item, mode = "n" })
@@ -417,8 +405,7 @@ local function normalize_events(v)
 	if type(v) == "table" then
 		local result = {}
 		local items = v.event ~= nil and { v } or v
-		local item_count = dense_array_len(items) or 0
-		for i = 1, item_count do
+		for i = 1, #items do
 			local item = items[i]
 			if type(item) == "string" then
 				table.insert(result, parse_event_string(item))
@@ -431,8 +418,7 @@ local function normalize_events(v)
 				else
 					events = item
 				end
-				local event_count = dense_array_len(events) or 0
-				for j = 1, event_count do
+				for j = 1, #events do
 					local ev = events[j]
 					if type(ev) == "string" then
 						local parsed = parse_event_string(ev)
@@ -441,8 +427,7 @@ local function normalize_events(v)
 							pattern = parsed.pattern
 						end
 						if type(pattern) == "table" then
-							local pattern_count = dense_array_len(pattern) or 0
-							for k = 1, pattern_count do
+							for k = 1, #pattern do
 								local pat = pattern[k]
 								table.insert(result, { event = parsed.event, pattern = pat })
 							end
@@ -536,14 +521,12 @@ end
 --- a disabled plugin's rhs/desc cannot leak to an active plugin sharing the key; plan.lua unions active entries.
 --- `rhs = false` removes this plugin's earlier binding for the equivalent key/mode/ft in declaration order.
 local function add_to_key_route(route_map, keys, plugin_id, warn)
-	local key_count = dense_array_len(keys) or 0
-	for i = 1, key_count do
+	for i = 1, #keys do
 		local ke = keys[i]
 		local lhs = ke.lhs
 		local modes = type(ke.mode) == "table" and ke.mode or { ke.mode }
-		local mode_count = type(ke.mode) == "table" and (dense_array_len(ke.mode) or 0) or 1
 		local seen_modes = {}
-		for j = 1, mode_count do
+		for j = 1, #modes do
 			local mode = modes[j]
 			-- Dedup repeated modes. An empty mode array creates no variants (lazy.nvim resolves no handler and keeps the
 			-- plugin lazy), so do not leave an empty route behind.
@@ -1603,14 +1586,14 @@ local function compile(specs, opts)
 			end
 		end
 		if base then
-			local ok, resolved = pcall(resolve_src, raw_src, spec.dir, spec.url)
-			if ok and resolved then
+			local remote = resolve_remote(raw_src, spec.url)
+			local resolved = spec.dir and expand_home(spec.dir) or remote
+			if resolved then
 				cached_src[spec] = resolved
 				if name then
 					spec_srcs[resolved] = name
 				end
 			end
-			local remote = resolve_remote(raw_src, spec.url)
 			if remote then
 				cached_remote[spec] = remote
 			end
@@ -2101,9 +2084,11 @@ local function compile(specs, opts)
 		end
 	end
 
-	table.sort(key_ops, function(a, b)
-		return a.idx < b.idx
-	end)
+	if function_entries then
+		table.sort(key_ops, function(a, b)
+			return a.idx < b.idx
+		end)
+	end
 	for _, op in ipairs(key_ops) do
 		add_to_key_route(routes.keys, op.keys, op.name, warn)
 	end
