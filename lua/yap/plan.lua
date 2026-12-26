@@ -94,7 +94,7 @@ end
 --- idempotent autocmds; yap does not claim exactly-once execution of plugin scripts).
 ---@param dir string
 local function source_ftdetect(dir)
-	if sourced_ftdetect[dir] then
+	if sourced_ftdetect[dir] or not uv.fs_stat(dir .. "/ftdetect") then
 		return
 	end
 	local files = vim.fn.glob(glob_escape(dir) .. "/ftdetect/**/*.{lua,vim}", true, true)

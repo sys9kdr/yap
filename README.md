@@ -256,8 +256,9 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
   plugin's `after/plugin` scripts.
 - For a lazy `ft` trigger, yap pre-sources the plugin's `ftdetect/` files during `setup()`
   so filetypes the plugin itself defines can fire the trigger (lazy.nvim does the same).
-  Native `:packadd` sources them again on activation, so detection scripts may run twice;
-  exactly-once execution of arbitrary plugin scripts is not promised.
+  Activation sources those files again (`:packadd` for managed packages, yap's local load for
+  `dir` entries), so detection scripts may run twice; exactly-once execution of arbitrary plugin
+  scripts is not promised.
 - `after/plugin` handling is intentionally scoped and best-effort: exact-once execution across
   every possible startup sequence is not promised (see `docs/design.md`).
 

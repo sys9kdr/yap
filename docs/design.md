@@ -309,9 +309,9 @@ A trigger should activate the plugin and then allow the original operation to pr
 A lazy `ft` trigger may depend on a filetype that the plugin itself defines in `ftdetect/`. Its
 files are not on 'runtimepath' before activation, so detection would never fire the trigger. For
 enabled, still-pending lazy specs with an `ft` trigger, yap pre-sources the plugin's `ftdetect/`
-files during `setup()` inside the `filetypedetect` augroup, matching lazy.nvim. Native `:packadd`
-sources the same files again when the plugin activates; exactly-once execution of arbitrary
-detection scripts is not guaranteed.
+files during `setup()` inside the `filetypedetect` augroup, matching lazy.nvim. Activation sources
+the same files again (`:packadd` for managed packages, the local-dir load for `dir` entries);
+exactly-once execution of arbitrary detection scripts is not guaranteed.
 
 ### Activation sequence
 
