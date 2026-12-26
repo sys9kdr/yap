@@ -77,7 +77,7 @@ local function replay_groups(event, ev, exclude)
 end
 
 -- Replay state for `event` and its dependencies, captured before the load: root first (BufReadPre), then the
--- triggering event. Only the root gets the event data, matching lazy.nvim's get_state.
+-- triggering event. Only the triggering event gets the event data, matching lazy.nvim's get_state.
 ---@param event string
 ---@param ev table
 ---@return table[]
@@ -95,7 +95,7 @@ local function snapshot_chain(event, ev)
 			exclude = name ~= "FileType" and snapshot_groups(name) or nil,
 			buf = ev.buf,
 			match = ev.match,
-			data = i == 1 and ev.data or nil,
+			data = name == event and ev.data or nil,
 		}
 	end
 	return state
@@ -117,42 +117,73 @@ end
 --- One bucket of `(event, pattern)` variants; only this event's routes load.
 ---@param ev table
 ---@param bucket_routes { event: string, ids: string[] }[]
----@param load fun(id: string): boolean
-function M.event(ev, bucket_routes, load)
+---@param load fun(id: string): boolean, boolean
+---@param defer? fun(fn: fun())
+function M.event(ev, bucket_routes, load, defer)
 	local state = snapshot_chain(ev.event, ev)
 	local loaded_any = false
+	local deferred_any = false
 	for _, route in ipairs(bucket_routes) do
 		if route.event == ev.event then
 			for _, id in ipairs(route.ids) do
-				if load(id) then
+				local loaded, deferred = load(id)
+				if loaded then
 					loaded_any = true
+				end
+				if deferred then
+					deferred_any = true
 				end
 			end
 		end
 	end
 	-- Re-fire only if this dispatch loaded something; the buffer is forwarded so buffer-local handlers see the
 	-- original ev.buf. FileType replays globally (lazy.nvim exempts it from augroup exclusion); the rest replay
-	-- per fresh augroup so pre-existing handlers stay single-fire.
-	if loaded_any then
+	-- per fresh augroup so pre-existing handlers stay single-fire. A load deferred to the startup finalizer has not
+	-- registered its handlers yet, so its replay waits for that finalizer too.
+	local function replay()
 		replay_state(state)
+	end
+	if deferred_any then
+		if defer then
+			defer(replay)
+		else
+			replay()
+		end
+	elseif loaded_any then
+		replay()
 	end
 end
 
 ---@param ev table
 ---@param ids string[]
----@param load fun(id: string): boolean
-function M.ft(ev, ids, load)
+---@param load fun(id: string): boolean, boolean
+---@param defer? fun(fn: fun())
+function M.ft(ev, ids, load, defer)
 	local state = snapshot_chain("FileType", ev)
 	local loaded_any = false
+	local deferred_any = false
 	for _, id in ipairs(ids) do
-		if load(id) then
+		local loaded, deferred = load(id)
+		if loaded then
 			loaded_any = true
+		end
+		if deferred then
+			deferred_any = true
 		end
 	end
 	-- Re-fire only if something loaded: its handlers missed the natural pass. Otherwise every matching handler
 	-- already saw this FileType.
-	if loaded_any then
+	local function replay()
 		replay_state(state)
+	end
+	if deferred_any then
+		if defer then
+			defer(replay)
+		else
+			replay()
+		end
+	elseif loaded_any then
+		replay()
 	end
 end
 
@@ -259,21 +290,26 @@ function M.clear_cmd_stubs()
 	end
 end
 
----@param load fun(id: string): boolean
+---@param load fun(id: string): boolean, boolean
 ---@param mode string
 ---@param lhs string
 ---@param ids string[]
 ---@param rhs string|fun()|nil
 ---@param buf? integer
-function M.keys(load, mode, lhs, ids, rhs, buf)
+---@param defer? fun(fn: fun())
+function M.keys(load, mode, lhs, ids, rhs, buf, defer)
 	if rhs == nil then
 		-- Delete the trigger before loading: after the load it would also delete the plugin's fresh map
 		-- (vim.keymap.del removes every map for this lhs in the mode). Other mode variants are separate maps
 		-- and stay.
 		del_map(mode, lhs, buf)
 	end
+	local deferred_any = false
 	for _, id in ipairs(ids) do
-		load(id)
+		local _, deferred = load(id)
+		if deferred then
+			deferred_any = true
+		end
 	end
 	-- Replay the key rather than calling the declared rhs directly. Loading removes the trigger and restores the
 	-- declared mapping before plugin files are sourced, so this runs whatever mapping is active afterwards: the
@@ -284,12 +320,40 @@ function M.keys(load, mode, lhs, ids, rhs, buf)
 		lhs = lhs .. "<C-]>"
 	end
 	local feed = vim.api.nvim_replace_termcodes("<Ignore>" .. lhs, true, true, true)
-	vim.api.nvim_feedkeys(feed, "i", false)
+	-- During init.lua the plugin's files are sourced by Neovim's plugin phase after setup() returns; replaying the
+	-- key now would run the declared rhs before those files and their commands exist. Deferred replays run from the
+	-- startup hook outside a mapping callback, so execute them immediately instead of leaving them in typeahead past
+	-- VimEnter.
+	if deferred_any and defer then
+		defer(function()
+			vim.api.nvim_feedkeys(feed, "ix", false)
+		end)
+	else
+		vim.api.nvim_feedkeys(feed, "i", false)
+	end
 end
 
--- Keymaps have no group to clear. Only maps still carrying the trigger desc go: a plugin map that took over the lhs,
--- or a user map sharing it, must survive a rebuild.
----@param installed { mode: string, lhs: string, desc: string?, buf?: integer }[]
+-- Keymaps have no group to clear. A map only goes when it is still the exact map yap installed: a plugin map that
+-- took over the lhs, or a user map sharing it, must survive a rebuild. Callback identity distinguishes Lua maps;
+-- for string maps compare rhs and desc (desc=nil must not match every nil-desc map on the lhs).
+---@param k table
+---@param km table
+---@param want string
+---@return boolean
+local function owns_map(k, km, want)
+	if vim.api.nvim_replace_termcodes(km.lhs, true, true, true) ~= want then
+		return false
+	end
+	if k.callback ~= nil then
+		return km.callback == k.callback
+	end
+	if k.rhs ~= nil then
+		return km.callback == nil and km.rhs == k.rhs and km.desc == k.desc
+	end
+	return km.desc == k.desc
+end
+
+---@param installed table[]
 ---@return integer removed
 function M.clear(installed)
 	local removed = 0
@@ -306,7 +370,7 @@ function M.clear(installed)
 			maps = {}
 		end
 		for _, km in ipairs(maps) do
-			if vim.api.nvim_replace_termcodes(km.lhs, true, true, true) == want and km.desc == k.desc then
+			if owns_map(k, km, want) then
 				del_map(k.mode, k.lhs, k.buf)
 				removed = removed + 1
 				break

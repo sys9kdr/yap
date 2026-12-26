@@ -308,6 +308,27 @@ sequences that never source the hook (`loadplugins` disabled after `setup()`, or
 missing from 'runtimepath'). If `loadplugins` is turned off after `setup()`, Neovim never sources
 native start packages; the finalizer still runs their `config` once.
 
+### Reload and startup trigger replay
+
+`reload()` refreshes trigger routes with the shared load state. Loaded plugins stay loaded; plugins
+whose previous load failed or was missing get one fresh attempt (so `sync()` followed by `reload()`
+can recover them), and pending startup loads whose spec became disabled or was removed are dropped
+without running their old `config`. `init` runs at most once per plugin id per process and `User
+VeryLazy` is emitted at most once per process, including across reloads.
+
+An event or key trigger that fires during `init.lua` activates the plugin with the startup-safe
+`:packadd!` path and defers its replay (event handlers, declared key rhs, or plugin mapping) until
+yap's startup hook, after Neovim has sourced the plugin's `plugin/` and `after/plugin/` files. This
+keeps plugin scripts exactly-once while ensuring the replayed operation sees the plugin's commands
+and handlers. For a `colorscheme` selection during `init.lua`, the plugin's `plugin/` and `ftdetect/`
+files are sourced before `colors/<name>`, and the main 'runtimepath' entry is temporarily hidden
+until the colorscheme command completes so Neovim's plugin phase does not source them a second time;
+the entry is restored before `config` runs. `config` still waits for the startup hook, so it remains
+load-relative. Managed `start/` packages are the exception: Neovim's native `packloadall` cannot be
+told to skip an already-sourced directory, so selecting a managed start package's colorscheme
+during `init.lua` sources its `plugin/` files both early and again during the native scan. Use a
+lazy (`opt/`) or local `dir` spec when init-time colorscheme ordering must also be exactly-once.
+
 ---
 
 ## 6. Lazy Loading
@@ -336,6 +357,9 @@ enabled, still-pending lazy specs with an `ft` trigger, yap pre-sources the plug
 files during `setup()` inside the `filetypedetect` augroup, matching lazy.nvim. Activation sources
 the same files again (`:packadd` for managed packages, the local-dir load for `dir` entries);
 exactly-once execution of arbitrary detection scripts is not guaranteed.
+
+`ft` values use Neovim FileType autocmd pattern semantics: comma-separated alternatives
+(`"lua,vim"`) and globs (`"lua*"`) are matched in addition to exact filetype names.
 
 ### Activation sequence
 

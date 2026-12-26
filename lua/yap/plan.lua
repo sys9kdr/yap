@@ -29,6 +29,28 @@ local function prepend_rtp(path)
 	vim.o.runtimepath = path .. "," .. rtp
 end
 
+--- Remove every exact `path` entry from 'runtimepath' without expanding wildcard entries.
+---@param path string
+local function remove_rtp(path)
+	local rtp = vim.o.runtimepath
+	local out = {}
+	local pos = 1
+	local n = #rtp
+	while pos <= n do
+		local comma = rtp:find(",", pos, true)
+		local stop = comma and comma - 1 or n
+		local entry = rtp:sub(pos, stop)
+		if entry ~= path then
+			out[#out + 1] = entry
+		end
+		if not comma then
+			break
+		end
+		pos = comma + 1
+	end
+	vim.o.runtimepath = table.concat(out, ",")
+end
+
 --- Add a package directory and its existing `after/` sibling to 'runtimepath' in native `:packadd` order (main
 --- directory first, then `after/`). `prepend_rtp` deduplicates entries already on 'runtimepath', so calling it for
 --- `after/` first and the main directory second also repairs a reversed pair left by older yap when the entries are
@@ -127,9 +149,15 @@ local function submodule_searcher(modname)
 	return nil
 end
 
--- { { mode, lhs, desc, buf? } }. Module-level for the same reason; desc-guarded deletion lets a plugin map
+-- { { mode, lhs, desc, buf? } }. Module-level for the same reason; ownership-guarded deletion lets a plugin map
 -- that took over the lhs survive a rebuild.
 local installed_keys = {}
+
+-- `init` runs once per plugin per process; a reload refreshes triggers without re-running startup-only init hooks.
+local ran_inits = {}
+
+-- `User VeryLazy` is emitted once per process; reloading after startup must not emit it a second time.
+local verylazy_fired = false
 
 -- Module-level flag so dispatch is never required at cold startup just to clear uninstalled stubs.
 local has_run_plan = false
@@ -304,7 +332,8 @@ local function resolve_verdicts(registry, pack_dir)
 			require("yap.internal.diag").warn(("%s hook failed for %s: %s"):format(hook, id, tostring(res)))
 			return false
 		end
-		return res ~= false
+		-- lazy.nvim treats a function-valued enabled/cond as a boolean predicate: nil/false disable the plugin.
+		return res ~= nil and res ~= false
 	end
 
 	local enabled_ok, cond_ok = {}, {}
@@ -396,10 +425,20 @@ local function build_plan(compiled, opts)
 	local loader = opts.loader or loader_lib.new()
 	local rtp_index = nil
 	local startup_cmd_calls = {}
-	-- Assigned once key trigger groups are built: detaches triggers whose plugins have all loaded. Declared before
-	-- load_plugin so every load path (trigger, command, event, eager, module require) can call it before sourcing.
+	-- Assigned once key/command/module trigger groups are built: detaches triggers whose plugins have all loaded.
+	-- Declared before load_plugin so every load path (trigger, command, event, eager, module require) can call it
+	-- before sourcing.
 	local disable_keys_for_id
 	local disable_cmds_for_id
+	local disable_modules_for_id
+	local pending_replays = loader.pending_replays or {}
+	loader.pending_replays = pending_replays
+	local restore_rtp = loader.pre_sourced_rtp or {}
+	loader.pre_sourced_rtp = restore_rtp
+	-- Queue a trigger replay to run once startup-pending plugins have been sourced and configured.
+	local function defer_replay(fn)
+		pending_replays[#pending_replays + 1] = fn
+	end
 	-- Inside a startup plugin.load(), a dependency loads with its dependent instead of deferring to VimEnter: lazy.nvim
 	-- recurses into deps within load(), so a non-lazy dep is configured before the eager plugin (measured at 306a055).
 	local eager_depth = 0
@@ -602,6 +641,95 @@ local function build_plan(compiled, opts)
 		end
 	end
 
+	-- `ft` follows Neovim's FileType autocmd pattern semantics: comma-separated alternatives and glob patterns such as
+	-- "lua,vim" or "lua*". Exact names keep the O(1) lookup; pattern routes are compiled once at plan build.
+	local ft_pattern_routes = {}
+	do
+		local pattern_names = {}
+		for ft in pairs(ft_routes) do
+			if ft:find("[,*?%[%]{}]") then
+				pattern_names[#pattern_names + 1] = ft
+			end
+		end
+		table.sort(pattern_names)
+		local function compile_pattern(pattern)
+			local alternatives = {}
+			local current = {}
+			local depth = 0
+			local i = 1
+			while i <= #pattern do
+				local ch = pattern:sub(i, i)
+				if ch == "\\" and i < #pattern then
+					current[#current + 1] = ch .. pattern:sub(i + 1, i + 1)
+					i = i + 2
+				else
+					if ch == "{" then
+						depth = depth + 1
+					elseif ch == "}" and depth > 0 then
+						depth = depth - 1
+					end
+					if ch == "," and depth == 0 then
+						alternatives[#alternatives + 1] = table.concat(current)
+						current = {}
+					else
+						current[#current + 1] = ch
+					end
+					i = i + 1
+				end
+			end
+			alternatives[#alternatives + 1] = table.concat(current)
+			local regexes = {}
+			for _, alt in ipairs(alternatives) do
+				if alt ~= "" then
+					local ok, regex = pcall(vim.fn.glob2regpat, alt)
+					if ok and type(regex) == "string" and regex ~= "" then
+						regexes[#regexes + 1] = regex
+					end
+				end
+			end
+			return regexes
+		end
+		for _, ft in ipairs(pattern_names) do
+			ft_pattern_routes[#ft_pattern_routes + 1] = {
+				regexes = compile_pattern(ft),
+				ids = ft_routes[ft],
+			}
+		end
+	end
+	local function ft_ids_for(ft)
+		if type(ft) ~= "string" or ft == "" then
+			return nil
+		end
+		local exact = ft_routes[ft]
+		if #ft_pattern_routes == 0 then
+			return exact
+		end
+		local out, seen
+		local function add(ids)
+			for _, id in ipairs(ids) do
+				if not out then
+					out, seen = {}, {}
+				end
+				if not seen[id] then
+					seen[id] = true
+					out[#out + 1] = id
+				end
+			end
+		end
+		if exact then
+			add(exact)
+		end
+		for _, route in ipairs(ft_pattern_routes) do
+			for _, regex in ipairs(route.regexes) do
+				if vim.fn.match(ft, regex) == 0 then
+					add(route.ids)
+					break
+				end
+			end
+		end
+		return out
+	end
+
 	-- Pin it: plugin code or another manager may replace _G.require later.
 	local original_require = require
 
@@ -682,7 +810,9 @@ local function build_plan(compiled, opts)
 	-- `:packadd` sources plugin/ and ftdetect/ but not after/plugin (startup only), so post-startup loads need this.
 	-- Uses the install-time manifest when available, falling back to an existence guard before glob().
 	local function source_after_plugin(dir, id)
-		if id then
+		local entry = id and registry[id] or nil
+		-- A local/dev checkout sharing an id with a managed package must use its own files, not the managed manifest.
+		if id and not (entry and entry.local_plugin) then
 			local m = get_manifest_entry(id)
 			if m then
 				if not m.after_files then
@@ -869,8 +999,21 @@ local function build_plan(compiled, opts)
 		run_hooks(id, entry, r.pending.start, r.pending.dir, { partial = true })
 	end
 
+	local function restore_pre_sourced_rtp()
+		local restored = false
+		for dir in pairs(restore_rtp) do
+			prepend_rtp(dir)
+			restore_rtp[dir] = nil
+			restored = true
+		end
+		if restored then
+			rtp_index = nil
+		end
+	end
+
 	local function finalize_startup_pending()
-		local ft_ids = ft_routes[vim.bo.filetype]
+		restore_pre_sourced_rtp()
+		local ft_ids = ft_ids_for(vim.bo.filetype)
 		local finalized_ft = false
 		for _, id in ipairs(loader.pending_order) do
 			local r = loader.by_id[id]
@@ -896,10 +1039,23 @@ local function build_plan(compiled, opts)
 				end
 			end
 		end
+		for _, rec in pairs(loader.by_id) do
+			rec.native_start_pending = nil
+		end
 		-- Finalized ft plugins registered their autocmds during finalization; re-fire FileType so they see the current
 		-- buffer. Only when one was actually finalized: otherwise its handlers already saw this event.
 		if finalized_ft then
 			require("yap.internal.dispatch").refire("FileType", { buffer = vim.api.nvim_get_current_buf() })
+		end
+		-- Replays queued by triggers that fired during init.lua / plugin_round: the plugin's files are sourced and
+		-- its hooks ran by now, so its handlers/mappings/commands exist.
+		while #pending_replays > 0 do
+			local replays = pending_replays
+			pending_replays = {}
+			loader.pending_replays = pending_replays
+			for _, replay in ipairs(replays) do
+				pcall(replay)
+			end
 		end
 	end
 
@@ -938,11 +1094,12 @@ local function build_plan(compiled, opts)
 	end
 
 	---@param activate_only? boolean Pass 1 of a post-startup tree load: activate the dir, defer sourcing and hooks (see load_with_deps).
+	---@param immediate? boolean Source plugin/ now during init.lua (colorscheme trigger) instead of waiting for Neovim's plugin phase.
 	---@return boolean ok, { start: number?, dir: string? }? ctx
-	local function load_plugin(id, activate_only)
+	local function load_plugin(id, activate_only, immediate)
 		local r = loader.by_id[id]
 		if r and r.processed then
-			return false
+			return false, waits_for_finalizer(r) or r.native_start_pending == true
 		end
 
 		local entry = registry[id]
@@ -965,6 +1122,9 @@ local function build_plan(compiled, opts)
 		if disable_cmds_for_id then
 			disable_cmds_for_id(id)
 		end
+		if disable_modules_for_id then
+			disable_modules_for_id(id)
+		end
 
 		local phase = current_phase()
 		local defer_hooks = (phase == "before" or phase == "plugin_round")
@@ -977,7 +1137,24 @@ local function build_plan(compiled, opts)
 			-- Add local dirs by exact path. Never `:packadd`: it resolves by basename across 'packpath', so a stale install
 			-- sharing the name wins and the user's dir is silently skipped. The `after/` sibling goes on 'runtimepath' too,
 			-- as it would through `:packadd`, so after/ftplugin and other `after/` runtime files work after a lazy load.
-			if phase == "before" and deferred_local_rtp then
+			local st = uv.fs_stat(entry.dir)
+			if not st or st.type ~= "directory" then
+				if not entry.silent then
+					require("yap.internal.diag").warn(
+						("plugin %s is not installed; run require('yap').sync() or :Yap sync"):format(id)
+					)
+				end
+				r.failed = true
+				return false
+			end
+			if phase == "before" and immediate then
+				prepend_plugin_rtp(entry.dir)
+				rtp_index = nil
+				restore_rtp[entry.dir] = true
+				source_glob(entry.dir, "/plugin", "/plugin/**/*.{lua,vim}")
+				source_glob(entry.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+				sourced_now = true
+			elseif phase == "before" and deferred_local_rtp then
 				deferred_local_rtp[#deferred_local_rtp + 1] = entry.dir
 			else
 				prepend_plugin_rtp(entry.dir)
@@ -990,11 +1167,40 @@ local function build_plan(compiled, opts)
 			end
 			plugin_dir = entry.dir
 		else
-			local native_start = (phase == "before") and entry.pack_kind == "start" and not opts.packloadall_ran
+			local native_start = (phase == "before")
+				and not immediate
+				and entry.pack_kind == "start"
+				and not opts.packloadall_ran
 			if native_start then
 				-- `start/` belongs to Neovim: packloadall scans 'packpath' before the plugin round, adds the dir and its
 				-- after sibling to 'runtimepath', and sources plugin/ and after/plugin/.
 				plugin_dir = find_plugin_dir(entry)
+			elseif phase == "before" and immediate then
+				-- Colorscheme selected during init.lua needs the plugin's plugin/ files before colors/<name> is sourced.
+				-- Source now and hide the main rtp entry until after the colorscheme command, so Neovim's plugin phase does
+				-- not source plugin/ a second time.
+				plugin_dir = find_plugin_dir(entry)
+				if plugin_dir then
+					if not in_rtp(plugin_dir) then
+						exec_packadd(entry.pkg, false)
+						rtp_index = nil
+						if not in_rtp(plugin_dir) then
+							packadd_failed = true
+						else
+							sourced_now = true
+						end
+					else
+						source_glob(plugin_dir, "/plugin", "/plugin/**/*.{lua,vim}")
+						source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+						if uv.fs_stat(plugin_dir .. "/after") and not in_rtp(plugin_dir .. "/after") then
+							prepend_rtp(plugin_dir .. "/after")
+						end
+						sourced_now = true
+					end
+					if not packadd_failed then
+						restore_rtp[plugin_dir] = true
+					end
+				end
 			else
 				if phase == "before" or phase == "plugin_round" then
 					if not rtp_index then
@@ -1073,10 +1279,11 @@ local function build_plan(compiled, opts)
 				source_later = source_later,
 				after_later = sourced_now and not after_via_phase,
 				after_via_phase = after_via_phase,
+				plugin_sourced = sourced_now,
 			}
 			table.insert(loader.pending_order, id)
 			ensure_finalizer()
-			return false
+			return false, true
 		end
 
 		-- Post-load_plugins() (including `after_round`, `--noplugin`, CLI FileType/BufRead, `-c`, and post-VimEnter):
@@ -1101,16 +1308,17 @@ local function build_plan(compiled, opts)
 		return loader.by_id[id].hooks == true
 	end
 
-	local function load_with_deps(id)
+	local function load_with_deps(id, load_opts)
+		local immediate = load_opts and load_opts.immediate
 		-- Any processed record means already loaded or deferred.
 		local r = loader.by_id[id]
 		if r and r.processed then
-			return false
+			return false, waits_for_finalizer(r) or r.native_start_pending == true
 		end
 
 		local root_entry = registry[id]
 		if not (root_entry and root_entry.after and root_entry.after[1]) then
-			return load_plugin(id)
+			return load_plugin(id, nil, immediate)
 		end
 
 		-- Post-load_plugins() invariant: every directory of the dependency tree is on 'runtimepath' before any of it
@@ -1119,6 +1327,7 @@ local function build_plan(compiled, opts)
 		local phase = current_phase()
 		local activate = (phase == "post" or phase == "after_round")
 		local finish_queue
+		local deferred_any = false
 
 		-- Iterative DFS; each level tracks a dependency cursor. A node is popped only after load_plugin runs, so
 		-- backtracking always reaches unprocessed nodes. Cycle detection scans the current path.
@@ -1156,10 +1365,14 @@ local function build_plan(compiled, opts)
 					end
 				end
 			else
-				local ok, ctx = load_plugin(current, activate)
-				if activate and ok then
-					finish_queue = finish_queue or {}
-					finish_queue[#finish_queue + 1] = { id = current, entry = entry, ctx = ctx }
+				local ok, ctx = load_plugin(current, activate, immediate)
+				if activate then
+					if ok then
+						finish_queue = finish_queue or {}
+						finish_queue[#finish_queue + 1] = { id = current, entry = entry, ctx = ctx }
+					end
+				elseif ctx == true then
+					deferred_any = true
 				end
 				depth = depth - 1
 			end
@@ -1172,11 +1385,10 @@ local function build_plan(compiled, opts)
 			end
 		end
 		r = loader.by_id[id]
-		return r ~= nil and r.hooks == true
+		return r ~= nil and r.hooks == true, deferred_any
 	end
 
 	-- `init` runs once for every enabled plugin before any load.
-	local init_ran = false
 	local run_inits
 
 	-- Module triggers are package.preload entries, not a _G.require wrapper:
@@ -1189,14 +1401,19 @@ local function build_plan(compiled, opts)
 		installed_preloads[name] = nil
 	end
 	local function require_through(name, ids)
+		-- Snapshot the ids: loading a plugin detaches its module routes, which mutates `ids`.
+		local targets = {}
+		for i = 1, #ids do
+			targets[i] = ids[i]
+		end
 		-- require holds an in-flight sentinel in package.loaded while this runs; load_plugin's re-require would hit it.
 		-- Clear it so the real module loads from rtp.
 		package.loaded[name] = nil
-		for _, id in ipairs(ids) do
+		for _, id in ipairs(targets) do
 			load_with_deps(id)
 		end
 		local mod = original_require(name)
-		for _, id in ipairs(ids) do
+		for _, id in ipairs(targets) do
 			partial_hooks(id)
 		end
 		return mod
@@ -1245,7 +1462,16 @@ local function build_plan(compiled, opts)
 	-- Captured so a stale plan's trigger cannot consume an entry of the plan that replaced it.
 	local triggers = {}
 	submodule_triggers = triggers
+	local module_names_by_id = {}
 	for modname, ids in pairs(module_routes) do
+		for _, id in ipairs(ids) do
+			local names = module_names_by_id[id]
+			if not names then
+				names = {}
+				module_names_by_id[id] = names
+			end
+			names[#names + 1] = modname
+		end
 		installed_preloads[modname] = true
 		local function consume()
 			package.preload[modname] = nil
@@ -1263,26 +1489,51 @@ local function build_plan(compiled, opts)
 			return require_through(name, ids)
 		end
 	end
+	disable_modules_for_id = function(id)
+		local names = module_names_by_id[id]
+		if not names then
+			return
+		end
+		module_names_by_id[id] = nil
+		for _, modname in ipairs(names) do
+			local ids = module_routes[modname]
+			if ids then
+				for i = #ids, 1, -1 do
+					if ids[i] == id then
+						table.remove(ids, i)
+					end
+				end
+				if #ids == 0 then
+					module_routes[modname] = nil
+					if installed_preloads[modname] then
+						package.preload[modname] = nil
+						installed_preloads[modname] = nil
+					end
+					triggers[modname] = nil
+				end
+			end
+		end
+	end
 	if (next(triggers) or auto_module_loader) and not vim.list_contains(package.loaders, submodule_searcher) then
 		table.insert(package.loaders, submodule_searcher)
 	end
 
 	run_inits = function()
 		-- lazy.nvim parity: `init` runs once at startup for every enabled plugin whose `cond` passes, before any load.
-		-- lazy.nvim's own order is unspecified; sorting by id keeps recompiles deterministic. The plan closure can be
-		-- invoked repeatedly, so this pass is one-shot.
-		if init_ran then
-			return
-		end
-		init_ran = true
+		-- lazy.nvim's own order is unspecified; sorting by id keeps recompiles deterministic. A reload rebuilds the
+		-- plan closure but must not re-run init hooks that already ran for an id in this process.
 		local init_ids = {}
 		for id, entry in pairs(registry) do
-			if entry.init and enabled_ok[id] and cond_ok[id] then
+			if entry.init and enabled_ok[id] and cond_ok[id] and not ran_inits[id] then
 				table.insert(init_ids, id)
 			end
 		end
+		if #init_ids == 0 then
+			return
+		end
 		table.sort(init_ids)
 		for _, id in ipairs(init_ids) do
+			ran_inits[id] = true
 			local entry = registry[id]
 			local ok_init, err_init = pcall(entry.init, plugin_view(id, entry, pack_dir))
 			if not ok_init then
@@ -1294,6 +1545,35 @@ local function build_plan(compiled, opts)
 	return function()
 		deferred_local_rtp = nil
 		run_inits()
+
+		-- A rebuilt plan gets one fresh chance at plugins that previously failed or were missing, so sync+reload can
+		-- recover. Loaded/sourced records stay untouched.
+		for _, rec in pairs(loader.by_id) do
+			if rec.failed then
+				rec.failed = nil
+				rec.processed = nil
+				rec.activated = nil
+				rec.sourced = nil
+				rec.hooks = nil
+				rec.config_failed = nil
+				rec.pending = nil
+			end
+		end
+		-- Drop pending startup loads that this plan disabled or removed: their old config must not run at the finalizer.
+		local kept_pending = {}
+		for _, id in ipairs(loader.pending_order) do
+			local rec = loader.by_id[id]
+			if rec and rec.pending then
+				local entry = registry[id]
+				if entry and enabled_ok[id] and cond_ok[id] then
+					rec.pending.entry = entry
+					kept_pending[#kept_pending + 1] = id
+				else
+					rec.pending = nil
+				end
+			end
+		end
+		loader.pending_order = kept_pending
 
 		-- Keymaps and command stubs have no group to clear. The sweep bodies parse only on a rebuild, when a previous plan left stubs.
 		if #installed_keys > 0 then
@@ -1310,8 +1590,54 @@ local function build_plan(compiled, opts)
 		-- own groups: they are registered earlier and must outlive this clear.
 		local routes_group = vim.api.nvim_create_augroup("yap_routes", { clear = true })
 
+		-- Ensure a pending plugin's plugin/ files are sourced before colors/<name> is read during init.lua. Normally
+		-- plugin/ waits for Neovim's native plugin phase; this path sources it early and hides the main rtp entry until
+		-- after the colorscheme command so that phase does not source it twice.
+		local function source_for_colorscheme(id)
+			local r = loader.by_id[id]
+			if r and r.processed then
+				if r.native_start_pending then
+					local dir = find_plugin_dir(registry[id])
+					if dir then
+						if not in_rtp(dir) then
+							prepend_plugin_rtp(dir)
+						end
+						source_glob(dir, "/plugin", "/plugin/**/*.{lua,vim}")
+						source_glob(dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+						restore_rtp[dir] = true
+						rtp_index = nil
+					end
+					r.native_start_pending = nil
+					return
+				end
+				if not waits_for_finalizer(r) then
+					return
+				end
+				local pending = r.pending
+				if not pending or not pending.dir then
+					return
+				end
+				if pending.plugin_sourced then
+					if restore_rtp[pending.dir] then
+						prepend_rtp(pending.dir)
+						rtp_index = nil
+					end
+					return
+				end
+				source_glob(pending.dir, "/plugin", "/plugin/**/*.{lua,vim}")
+				source_glob(pending.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+				pending.plugin_sourced = true
+				restore_rtp[pending.dir] = true
+				prepend_plugin_rtp(pending.dir)
+				rtp_index = nil
+				return
+			end
+			load_with_deps(id, { immediate = true })
+		end
+
 		-- lazy.nvim parity: selecting a colorscheme that exists only in an unloaded plugin loads that plugin before
-		-- Neovim tries to source colors/<name>.{lua,vim}. Skip when an active runtimepath already provides the name.
+		-- Neovim tries to source colors/<name>.{lua,vim}. Skip when an active runtimepath already provides the name,
+		-- except during init.lua where an early-sourced pending plugin may have its main rtp entry temporarily hidden.
 		vim.api.nvim_create_autocmd("ColorSchemePre", {
 			group = routes_group,
 			callback = function(ev)
@@ -1319,8 +1645,9 @@ local function build_plan(compiled, opts)
 				if type(name) ~= "string" or name == "" then
 					return
 				end
-				-- getcompletion("", "color") lists direct files only (no slash in the returned name); keep nested
-				-- names on the lazy-scan path so their behavior is unchanged.
+				local before = current_phase() == "before"
+				-- Direct active-runtimepath colorschemes win over lazy plugins in every phase; pending init-time plugins
+				-- whose main rtp entry is temporarily hidden are not visible here and still fall through to the scan.
 				if not name:find("/", 1, true) and not name:find("\\", 1, true) and active_color_exists(name) then
 					return
 				end
@@ -1329,7 +1656,8 @@ local function build_plan(compiled, opts)
 				for id, entry in pairs(registry) do
 					if enabled_ok[id] and cond_ok[id] then
 						local r = loader.by_id[id]
-						if not (r and r.processed) then
+						local candidate = not (r and r.processed) or (before and (waits_for_finalizer(r) or r.native_start_pending))
+						if candidate then
 							local dir = find_color_dir(entry, suffix)
 							if dir and (best_id == nil or id < best_id) then
 								best_id, best_dir = id, dir
@@ -1338,7 +1666,24 @@ local function build_plan(compiled, opts)
 					end
 				end
 				if best_id and best_dir then
-					load_with_deps(best_id)
+					if before then
+						source_for_colorscheme(best_id)
+					else
+						load_with_deps(best_id)
+					end
+				end
+			end,
+		})
+		-- After the colorscheme command finishes, hide early-sourced main rtp entries until startup hooks restore them,
+		-- so Neovim's plugin phase does not source plugin/ a second time.
+		vim.api.nvim_create_autocmd("ColorScheme", {
+			group = routes_group,
+			callback = function()
+				if next(restore_rtp) then
+					for dir in pairs(restore_rtp) do
+						remove_rtp(dir)
+					end
+					rtp_index = nil
 				end
 			end,
 		})
@@ -1358,8 +1703,8 @@ local function build_plan(compiled, opts)
 		end
 
 		-- `User VeryLazy` fires unconditionally (lazy.nvim parity), so user autocmds keyed on it run even with no spec
-		-- declaring it — and exactly once: an emission that skipped UIEnter must not let a later UI re-fire it.
-		local verylazy_fired = false
+		-- declaring it — and exactly once per process: an emission that skipped UIEnter must not let a later UI or
+		-- reload re-fire it.
 		local function emit_verylazy()
 			verylazy_fired = true
 			vim.api.nvim_exec_autocmds("User", { pattern = "VeryLazy" })
@@ -1420,12 +1765,15 @@ local function build_plan(compiled, opts)
 					pattern = b.pattern,
 					once = true,
 					callback = function(ev)
-						require("yap.internal.dispatch").event(ev, b.routes, load_with_deps)
+						require("yap.internal.dispatch").event(ev, b.routes, load_with_deps, defer_replay)
 					end,
 				})
 			end
 		end
 
+		-- From here through the eager loop, local dirs loaded during the pre-plugin phase are deferred so the flush after
+		-- the eager pass can order dependencies before dependents on 'runtimepath'.
+		deferred_local_rtp = {}
 		if next(ft_routes) then
 			-- A lazy plugin whose `ft` trigger depends on its own ftdetect would otherwise never load: its files are
 			-- not on 'runtimepath' before activation. Pre-source ftdetect only for enabled lazy ft-route plugins still
@@ -1453,9 +1801,9 @@ local function build_plan(compiled, opts)
 				group = group,
 				pattern = "*",
 				callback = function(ev)
-					local ids = ft_routes[ev.match]
+					local ids = ft_ids_for(ev.match)
 					if ids then
-						require("yap.internal.dispatch").ft(ev, ids, load_with_deps)
+						require("yap.internal.dispatch").ft(ev, ids, load_with_deps, defer_replay)
 					end
 				end,
 			})
@@ -1464,7 +1812,7 @@ local function build_plan(compiled, opts)
 			-- the one event it needed already passed. Catch up the current buffer after registering routes. During startup
 			-- this stays `:packadd!` only, so Neovim's plugin/ phase keeps its exactly-once sourcing.
 			local function load_current_ft()
-				local current_ids = ft_routes[vim.bo.filetype]
+				local current_ids = ft_ids_for(vim.bo.filetype)
 				if current_ids then
 					local loaded_any = false
 					for _, id in ipairs(current_ids) do
@@ -1683,6 +2031,7 @@ local function build_plan(compiled, opts)
 							lhs = lhs,
 							desc = group_entry.desc,
 							buf = buf,
+							rhs = rhs,
 						})
 						return
 					end
@@ -1699,23 +2048,27 @@ local function build_plan(compiled, opts)
 							lhs = lhs,
 							desc = group_entry.desc,
 							buf = buf,
+							rhs = rhs,
+							callback = type(rhs) == "function" and rhs or nil,
 						})
 						return
 					end
 					local key_opts = key_map_opts(group_entry, buf, false)
+					local function trigger()
+						require("yap.internal.dispatch").keys(load_with_deps, mode, lhs, ids, rhs, buf, defer_replay)
+					end
 					local record = {
 						mode = mode,
 						lhs = lhs,
 						desc = key_opts.desc,
 						buf = buf,
 						rhs = rhs,
+						callback = trigger,
 						silent = group_entry.silent,
 					}
 					table.insert(installed_keys, record)
 					table.insert(group_entry.trigger_maps, record)
-					vim.keymap.set(mode, lhs, function()
-						require("yap.internal.dispatch").keys(load_with_deps, mode, lhs, ids, rhs, buf)
-					end, key_opts)
+					vim.keymap.set(mode, lhs, trigger, key_opts)
 				end
 				if group_entry.ft then
 					-- lazy.nvim installs the buffer-local map only in buffers of the declared filetype(s), and does not
@@ -1752,9 +2105,16 @@ local function build_plan(compiled, opts)
 						group_entry.cleaned = true
 						for _, record in ipairs(group_entry.trigger_maps) do
 							dispatch = dispatch or require("yap.internal.dispatch")
-							if dispatch.clear({ record }) > 0 and record.rhs ~= nil then
-								record.desc = group_entry.desc
-								vim.keymap.set(record.mode, record.lhs, record.rhs, key_map_opts(group_entry, record.buf, true))
+							if dispatch.clear({ record }) > 0 then
+								if record.rhs ~= nil then
+									record.desc = group_entry.desc
+									record.callback = type(record.rhs) == "function" and record.rhs or nil
+									vim.keymap.set(record.mode, record.lhs, record.rhs, key_map_opts(group_entry, record.buf, true))
+								else
+									-- Trigger is gone; make the stale record match nothing on a later reload sweep.
+									record.callback = nil
+									record.rhs = false
+								end
 							end
 						end
 					end
@@ -1833,6 +2193,18 @@ local function build_plan(compiled, opts)
 					r.activated = true
 					r.sourced = true
 					r.hooks = true
+					r.native_start_pending = true
+					-- Detach any key/command/module trigger for this eagerly native-loaded package and restore a declared
+					-- key rhs; otherwise the trigger map stays installed and a key press can replay into itself.
+					if disable_keys_for_id then
+						disable_keys_for_id(entry.id)
+					end
+					if disable_cmds_for_id then
+						disable_cmds_for_id(entry.id)
+					end
+					if disable_modules_for_id then
+						disable_modules_for_id(entry.id)
+					end
 				end
 			end
 		end
@@ -1846,7 +2218,6 @@ local function build_plan(compiled, opts)
 				return a.id < b.id
 			end)
 		end
-		deferred_local_rtp = {}
 		for _, entry in ipairs(eager) do
 			-- Deps reached here load synchronously with their parent (see the eager_depth note above), matching lazy.nvim's
 			-- dep-before-parent config order.
@@ -1870,7 +2241,9 @@ local function build_plan(compiled, opts)
 		-- --listen whose UI attaches late) cannot know yet whether UIEnter will come, so fire one tick after startup
 		-- unless a UI got there first. A real TUI has its UI up at setup and never reaches either branch.
 		if vim.v.vim_did_enter ~= 0 then
-			emit_verylazy()
+			if not verylazy_fired then
+				emit_verylazy()
+			end
 		elseif #vim.api.nvim_list_uis() == 0 then
 			vim.api.nvim_create_autocmd("VimEnter", {
 				group = routes_group,
