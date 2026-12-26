@@ -710,6 +710,29 @@ test("startup: lazy local plugin activation adds its after/ directory to runtime
 	)
 end)
 
+test("startup: init receives opts, main, pkg and identity from the spec", function()
+	local dir = new_dir("init-view")
+	run_child(
+		"init-view",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'init-view', lazy = true, opts = { x = 7 }, main = 'init-view-main', init = function(p)"):format(
+				dir
+			),
+			"  vim.g.init_view = { name = p.name, dir = p.dir, lazy = p.lazy, x = p.opts and p.opts.x, main = p.main, pkg = p.pkg }",
+			"end } })",
+		}, "\n"),
+		table.concat({
+			"local v = vim.g.init_view or {}",
+			"assert(v.name == 'init-view', 'name ' .. tostring(v.name))",
+			("assert(v.dir == %q, 'dir ' .. tostring(v.dir))"):format(dir),
+			"assert(v.lazy == true, 'lazy ' .. tostring(v.lazy))",
+			"assert(v.x == 7, 'opts ' .. tostring(v.x))",
+			"assert(v.main == 'init-view-main', 'main ' .. tostring(v.main))",
+			"assert(v.pkg == nil, 'local dir pkg ' .. tostring(v.pkg))",
+		}, "\n")
+	)
+end)
+
 test("startup: init runs inside setup(), before the plugin round and config", function()
 	-- lazy.nvim users disable netrw with `vim.g.loaded_netrw` guards that must land before Neovim's
 	-- startup plugin round sources `runtime/plugin/netrwPlugin.vim`. yap runs `init` synchronously in

@@ -158,6 +158,12 @@ local function plugin_view(id, entry, pack_dir)
 		dir = entry.dir or entry.install_dir or (entry.pkg and (pack_dir .. "/" .. entry.pack_kind .. "/" .. entry.pkg)),
 		url = entry.src,
 		lazy = not entry.eager,
+		opts = entry.opts,
+		main = entry.main,
+		pkg = entry.pkg,
+		dev = entry.dev,
+		dev_path = entry.dev_path,
+		priority = entry.priority,
 	}
 end
 
