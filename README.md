@@ -205,13 +205,13 @@ The first positional value is the repository identifier. A bare `author/repo` be
 | `lazy` | `false` forces eagerness; a trigger also makes the plugin lazy |
 | `dependencies` | Plugin ids, activated before the dependent |
 | `after` | Additional load ordering dependencies |
-| `event`, `cmd`, `ft`, `keys` | Lazy triggers |
+| `event`, `cmd`, `ft`, `keys` | Lazy triggers: string, list, or `fun(plugin, values)` returning one |
 | `module` | Explicit Lua module trigger(s); `false` disables automatic `require()` loading |
 | `init` | Runs synchronously inside `setup()`, before anything loads |
 | `opts` | Passed to `require(main).setup(opts)` unless `config` is given |
 | `config` | `function`, or `true` for the default `setup(opts)` |
 | `main` | Module for `opts`/`config = true` (defaults to the plugin id) |
-| `build` | String, list of strings, or function run in the checkout before it is installed |
+| `build` | String (shell command, `:command`, or `.lua` file), list, or function run in the checkout; `false` disables builds; omitted auto-detects `build.lua` / `build/init.lua` |
 | `dev`, `dev_path` | Use a local development checkout |
 | `enabled`, `cond` | Boolean or function; a false verdict skips loading and installation |
 | `priority` | Eager load order, higher first (default `50`) |
@@ -219,11 +219,23 @@ The first positional value is the repository identifier. A bare `author/repo` be
 
 A spec without a trigger is eager (`start`); one with a trigger is lazy (`opt`).
 
-`init`, `cond`, function-valued `opts`, and `config` receive a plugin table populated from the
-spec: `name`, `dir`, `url`, `lazy`, `opts`, `main`, `pkg`, `priority`, `dev`, `dev_path`, the
-`branch`/`tag`/`commit`/`version`/`pin` fields, trigger/dependency fields (`event`, `cmd`, `ft`,
-`keys`, `dependencies`), and the hook/config metadata (`enabled`, `cond`, `silent`, `after`,
-`build`, `module`, `data`, `init`, raw `config`). During `config`, `dir` is the actual loaded path.
+`init`, `cond`, function-valued `opts`, `config`, and function-valued triggers receive a plugin
+table populated from the spec: `name`, `dir`, `url`, `lazy`, `opts`, `main`, `pkg`, `priority`,
+`dev`, `dev_path`, the `branch`/`tag`/`commit`/`version`/`pin` fields, trigger/dependency fields
+(`event`, `cmd`, `ft`, `keys`, `dependencies`), and the hook/config metadata (`enabled`, `cond`,
+`silent`, `after`, `build`, `module`, `data`, `init`, raw `config`). During `config`, `dir` is the
+actual loaded path.
+
+Function triggers are evaluated when specs are compiled (and again on `reload()`), with the same
+lazy.nvim calling convention `fun(plugin, values)`: `values` starts as an empty list, and the
+function may return a trigger table/string or mutate `values` and return nil. A trigger field
+present as a function keeps the plugin lazy even when the returned list is empty. Validation of
+the returned shapes matches string/list triggers.
+
+Builds run only for managed plugins during `sync()`/`update()`. An explicit `build = "*.lua"`
+path (or an auto-detected `build.lua` / `build/init.lua`) runs with the temporary checkout as
+the plugin directory and with the checkout prepared on `runtimepath`, like a function build.
+Local `dir`/`dev` checkouts never run builds (an explicit `build` warns).
 
 ### Identity and layout
 

@@ -599,12 +599,12 @@ local function is_string_array(v)
 	return true
 end
 
---- Function-shaped triggers are valid in lazy.nvim but rejected here: yap has no runtime evaluation, and normalizing
---- them to "no trigger" would silently make the plugin eager.
-local function validate_triggers(spec, idx, spec_id)
+--- Validate one set of trigger values. `allow_functions` is true for the raw spec (function triggers are evaluated
+--- later, once the plugin table exists) and false for the values returned by those functions.
+local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value, keys_value, allow_functions)
 	-- A spec with no trigger fields has nothing to validate: every check below is guarded by a non-nil field. Testing the
 	-- four fields directly skips the two iterator loops (six field checks) and the `bad` closure for the trigger-free spec.
-	if spec.event == nil and spec.ft == nil and spec.cmd == nil and spec.keys == nil then
+	if event == nil and ft_value == nil and cmd_value == nil and keys_value == nil then
 		return
 	end
 
@@ -614,9 +614,10 @@ local function validate_triggers(spec, idx, spec_id)
 
 	-- Probed field by field instead of iterating TRIGGER_FIELDS: the iterator machinery is paid per triggered
 	-- spec and used by none of the four checks in the common case.
-	local event, ft_value, cmd_value, keys_value = spec.event, spec.ft, spec.cmd, spec.keys
 	if type(event) == "function" then
-		bad("event", "must be a string or array — function triggers are not supported by yap")
+		if not allow_functions then
+			bad("event", "must be a string or array")
+		end
 	elseif event ~= nil and type(event) ~= "string" and type(event) ~= "table" then
 		bad("event", "must be a string or array")
 	elseif event == "" then
@@ -624,28 +625,34 @@ local function validate_triggers(spec, idx, spec_id)
 		bad("event", "must not be empty")
 	end
 	if type(ft_value) == "function" then
-		bad("ft", "must be a string or array — function triggers are not supported by yap")
+		if not allow_functions then
+			bad("ft", "must be a string or array")
+		end
 	elseif ft_value ~= nil and type(ft_value) ~= "string" and type(ft_value) ~= "table" then
 		bad("ft", "must be a string or array")
 	elseif ft_value == "" then
 		bad("ft", "must not be empty")
 	end
 	if type(cmd_value) == "function" then
-		bad("cmd", "must be a string or array — function triggers are not supported by yap")
+		if not allow_functions then
+			bad("cmd", "must be a string or array")
+		end
 	elseif cmd_value ~= nil and type(cmd_value) ~= "string" and type(cmd_value) ~= "table" then
 		bad("cmd", "must be a string or array")
 	elseif cmd_value == "" then
 		bad("cmd", "must not be empty")
 	end
 	if type(keys_value) == "function" then
-		bad("keys", "must be a string or array — function triggers are not supported by yap")
+		if not allow_functions then
+			bad("keys", "must be a string or array")
+		end
 	elseif keys_value ~= nil and type(keys_value) ~= "string" and type(keys_value) ~= "table" then
 		bad("keys", "must be a string or array")
 	elseif keys_value == "" then
 		bad("keys", "must not be empty")
 	end
 
-	if type(spec.event) == "table" then
+	if type(event) == "table" then
 		local function check_event_spec(item, label)
 			local ev = item.event
 			if type(ev) == "string" then
@@ -666,10 +673,10 @@ local function validate_triggers(spec, idx, spec_id)
 			end
 		end
 
-		if spec.event.event ~= nil then
-			check_event_spec(spec.event, "event")
+		if event.event ~= nil then
+			check_event_spec(event, "event")
 		else
-			for i, item in ipairs(spec.event) do
+			for i, item in ipairs(event) do
 				local label = "event[" .. i .. "]"
 				if type(item) == "table" then
 					if item.event == nil and item.pattern == nil then
@@ -716,8 +723,8 @@ local function validate_triggers(spec, idx, spec_id)
 		end
 	end
 
-	if type(spec.keys) == "table" then
-		for i, item in ipairs(spec.keys) do
+	if type(keys_value) == "table" then
+		for i, item in ipairs(keys_value) do
 			if type(item) == "table" then
 				local lhs = item.lhs or item[1]
 				if type(lhs) ~= "string" or lhs == "" then
@@ -766,6 +773,10 @@ local function validate_triggers(spec, idx, spec_id)
 			end
 		end
 	end
+end
+
+local function validate_triggers(spec, idx, spec_id)
+	validate_trigger_values(idx, spec_id, spec.event, spec.ft, spec.cmd, spec.keys, true)
 end
 
 ---@param spec YapSpec
@@ -1018,8 +1029,74 @@ local function flatten_spec(spec, out, label)
 	error("compile: " .. label .. " must be a spec table or string", 0)
 end
 
+--- The plugin table handed to function-valued triggers at compile time. It mirrors plan.plugin_view's fields, using
+--- the planned install path for managed plugins (the checkout does not exist yet).
+---@param id string
+---@param entry table
+---@param pack_dir string
+---@return table
+local function trigger_plugin_view(id, entry, pack_dir)
+	local lazy = entry.lazy
+	if lazy == nil then
+		lazy = entry.inline_dep == true or not entry.eager
+	end
+	return {
+		name = id,
+		dir = entry.dir or entry.install_dir or (entry.pkg and vim.fs.joinpath(pack_dir, entry.pack_kind, entry.pkg)),
+		url = entry.src,
+		lazy = lazy,
+		opts = entry.opts,
+		main = entry.main,
+		pkg = entry.pkg,
+		dev = entry.dev,
+		dev_path = entry.dev_path,
+		priority = entry.priority,
+		branch = entry.branch,
+		tag = entry.tag,
+		commit = entry.commit,
+		version = entry.version,
+		pin = entry.pin,
+		enabled = entry.enabled,
+		cond = entry.cond,
+		silent = entry.silent,
+		after = entry.after,
+		build = entry.build,
+		module = entry.module,
+		data = entry.data,
+		config = entry.spec and entry.spec.config,
+		init = entry.init,
+		event = entry.spec and entry.spec.event,
+		cmd = entry.spec and entry.spec.cmd,
+		ft = entry.spec and entry.spec.ft,
+		keys = entry.spec and entry.spec.keys,
+		dependencies = entry.dependencies,
+	}
+end
+
+--- lazy.nvim's Plugin.values semantics for a function trigger: the function receives the plugin table and a base list
+--- (yap has no spec inheritance, so the base starts empty), and may return a table, a single value, or nil/false to
+--- keep the base. A non-table result is wrapped as a one-item list.
+---@param field string
+---@param fn function
+---@param plugin table
+---@param idx integer
+---@param spec_id string
+---@return table
+local function resolve_trigger_function(field, fn, plugin, idx, spec_id)
+	local base = {}
+	local ok, res = pcall(fn, plugin, base)
+	if not ok then
+		require("yap.internal.diag").bad(idx, spec_id, field, "trigger function failed: " .. tostring(res))
+	end
+	res = res or base
+	if type(res) ~= "table" then
+		res = { res }
+	end
+	return res
+end
+
 ---@param specs YapSpec[]|string|YapSpec
----@param opts? { dev_root?: string, dev?: { path?: string, patterns?: string[], fallback?: boolean } }
+---@param opts? { pack_dir?: string, dev_root?: string, dev?: { path?: string, patterns?: string[], fallback?: boolean } }
 ---@return YapCompiled
 local function compile(specs, opts)
 	if specs == nil then
@@ -1213,6 +1290,9 @@ local function compile(specs, opts)
 	-- Deduped per field per compile: one message per field, so N specs sharing a field do not produce N diagnostics. The
 	-- first offending spec is named in the message.
 	local warned = {}
+	-- Function triggers are evaluated after entries get their final eager/pack_kind verdicts, so the plugin table they
+	-- receive matches the one hooks see. Nil when no spec uses them (the common startup path allocates nothing).
+	local function_entries
 
 	for idx, spec in ipairs(expanded) do
 		validate_spec(spec, idx, warned, notify_kd, warn)
@@ -1261,12 +1341,9 @@ local function compile(specs, opts)
 			after = merged
 		end
 
-		-- build = false means "no build". Must not be `spec.build == false and nil or spec.build`: nil cannot flow through
-		-- and/or, so that returns false again.
+		-- Keep build = false distinct from nil: nil enables build-file auto-detection in the installer, while false (and
+		-- an empty list) disables all builds.
 		local build = spec.build
-		if build == false or (type(build) == "table" and #build == 0) then
-			build = nil
-		end
 
 		-- opts without config, and config = true, desugar to require(main).setup(opts) at load. main is resolved at load
 		-- time because the plugin is not installed during compile. The closure captures only pure values, so recompiles are
@@ -1296,10 +1373,17 @@ local function compile(specs, opts)
 			end
 		end
 
-		local norm_event = normalize_events(spec.event)
-		local norm_ft = normalize_array(spec.ft)
-		local norm_cmd = normalize_array(spec.cmd)
-		local norm_keys = normalize_keys(spec.keys)
+		local has_fn_trigger = type(spec.event) == "function"
+			or type(spec.ft) == "function"
+			or type(spec.cmd) == "function"
+			or type(spec.keys) == "function"
+		local norm_event, norm_ft, norm_cmd, norm_keys
+		if not has_fn_trigger then
+			norm_event = normalize_events(spec.event)
+			norm_ft = normalize_array(spec.ft)
+			norm_cmd = normalize_array(spec.cmd)
+			norm_keys = normalize_keys(spec.keys)
+		end
 		local resolved_src = cached_src[spec] or resolve_src(src, dir, url)
 
 		-- Module name(s) that trigger on require(). Explicit only: repo names
@@ -1398,21 +1482,32 @@ local function compile(specs, opts)
 
 		ids[#ids + 1] = name
 
-		if is_local and build ~= nil then
+		if is_local and build ~= nil and build ~= false and not (type(build) == "table" and #build == 0) then
 			warn("plugin '" .. name .. "' is a local directory; build is not run by the installer")
 		end
 
-		if #norm_event > 0 then
-			add_to_event_route(routes.events, norm_event, name)
-		end
-		if #norm_ft > 0 then
-			add_to_route(routes.fts, norm_ft, name)
-		end
-		if #norm_cmd > 0 then
-			add_to_route(routes.cmds, norm_cmd, name)
-		end
-		if #norm_keys > 0 then
-			add_to_key_route(routes.keys, norm_keys, name, warn)
+		if has_fn_trigger then
+			function_entries = function_entries or {}
+			function_entries[#function_entries + 1] = {
+				idx = idx,
+				spec_id = tostring(src or dir or url),
+				spec = spec,
+				entry = registry[name],
+				name = name,
+			}
+		else
+			if #norm_event > 0 then
+				add_to_event_route(routes.events, norm_event, name)
+			end
+			if #norm_ft > 0 then
+				add_to_route(routes.fts, norm_ft, name)
+			end
+			if #norm_cmd > 0 then
+				add_to_route(routes.cmds, norm_cmd, name)
+			end
+			if #norm_keys > 0 then
+				add_to_key_route(routes.keys, norm_keys, name, warn)
+			end
 		end
 		if modname then
 			add_to_route(routes.modules, type(modname) == "table" and modname or { modname }, name)
@@ -1461,6 +1556,57 @@ local function compile(specs, opts)
 	-- loads them during startup) and lazy plugins under `opt/` (yap activates them with `:packadd`).
 	for _, entry in pairs(registry) do
 		entry.pack_kind = entry.eager and "start" or "opt"
+	end
+
+	if function_entries then
+		local pack_dir = (opts and opts.pack_dir) or vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap")
+		for _, item in ipairs(function_entries) do
+			local spec, entry, name = item.spec, item.entry, item.name
+			local plugin = trigger_plugin_view(name, entry, pack_dir)
+			local event_value, ft_value, cmd_value, keys_value = spec.event, spec.ft, spec.cmd, spec.keys
+			if type(event_value) == "function" then
+				event_value = resolve_trigger_function("event", event_value, plugin, item.idx, item.spec_id)
+			end
+			if type(ft_value) == "function" then
+				ft_value = resolve_trigger_function("ft", ft_value, plugin, item.idx, item.spec_id)
+			end
+			if type(cmd_value) == "function" then
+				cmd_value = resolve_trigger_function("cmd", cmd_value, plugin, item.idx, item.spec_id)
+			end
+			if type(keys_value) == "function" then
+				keys_value = resolve_trigger_function("keys", keys_value, plugin, item.idx, item.spec_id)
+			end
+			validate_trigger_values(item.idx, item.spec_id, event_value, ft_value, cmd_value, keys_value, false)
+			if keys_value ~= spec.keys then
+				local dropped = dropped_key_options(keys_value)
+				if dropped then
+					notify_kd(
+						"yap-016",
+						("spec [%d] (%s): keys option(s) %s are dropped"):format(
+							item.idx,
+							item.spec_id,
+							table.concat(dropped, ", ")
+						)
+					)
+				end
+			end
+			local norm_event = normalize_events(event_value)
+			local norm_ft = normalize_array(ft_value)
+			local norm_cmd = normalize_array(cmd_value)
+			local norm_keys = normalize_keys(keys_value)
+			if #norm_event > 0 then
+				add_to_event_route(routes.events, norm_event, name)
+			end
+			if #norm_ft > 0 then
+				add_to_route(routes.fts, norm_ft, name)
+			end
+			if #norm_cmd > 0 then
+				add_to_route(routes.cmds, norm_cmd, name)
+			end
+			if #norm_keys > 0 then
+				add_to_key_route(routes.keys, norm_keys, name, warn)
+			end
+		end
 	end
 
 	-- Dependency cycles are a compile-time error, not something to discover when a trigger happens to fire. The load

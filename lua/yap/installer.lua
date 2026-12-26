@@ -250,8 +250,21 @@ end
 ---@return boolean ok
 ---@return string? err
 local function run_build(entry, temp)
-	if not entry.build then
+	-- Local checkouts are user-managed: compile warns when an explicit build is declared and the installer never runs
+	-- builds for them. Managed plugins with build = nil auto-detect lazy.nvim's build.lua / build/init.lua in the fresh
+	-- checkout; build = false (or an explicit empty list) disables that.
+	if entry.local_plugin or entry.build == false then
 		return true
+	end
+	local build_spec = entry.build
+	if build_spec == nil then
+		if uv.fs_stat(temp .. "/build.lua") then
+			build_spec = "build.lua"
+		elseif uv.fs_stat(temp .. "/build/init.lua") then
+			build_spec = "build/init.lua"
+		else
+			return true
+		end
 	end
 	local build = require("yap.internal.build")
 	--- Source the temporary checkout's runtime files if a `:` build command is not defined yet. The plugin is not on
@@ -273,7 +286,7 @@ local function run_build(entry, temp)
 			end
 		end
 	end
-	local ok, err = build.run_sync(entry.build, {
+	local ok, err = build.run_sync(build_spec, {
 		name = entry.id,
 		dir = temp,
 		spec = entry,

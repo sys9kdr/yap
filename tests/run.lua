@@ -2061,6 +2061,282 @@ test("installer: build list runs shell steps and functions in order in the check
 	assert(vim.g.build_list_plugin and vim.g.build_list_plugin.name == "build-list", vim.inspect(vim.g.build_list_plugin))
 end)
 
+test("compile: function triggers evaluate with plugin table for event/cmd/ft/keys", function()
+	local dir = new_dir("function-triggers")
+	local seen = {}
+	local compiled = yap.compile({
+		{
+			dir = dir,
+			name = "fn-triggers",
+			opts = { x = 7 },
+			event = function(plugin, base)
+				seen.event = {
+					name = plugin.name,
+					dir = plugin.dir,
+					url = plugin.url,
+					lazy = plugin.lazy,
+					opts = plugin.opts and plugin.opts.x,
+					base_type = type(base),
+					base_len = #base,
+					raw_event = type(plugin.event),
+				}
+				base[1] = "User FnTrigger"
+				return base
+			end,
+			cmd = function(plugin)
+				seen.cmd = plugin.name
+				return { "FnCmdOne", "FnCmdTwo" }
+			end,
+			ft = function(plugin)
+				seen.ft = plugin.name
+				return "fntrigger"
+			end,
+			keys = function(plugin)
+				seen.keys = plugin.name
+				return "<F4>"
+			end,
+		},
+		{
+			dir = new_dir("function-trigger-nil"),
+			name = "fn-nil",
+			event = function(plugin, base)
+				seen.nil_plugin = plugin
+				assert(type(base) == "table", "trigger base must be a table")
+				return nil
+			end,
+		},
+		{
+			dir = new_dir("function-trigger-eager"),
+			name = "fn-eager",
+			lazy = false,
+			cmd = function(plugin)
+				seen.eager_lazy = plugin.lazy
+				return "FnEagerCmd"
+			end,
+		},
+	})
+	local entry = compiled.registry["fn-triggers"]
+	assert(entry.eager == false and entry.pack_kind == "opt", "function trigger must make the plugin lazy")
+	assert(seen.event.name == "fn-triggers", vim.inspect(seen.event))
+	assert(seen.event.dir == dir, "plugin dir mismatch: " .. tostring(seen.event.dir))
+	assert(seen.event.url == dir, "plugin url mismatch: " .. tostring(seen.event.url))
+	assert(seen.event.lazy == true, "plugin.lazy " .. tostring(seen.event.lazy))
+	assert(seen.event.opts == 7, "plugin.opts.x " .. tostring(seen.event.opts))
+	assert(seen.event.base_type == "table" and seen.event.base_len == 0, vim.inspect(seen.event))
+	assert(seen.event.raw_event == "function", "plugin.event should stay the raw field")
+	assert(
+		seen.cmd == "fn-triggers" and seen.ft == "fn-triggers" and seen.keys == "fn-triggers",
+		"plugin table mismatch in trigger callbacks: " .. vim.inspect(seen)
+	)
+
+	local event_found = false
+	for _, variant in ipairs(compiled.routes.events.User or {}) do
+		if variant.pattern == "FnTrigger" and vim.tbl_contains(variant.ids, "fn-triggers") then
+			event_found = true
+		end
+	end
+	assert(event_found, "function event route missing: " .. vim.inspect(compiled.routes.events))
+	assert(vim.tbl_contains(compiled.routes.cmds.FnCmdOne or {}, "fn-triggers"), "first function cmd route missing")
+	assert(vim.tbl_contains(compiled.routes.cmds.FnCmdTwo or {}, "fn-triggers"), "second function cmd route missing")
+	assert(vim.tbl_contains(compiled.routes.fts.fntrigger or {}, "fn-triggers"), "function ft route missing")
+	local key_found = false
+	for _, variant in ipairs(compiled.routes.keys["<F4>"] or {}) do
+		if vim.tbl_contains(variant.ids, "fn-triggers") then
+			key_found = true
+		end
+	end
+	assert(key_found, "function key route missing: " .. vim.inspect(compiled.routes.keys))
+
+	local nil_entry = compiled.registry["fn-nil"]
+	assert(nil_entry.eager == false and nil_entry.pack_kind == "opt", "nil-returning function trigger must stay lazy")
+	assert(seen.nil_plugin.name == "fn-nil" and seen.nil_plugin.lazy == true, "nil trigger plugin view")
+	assert(seen.eager_lazy == false, "lazy=false must expose plugin.lazy=false")
+	assert(compiled.registry["fn-eager"].eager == true, "lazy=false must force eager despite function trigger")
+	assert(vim.tbl_contains(compiled.routes.cmds.FnEagerCmd or {}, "fn-eager"), "eager function cmd route missing")
+
+	local ok, err =
+		pcall(yap.compile, { {
+			"author/badfn",
+			name = "badfn",
+			event = function()
+				return 42
+			end,
+		} })
+	assert(not ok and tostring(err):find("event%[1%] must be a string"), tostring(err))
+	local ok2, err2 = pcall(yap.compile, {
+		{
+			"author/badkeysfn",
+			name = "badkeysfn",
+			keys = function()
+				return { { lhs = "" } }
+			end,
+		},
+	})
+	assert(not ok2 and tostring(err2):find("non%-empty lhs"), tostring(err2))
+	local ok3, err3 = pcall(
+		yap.compile,
+		{ {
+			"author/throwfn",
+			name = "throwfn",
+			cmd = function()
+				error("boom")
+			end,
+		} }
+	)
+	assert(
+		not ok3 and tostring(err3):find("cmd trigger function failed:") and tostring(err3):find("boom"),
+		tostring(err3)
+	)
+end)
+
+test("startup: function triggers activate plugins through event/cmd/ft/keys", function()
+	local event_dir = new_dir("fn-event")
+	local cmd_dir = new_dir("fn-cmd")
+	local ft_dir = new_dir("fn-ft")
+	local key_dir = new_dir("fn-keys")
+	write(vim.fs.joinpath(event_dir, "plugin/plugin.lua"), "vim.g.fn_event_loaded = true\n")
+	write(
+		vim.fs.joinpath(cmd_dir, "plugin/plugin.lua"),
+		"vim.g.fn_cmd_loaded = true\nvim.api.nvim_create_user_command('FnLoadedCmd', function() vim.g.fn_cmd_ran = true end, { force = true })\n"
+	)
+	write(vim.fs.joinpath(ft_dir, "plugin/plugin.lua"), "vim.g.fn_ft_loaded = true\n")
+	write(vim.fs.joinpath(key_dir, "plugin/plugin.lua"), "vim.g.fn_key_loaded = true\n")
+	run_child(
+		"function-triggers",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'fn-event', event = function(p) return 'User FnEvent' end },"):format(event_dir),
+			("  { dir = %q, name = 'fn-cmd', cmd = function(p) return 'FnLoadedCmd' end },"):format(cmd_dir),
+			("  { dir = %q, name = 'fn-ft', ft = function(p) return 'fnloadedft' end },"):format(ft_dir),
+			("  { dir = %q, name = 'fn-keys', keys = function(p) return '<F8>' end },"):format(key_dir),
+			"})",
+		}, "\n"),
+		table.concat({
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'FnEvent' })",
+			"assert(vim.g.fn_event_loaded == true, 'function event did not load plugin')",
+			"vim.cmd('FnLoadedCmd')",
+			"assert(vim.g.fn_cmd_loaded == true, 'function cmd did not load plugin')",
+			"assert(vim.g.fn_cmd_ran == true, 'function cmd did not replay the command')",
+			"vim.bo.filetype = 'fnloadedft'",
+			"assert(vim.g.fn_ft_loaded == true, 'function ft did not load plugin')",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F8>', true, false, true), 'mx', false)",
+			"assert(vim.g.fn_key_loaded == true, 'function key did not load plugin')",
+		}, "\n")
+	)
+end)
+
+test("installer: explicit build.lua runs in checkout with plugin context", function()
+	local repo = make_repo("build-lua-explicit", { { tag = "v1.0.0", value = "one" } })
+	write(
+		vim.fs.joinpath(repo, "build.lua"),
+		table.concat({
+			"local plugin = ...",
+			"assert(type(plugin) == 'table' and plugin.name == 'build-lua-explicit', 'missing plugin context')",
+			"assert(require('demo').v == 'one', 'plugin module not resolvable')",
+			"vim.g.build_lua_context = { name = plugin.name, dir = plugin.dir }",
+			"vim.fn.writefile({ 'built' }, plugin.dir .. '/built.txt')",
+		}, "\n")
+	)
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "add build.lua" }, repo)
+	local pack_dir = vim.fs.joinpath(new_dir("pack-build-lua-explicit"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{ url = "file://" .. repo, name = "build-lua-explicit", lazy = true, build = "build.lua" },
+	}, opts)
+	local report = yap.sync()
+	assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+	local dir = vim.fs.joinpath(pack_dir, "opt/build-lua-explicit")
+	assert(read(vim.fs.joinpath(dir, "built.txt")) == "built", "explicit build.lua did not run in checkout")
+	assert(
+		vim.g.build_lua_context and vim.g.build_lua_context.name == "build-lua-explicit",
+		vim.inspect(vim.g.build_lua_context)
+	)
+	assert(
+		not table.concat(vim.api.nvim_list_runtime_paths(), "\n"):find("yap%-tmp"),
+		"the temporary checkout stayed on runtimepath"
+	)
+	package.loaded["demo"] = nil
+end)
+
+test("installer: build.lua and build/init.lua auto-detect, build=false disables it", function()
+	local root_repo = make_repo("build-auto-root", { { tag = "v1.0.0", value = "one" } })
+	write(
+		vim.fs.joinpath(root_repo, "build.lua"),
+		"local plugin = ...\nvim.fn.writefile({ 'root' }, plugin.dir .. '/built.txt')\n"
+	)
+	write(vim.fs.joinpath(root_repo, "build/init.lua"), "error('build/init.lua must not win over build.lua')\n")
+	sh({ "git", "add", "-A" }, root_repo)
+	sh({ "git", "commit", "-qm", "add build.lua" }, root_repo)
+
+	local init_repo = make_repo("build-auto-init", { { tag = "v1.0.0", value = "one" } })
+	write(
+		vim.fs.joinpath(init_repo, "build/init.lua"),
+		"local plugin = ...\nvim.fn.writefile({ 'init' }, plugin.dir .. '/built.txt')\n"
+	)
+	sh({ "git", "add", "-A" }, init_repo)
+	sh({ "git", "commit", "-qm", "add build/init.lua" }, init_repo)
+
+	local off_repo = make_repo("build-auto-off", { { tag = "v1.0.0", value = "one" } })
+	write(vim.fs.joinpath(off_repo, "build.lua"), "error('build=false must disable auto-detection')\n")
+	sh({ "git", "add", "-A" }, off_repo)
+	sh({ "git", "commit", "-qm", "add failing build.lua" }, off_repo)
+
+	local pack_dir = vim.fs.joinpath(new_dir("pack-build-auto"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{ url = "file://" .. root_repo, name = "build-auto-root", lazy = true },
+		{ url = "file://" .. init_repo, name = "build-auto-init", lazy = true },
+		{ url = "file://" .. off_repo, name = "build-auto-off", lazy = true, build = false },
+	}, opts)
+	local report = yap.sync()
+	assert(#report.installed == 3 and #report.failed == 0, vim.inspect(report))
+	assert(
+		read(vim.fs.joinpath(pack_dir, "opt/build-auto-root/built.txt")) == "root",
+		"auto-detected build.lua did not run"
+	)
+	assert(
+		read(vim.fs.joinpath(pack_dir, "opt/build-auto-init/built.txt")) == "init",
+		"auto-detected build/init.lua did not run"
+	)
+	assert(
+		vim.fn.filereadable(vim.fs.joinpath(pack_dir, "opt/build-auto-off/built.txt")) == 0,
+		"build=false still ran auto-detected build.lua"
+	)
+end)
+
+test("installer: failing Lua build file aborts install and preserves old checkout", function()
+	local repo = make_repo("build-lua-fail", { { tag = "v1.0.0", value = "one" } })
+	write(
+		vim.fs.joinpath(repo, "build.lua"),
+		"local plugin = ...\nvim.fn.writefile({ 'one' }, plugin.dir .. '/built.txt')\n"
+	)
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "add build.lua" }, repo)
+	local pack_dir = vim.fs.joinpath(new_dir("pack-build-lua-fail"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({ { url = "file://" .. repo, name = "build-lua-fail", lazy = true } }, opts)
+	assert(yap.sync().installed[1] == "build-lua-fail", "initial install failed")
+	local dir = vim.fs.joinpath(pack_dir, "opt/build-lua-fail")
+	assert(read(vim.fs.joinpath(dir, "built.txt")) == "one", "initial build.lua did not run")
+
+	write(vim.fs.joinpath(repo, "build.lua"), "error('lua build boom')\n")
+	write(vim.fs.joinpath(repo, "lua/demo.lua"), "return { v = 'two' }\n")
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "break build" }, repo)
+	local failed = yap.update(nil, { force = true, self = false })
+	assert(#failed.failed == 1 and #failed.updated == 0, vim.inspect(failed))
+	assert(tostring(failed.failed[1].err):find("lua build boom"), tostring(failed.failed[1].err))
+	assert(read(vim.fs.joinpath(dir, "built.txt")) == "one", "failed Lua build replaced the old checkout")
+	assert(read(vim.fs.joinpath(dir, "lua/demo.lua")):find("one"), "failed Lua build advanced the old checkout")
+
+	local pack2 = vim.fs.joinpath(new_dir("pack-build-lua-fail-fresh"), "pack", "yap")
+	yap.setup({ { url = "file://" .. repo, name = "build-lua-fail", lazy = true } }, setup_opts(pack2))
+	local fresh = yap.sync()
+	assert(#fresh.failed == 1 and #fresh.installed == 0, vim.inspect(fresh))
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack2, "opt/build-lua-fail")) == 0, "failed fresh build swapped in")
+end)
+
 test("status: reports managed and local states and counts missing locals", function()
 	local repo = make_repo("status-demo", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-status"), "pack", "yap")

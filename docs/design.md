@@ -194,6 +194,7 @@ The first positional value is the repository identifier.
 | `cmd` | Command triggers |
 | `ft` | Filetype triggers |
 | `keys` | Keymap triggers |
+| `build` | Build command/file/function run in the checkout on install/update |
 | `init` | Initialization callback |
 | `opts` | Configuration options |
 | `config` | Configuration callback |
@@ -319,6 +320,11 @@ Supported trigger types:
 - Commands.
 - Filetypes.
 - Keymaps.
+
+`event`, `cmd`, `ft`, and `keys` values may also be functions `fun(plugin, values)` that return a
+trigger list or string; they are evaluated once during setup/compile with the plugin table and an
+empty base list. The field's presence keeps the plugin lazy even if the function returns an empty
+list.
 
 A trigger should activate the plugin and then allow the original operation to proceed.
 
