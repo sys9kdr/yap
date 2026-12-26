@@ -220,6 +220,19 @@ test("compile: identity, package kind and routes", function()
 	assert(vim.tbl_count(compiled.registry) == 5, "registry holds every spec")
 end)
 
+test("compile: empty trigger fields still make a plugin lazy unless lazy is false", function()
+	local compiled = yap.compile({
+		{ "author/empty-ft", ft = {} },
+		{ "author/empty-event", event = {} },
+		{ "author/forced-eager", ft = {}, lazy = false },
+	})
+	assert(compiled.registry["empty-ft"].eager == false, "empty ft must stay lazy")
+	assert(compiled.registry["empty-ft"].pack_kind == "opt", "empty ft goes to opt/")
+	assert(compiled.registry["empty-event"].eager == false, "empty event must stay lazy")
+	assert(compiled.registry["forced-eager"].eager == true, "lazy=false must force eager")
+	assert(compiled.registry["forced-eager"].pack_kind == "start", "lazy=false goes to start/")
+end)
+
 test("compile: duplicate identity is rejected", function()
 	local ok, err = pcall(yap.compile, {
 		{ "author/a", name = "same" },

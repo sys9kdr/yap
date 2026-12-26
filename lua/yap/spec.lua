@@ -1324,10 +1324,12 @@ local function compile(specs, opts)
 			version_spec = spec.version
 		end
 
-		local has_route = #norm_event > 0
-			or #norm_ft > 0
-			or #norm_cmd > 0
-			or #norm_keys > 0
+		-- A trigger field is present even when its normalized route list is empty (e.g. `ft = {}`), and lazy.nvim
+		-- treats the field itself as the lazy verdict. `lazy = false` still overrides below.
+		local has_route = spec.event ~= nil
+			or spec.ft ~= nil
+			or spec.cmd ~= nil
+			or spec.keys ~= nil
 			or (modname ~= nil and modname ~= false)
 
 		registry[name] = {
