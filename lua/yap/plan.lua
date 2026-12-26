@@ -143,11 +143,8 @@ local function scan_dir_names(dir)
 		if not name then
 			break
 		end
-		if
-			(t == "directory" or t == "link" or t == nil)
-			and not name:find(".yap-tmp-", 1, true)
-			and not name:find(".yap-old-", 1, true)
-		then
+		local generated_temp = name:match("^.+%.yap%-tmp%-%d+%-%d+$") or name:match("^.+%.yap%-old%-%d+%-%d+$")
+		if (t == "directory" or t == "link" or t == nil) and not generated_temp then
 			set[name] = true
 		end
 	end
