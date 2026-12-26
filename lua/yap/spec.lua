@@ -352,6 +352,14 @@ local function normalize_pack_dir(pack_dir, prefix)
 	if normalized == "" then
 		error(prefix .. "pack_dir must be a directory", 0)
 	end
+	if normalized:byte(1) ~= 47 and not normalized:match("^%a:[/\\]") then
+		-- Make relative roots absolute once so 'packpath' entries and install paths do not change meaning when the
+		-- working directory changes later. fnamemodify(':p') does not expand literal `$VAR` or glob characters.
+		normalized = vim.fn.fnamemodify(normalized, ":p"):gsub("[/\\]+$", "")
+		if normalized == "" then
+			error(prefix .. "pack_dir must be a directory", 0)
+		end
+	end
 	return normalized
 end
 

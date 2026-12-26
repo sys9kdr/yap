@@ -1364,6 +1364,7 @@ local function build_plan(compiled, opts)
 		local force_source_later = false
 		local packadd_failed = false
 		local sourced_now = false
+		local files_sourced = false
 		local native_start = false
 
 		if entry.dir then
@@ -1385,6 +1386,7 @@ local function build_plan(compiled, opts)
 				source_glob(entry.dir, "/plugin", "/plugin/**/*.{lua,vim}")
 				source_glob(entry.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
 				sourced_now = true
+				files_sourced = true
 			elseif phase == "before" and deferred_local_rtp then
 				deferred_local_rtp[#deferred_local_rtp + 1] = { dir = entry.dir, id = id }
 			else
@@ -1401,6 +1403,7 @@ local function build_plan(compiled, opts)
 				source_glob(entry.dir, "/plugin", "/plugin/**/*.{lua,vim}")
 				source_glob(entry.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
 				sourced_now = true
+				files_sourced = true
 			end
 			plugin_dir = entry.dir
 		else
@@ -1415,7 +1418,9 @@ local function build_plan(compiled, opts)
 					-- kind directory. Neovim's start scan will not see an opt package, so activate it through :packadd!
 					-- instead of assuming native loading.
 					local expected = entry.install_dir or (pack_dir .. "/" .. entry.pack_kind .. "/" .. (entry.pkg or ""))
-					if plugin_dir ~= expected then
+					if plugin_dir ~= expected or not local_dir_native_runtime_ok(plugin_dir) then
+						-- A moved package is not part of Neovim's start scan, and a literal `$`/glob path is not resolvable
+						-- by the native scan at all; activate and source those explicitly below.
 						native_start = false
 						prefound_dir = plugin_dir
 						plugin_dir = nil
@@ -1446,6 +1451,7 @@ local function build_plan(compiled, opts)
 								record_rtp_added(r, after_dir)
 							end
 							sourced_now = true
+							files_sourced = true
 						end
 						if not packadd_failed then
 							restore_rtp[plugin_dir] = true
@@ -1472,8 +1478,8 @@ local function build_plan(compiled, opts)
 								-- 'runtimepath' directly so the native startup plugin/after passes still source it once,
 								-- avoiding the cost of :packadd! scanning the whole packpath. Defer to the eager-pass batch
 								-- when possible so mixed local/moved packages share one runtimepath rewrite in activation
-								-- order.
-								if deferred_local_rtp then
+								-- order; literal `$`/glob paths must be on rtp before their files are sourced explicitly.
+								if deferred_local_rtp and local_dir_native_runtime_ok(plugin_dir) then
 									deferred_local_rtp[#deferred_local_rtp + 1] = { dir = plugin_dir, id = id }
 								else
 									prepend_plugin_rtp_tracked(r, plugin_dir)
@@ -1502,6 +1508,22 @@ local function build_plan(compiled, opts)
 							source_glob(plugin_dir, "/plugin", "/plugin/**/*.{lua,vim}")
 							source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
 							sourced_now = true
+							files_sourced = true
+						end
+					end
+					if plugin_dir and not local_dir_native_runtime_ok(plugin_dir) then
+						-- `:packadd`/native startup lookup cannot resolve literal `$` or glob characters in a package
+						-- directory. Ensure the escaped directory is on rtp for module lookup and source plugin/ftdetect
+						-- explicitly; the finalizer/post-load path handles after/plugin via safe_source.
+						if not in_rtp(plugin_dir) then
+							prepend_plugin_rtp_tracked(r, plugin_dir)
+							rtp_index = nil
+						end
+						if not activate_only and not files_sourced then
+							source_glob(plugin_dir, "/plugin", "/plugin/**/*.{lua,vim}")
+							source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+							sourced_now = true
+							files_sourced = true
 						end
 					end
 				end
@@ -2611,7 +2633,14 @@ local function build_plan(compiled, opts)
 	end
 end
 
-local M = { build_plan = build_plan, resolve_verdicts = resolve_verdicts, shared_loader = shared_loader_instance }
+local M = {
+	build_plan = build_plan,
+	resolve_verdicts = resolve_verdicts,
+	shared_loader = shared_loader_instance,
+	rtp_escape = rtp_escape,
+	rtp_split = rtp_split,
+	rtp_unescape = rtp_unescape,
+}
 
 --- Run the plan's deferred startup hooks from Neovim's after/plugin round (called by `after/plugin/yap.lua`).
 --- No-op when no plan is registered yet or when the hooks already ran.

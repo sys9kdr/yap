@@ -176,12 +176,14 @@ local function make_partial_install(label)
 	}
 end
 
-local function run_child(label, pre, body, argv, timeout)
+local function run_child(label, pre, body, argv, timeout, root)
 	local init = vim.fs.joinpath(TMP, label .. "-init.lua")
+	local rtp_root = root or ROOT
+	local escaped_root = rtp_root:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1")
 	write(
 		init,
 		table.concat({
-			("vim.opt.rtp:append(%q)"):format(ROOT),
+			("vim.o.runtimepath = vim.o.runtimepath .. ',' .. %q"):format(escaped_root),
 			"vim.opt.swapfile = false",
 			"local yap = require('yap')",
 			pre or "",
@@ -4848,6 +4850,98 @@ test("setup: pack_dir is normalized and validated", function()
 	assert(not ok_type and tostring(err_type):find("pack_dir"), tostring(err_type))
 	local ok_layout, err_layout = pcall(yap.setup, {}, { pack_dir = base .. "/notpack/yap" })
 	assert(not ok_layout and tostring(err_layout):find("pack_dir"), tostring(err_layout))
+end)
+
+test("setup: relative pack_dir is anchored and special-character pack_dir is escaped", function()
+	local repo = make_repo("pack-dir-relative-src", { { tag = "v1.0.0", value = "one" } })
+	local base = new_dir("pack-dir-relative")
+	local previous = vim.fn.getcwd()
+	vim.fn.chdir(base)
+	local ok, err = pcall(function()
+		local compiled = yap.setup(
+			{ { url = "file://" .. repo, name = "demo", lazy = true } },
+			{ pack_dir = "relative/pack/yap" }
+		)
+		local expected = vim.fs.joinpath(base, "relative/pack/yap")
+		assert(
+			compiled.registry.demo.install_dir == expected .. "/opt/demo",
+			"relative pack_dir: " .. tostring(compiled.registry.demo.install_dir)
+		)
+		assert(
+			vim.o.packpath:find(vim.fs.joinpath(base, "relative"), 1, true),
+			"relative site not absolute in packpath: " .. vim.o.packpath
+		)
+		local report = yap.sync()
+		assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+		assert(vim.fn.isdirectory(vim.fs.joinpath(expected, "opt/demo")) == 1, "relative pack_dir installed at wrong path")
+		vim.fn.chdir(previous)
+		local reloaded = yap.reload()
+		assert(reloaded.registry.demo.install_dir == expected .. "/opt/demo", "reload moved relative pack_dir")
+	end)
+	vim.fn.chdir(previous)
+	if not ok then
+		error(err, 0)
+	end
+
+	local special_base = new_dir("pack-dir-special")
+	local pack_dir = vim.fs.joinpath(special_base, "we,ird$HOME#%[]{}*?", "pack", "yap")
+	local pkg = vim.fs.joinpath(pack_dir, "opt", "special")
+	write(vim.fs.joinpath(pkg, "plugin/plugin.lua"), "vim.g.special_pack_plugin = (vim.g.special_pack_plugin or 0) + 1\n")
+	write(vim.fs.joinpath(pkg, "lua/specialmod.lua"), "return { value = 'ok' }\n")
+	local site = vim.fs.joinpath(special_base, "we,ird$HOME#%[]{}*?")
+	local escaped_site = site:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1")
+	run_child(
+		"special-pack-dir",
+		table.concat({
+			("yap.setup({ { url = 'https://example.invalid/special', name = 'special', event = 'User YapSpecialPackLoad', config = function() vim.g.special_pack_config = require('specialmod').value end } }, { pack_dir = %q })"):format(
+				pack_dir
+			),
+			"vim.g.special_pack_packpath_1 = vim.o.packpath",
+			"yap.reload()",
+			"vim.g.special_pack_packpath_2 = vim.o.packpath",
+		}, "\n"),
+		table.concat({
+			("assert(vim.g.special_pack_packpath_1:find(%q, 1, true), 'escaped site missing: ' .. vim.g.special_pack_packpath_1)"):format(
+				escaped_site
+			),
+			"assert(vim.g.special_pack_packpath_1 == vim.g.special_pack_packpath_2, 'reload duplicated escaped packpath entry')",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapSpecialPackLoad' })",
+			"assert(vim.g.special_pack_plugin == 1, 'special pack_dir plugin count ' .. tostring(vim.g.special_pack_plugin))",
+			"assert(vim.g.special_pack_config == 'ok', 'special pack_dir config ' .. tostring(vim.g.special_pack_config))",
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal special package dir missing from runtimepath')"):format(
+				pkg
+			),
+		}, "\n")
+	)
+end)
+
+test("setup: special-character yap root escapes after/plugin runtimepath once", function()
+	local special_root = new_dir("yap-root,comma$HOME#%[]{}*?")
+	sh({ "cp", "-a", ROOT .. "/lua", special_root .. "/lua" })
+	sh({ "cp", "-a", ROOT .. "/after", special_root .. "/after" })
+	local plugin = new_dir("hook-special-plugin")
+	write(vim.fs.joinpath(plugin, "plugin/plugin.lua"), "vim.g.hook_special_plugin = true\n")
+	local after = special_root .. "/after"
+	local escaped_after = after:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1")
+	run_child(
+		"special-yap-root",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'hook-special', config = function() vim.g.hook_special_config = (vim.g.hook_special_config or 0) + 1 end } })"):format(
+				plugin
+			),
+			"yap.reload()",
+		}, "\n"),
+		table.concat({
+			("local escaped = %q"):format(escaped_after),
+			"local first = vim.o.runtimepath:find(escaped, 1, true)",
+			"assert(first, 'escaped after path missing from runtimepath: ' .. vim.o.runtimepath)",
+			"assert(not vim.o.runtimepath:find(escaped, first + #escaped, true), 'after path duplicated')",
+			"assert(vim.g.hook_special_config == 1, 'config count ' .. tostring(vim.g.hook_special_config))",
+		}, "\n"),
+		nil,
+		nil,
+		special_root
+	)
 end)
 
 ---------------------------------------------------------------------------

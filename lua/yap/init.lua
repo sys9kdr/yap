@@ -63,25 +63,37 @@ local function install_opts(opts, pack_dir, lock_path)
 	}
 end
 
---- True when `path` is one comma-separated entry of `value`. A plain entry scan avoids materializing the option list
---- through `vim.opt.*:get()`, whose cold-start overhead is a large share of setup()'s shell.
+--- True when `path` is one entry of a comma-separated option such as 'runtimepath'/'packpath'. A plain entry scan
+--- avoids materializing the option list through `vim.opt.*:get()`, whose cold-start overhead is a large share of
+--- setup()'s shell. Escaped entries are split/unescaped so literal commas, `$` and glob characters compare correctly.
 ---@param value string
 ---@param path string
 ---@return boolean
 local function option_has(value, path)
-	local n = #value
-	local plen = #path
-	local pos = 1
-	while pos <= n do
-		local comma = value:find(",", pos, true)
-		local stop = comma and comma - 1 or n
-		if stop - pos + 1 == plen and value:sub(pos, stop) == path then
+	if value == "" then
+		return false
+	end
+	if not path:find("[\\,%[%]{}*?$]") and not value:find("\\", 1, true) then
+		local n = #value
+		local plen = #path
+		local pos = 1
+		while pos <= n do
+			local comma = value:find(",", pos, true)
+			local stop = comma and comma - 1 or n
+			if stop - pos + 1 == plen and value:sub(pos, stop) == path then
+				return true
+			end
+			if not comma then
+				break
+			end
+			pos = comma + 1
+		end
+		return false
+	end
+	for _, raw in ipairs(plan_lib.rtp_split(value)) do
+		if plan_lib.rtp_unescape(raw) == path then
 			return true
 		end
-		if not comma then
-			break
-		end
-		pos = comma + 1
 	end
 	return false
 end
@@ -99,7 +111,8 @@ local function ensure_packpath(pack_dir)
 	end
 	local packpath = vim.o.packpath
 	if not option_has(packpath, site) then
-		vim.o.packpath = packpath == "" and site or (site .. "," .. packpath)
+		local escaped = plan_lib.rtp_escape(site)
+		vim.o.packpath = packpath == "" and escaped or (escaped .. "," .. packpath)
 		return true
 	end
 	return false
@@ -124,7 +137,8 @@ local function ensure_after_plugin_hook()
 	if vim.uv.fs_stat(after) then
 		local rtp = vim.o.runtimepath
 		if not option_has(rtp, after) then
-			vim.o.runtimepath = rtp == "" and after or (rtp .. "," .. after)
+			local escaped = plan_lib.rtp_escape(after)
+			vim.o.runtimepath = rtp == "" and escaped or (rtp .. "," .. escaped)
 		end
 	end
 end
@@ -221,9 +235,15 @@ function M.setup(specs, opts)
 		error("yap.setup: could not build the load plan: " .. tostring(err), 0)
 	end
 
+	local stored_opts = opts
+	if opts.pack_dir ~= nil then
+		-- Keep reload() anchored to the normalized root even when setup() was called with a relative path and the
+		-- working directory later changes.
+		stored_opts = vim.tbl_extend("force", opts, { pack_dir = pack_dir })
+	end
 	last = {
 		specs = specs,
-		opts = opts,
+		opts = stored_opts,
 		compiled = compiled,
 		pack_dir = pack_dir,
 		lock_path = lock_path,
