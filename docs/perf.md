@@ -492,3 +492,14 @@ real-config startup A/B (`ab-startup2.zsh`, 31 interleaved fresh-process rounds,
 9.38ms → 9.34ms median (-0.03ms) in two batches: inside this host's noise floor, so no
 full-startup win is claimed for the common 21-spec config. The wins are on the targeted
 paths (many local specs, colorscheme selection, deep dependency chains).
+
+## Compatibility hardening cost check (2026-12-26, after second audit)
+
+The second adversarial audit added extensive validation (path/trigger/semver/lock/manifest
+checks), startup lifecycle fixes, and path-safe runtime handling. On the real bench config
+(interleaved fresh processes, `vim.loader` warm, n=31, host under load) `NVIM STARTED` moved
+9.13ms → 9.60ms (+0.47ms, +5.1%); paired phase attribution showed compile validation ~+0.14ms
+and larger module load ~+0.1ms, partially offset by `run_plan` improvements. Synthetic 300
+local-dir plan runs remain ~2.6–3.0ms (vs 27.7ms/107ms before batched rtp work). The validation
+cost is retained deliberately for the confirmed safety/correctness fixes; no startup win is
+claimed for this batch.
