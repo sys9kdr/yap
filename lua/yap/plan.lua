@@ -76,12 +76,38 @@ local installed_keys = {}
 -- Module-level flag so dispatch is never required at cold startup just to clear uninstalled stubs.
 local has_run_plan = false
 
+-- Paths whose ftdetect files were pre-sourced for a lazy `ft` trigger. Shared across plan rebuilds like lazy.nvim's
+-- Loader.did_ftdetect so reloading a plan does not run the same detection scripts again.
+local sourced_ftdetect = {}
+
 -- Vim's glob magic for one literal path segment. Neovim has no globescape(): prefix every metacharacter (and the
 -- backslash itself) so a pkg dir containing e.g. brackets still matches by name instead of being read as a pattern.
 ---@param segment string
 ---@return string
 local function glob_escape(segment)
 	return (segment:gsub("[\\%[%]{}*?]", "\\%0"))
+end
+
+--- Source a plugin's ftdetect files so a lazy `ft` trigger can see filetypes the plugin itself defines. Mirrors
+--- lazy.nvim's handler setup: ftdetect scripts run in the `filetypedetect` augroup. Native `:packadd` runs them again
+--- when the plugin activates, so detection scripts must tolerate a second execution (most use vim.filetype.add or
+--- idempotent autocmds; yap does not claim exactly-once execution of plugin scripts).
+---@param dir string
+local function source_ftdetect(dir)
+	if sourced_ftdetect[dir] then
+		return
+	end
+	local files = vim.fn.glob(glob_escape(dir) .. "/ftdetect/**/*.{lua,vim}", true, true)
+	if #files == 0 then
+		return
+	end
+	sourced_ftdetect[dir] = true
+	table.sort(files)
+	pcall(vim.cmd, "augroup filetypedetect")
+	for _, file in ipairs(files) do
+		pcall(vim.cmd.source, file)
+	end
+	pcall(vim.cmd, "augroup END")
 end
 
 ---@param path string
@@ -1077,6 +1103,26 @@ local function build_plan(compiled, opts)
 		end
 
 		if next(ft_routes) then
+			-- A lazy plugin whose `ft` trigger depends on its own ftdetect would otherwise never load: its files are
+			-- not on 'runtimepath' before activation. Pre-source ftdetect only for enabled lazy ft-route plugins still
+			-- pending; eager start plugins are sourced natively, and already-loaded plugins already ran it.
+			local seen_ftdetect = {}
+			for _, ids in pairs(ft_routes) do
+				for _, id in ipairs(ids) do
+					if not seen_ftdetect[id] then
+						seen_ftdetect[id] = true
+						local entry = registry[id]
+						local r = loader.by_id[id]
+						if entry and not entry.eager and not (r and r.processed) then
+							local dir = find_plugin_dir(entry)
+							if dir then
+								source_ftdetect(dir)
+							end
+						end
+					end
+				end
+			end
+
 			local group = routes_group
 			-- One FileType autocmd for all triggers (per-ft autocmds cost ~15 us each at startup).
 			vim.api.nvim_create_autocmd("FileType", {

@@ -1067,6 +1067,56 @@ test("startup: key trigger loads the plugin once and runs the declared rhs", fun
 	)
 end)
 
+test("startup: lazy ft trigger sources the local plugin's own ftdetect", function()
+	local dir = new_dir("ftdetect-local")
+	write(
+		vim.fs.joinpath(dir, "ftdetect/plugin.lua"),
+		"vim.filetype.add({ extension = { yapftlocal = 'yapftlocal' } })\n"
+	)
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		"vim.g.ftdetect_local_plugin = (vim.g.ftdetect_local_plugin or 0) + 1\n"
+	)
+	local target = vim.fs.joinpath(TMP, "ftdetect-local-target.yapftlocal")
+	write(target, "x")
+	run_child(
+		"ftdetect-local",
+		("yap.setup({ { dir = %q, name = 'ftdetect-local', ft = 'yapftlocal' } })"):format(dir),
+		table.concat({
+			"assert(vim.bo.filetype == 'yapftlocal', 'filetype ' .. tostring(vim.bo.filetype))",
+			"assert(vim.g.ftdetect_local_plugin == 1, 'plugin count ' .. tostring(vim.g.ftdetect_local_plugin))",
+		}, "\n"),
+		{ target }
+	)
+end)
+
+test("startup: lazy ft trigger sources the installed plugin's own ftdetect", function()
+	local repo = make_repo("ftdetect-managed", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-ftdetect"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({ { url = "file://" .. repo, name = "demo", ft = "yapftmanaged" } }, opts)
+	yap.sync()
+	write(
+		vim.fs.joinpath(pack_dir, "opt/demo/ftdetect/demo.lua"),
+		"vim.filetype.add({ extension = { yapftmanaged = 'yapftmanaged' } })\n"
+	)
+	local target = vim.fs.joinpath(TMP, "ftdetect-managed-target.yapftmanaged")
+	write(target, "x")
+	run_child(
+		"ftdetect-managed",
+		("yap.setup({ { url = 'file://%s', name = 'demo', ft = 'yapftmanaged', config = function() vim.g.ftdetect_managed_config = (vim.g.ftdetect_managed_config or 0) + 1 end } }, { pack_dir = %q })"):format(
+			repo,
+			pack_dir
+		),
+		table.concat({
+			"assert(vim.bo.filetype == 'yapftmanaged', 'filetype ' .. tostring(vim.bo.filetype))",
+			"assert(vim.g.demo_plugin == 1, 'plugin count ' .. tostring(vim.g.demo_plugin))",
+			"assert(vim.g.ftdetect_managed_config == 1, 'config count ' .. tostring(vim.g.ftdetect_managed_config))",
+		}, "\n"),
+		{ target }
+	)
+end)
+
 local function run_child_args(label, extra_args, pre, body)
 	local init = vim.fs.joinpath(TMP, label .. "-init.lua")
 	write(

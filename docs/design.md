@@ -78,7 +78,8 @@ Its fundamental rule is:
 
 The loader does not implement its own `plugin/` loader, runtimepath manager, or general-purpose script sourcing mechanism.
 
-The only special handling is the `after/plugin` compatibility issue described in section 7.
+The only loader-side special cases are the `after/plugin` compatibility handling described in
+section 7 and pre-sourcing `ftdetect/` for lazy filetype triggers (section 6).
 
 ---
 
@@ -303,6 +304,15 @@ Supported trigger types:
 
 A trigger should activate the plugin and then allow the original operation to proceed.
 
+### Filetype detection
+
+A lazy `ft` trigger may depend on a filetype that the plugin itself defines in `ftdetect/`. Its
+files are not on 'runtimepath' before activation, so detection would never fire the trigger. For
+enabled, still-pending lazy specs with an `ft` trigger, yap pre-sources the plugin's `ftdetect/`
+files during `setup()` inside the `filetypedetect` augroup, matching lazy.nvim. Native `:packadd`
+sources the same files again when the plugin activates; exactly-once execution of arbitrary
+detection scripts is not guaranteed.
+
 ### Activation sequence
 
 1. Resolve the requested plugin.
@@ -335,7 +345,7 @@ yap does not promise a deterministic ordering between unrelated lazy-loading eve
 
 ## 7. `after/plugin` Handling
 
-This is the one deliberate exception to the otherwise native loading model.
+This is a deliberate exception to the otherwise native loading model.
 
 ### Background
 
