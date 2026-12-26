@@ -671,19 +671,50 @@ end
 --- Remove this plugin's id from every variant for the equivalent key/mode/ft, deleting variants and keys that become
 --- empty. Equivalent spellings such as `<C-h>` / `<c-H>` share lazy.nvim's termcoded handler id.
 ---@param route_map table
+---@param canon_index table<string, string[]>
 ---@param lhs string
+---@param canon string
 ---@param mode string
 ---@param want string
 ---@param plugin_id string
-local function remove_plugin_key_variants(route_map, lhs, mode, want, plugin_id)
-	local canon = canonical_lhs(lhs)
-	local matching = {}
+local function remove_plugin_key_variants(route_map, canon_index, lhs, canon, mode, want, plugin_id)
+	local matching = canon_index and canon_index[canon]
+	if matching then
+		for idx = #matching, 1, -1 do
+			local existing_lhs = matching[idx]
+			local variants = route_map[existing_lhs]
+			if not variants then
+				table.remove(matching, idx)
+			else
+				for k = #variants, 1, -1 do
+					local variant = variants[k]
+					if variant.mode == mode and ft_id(variant.ft) == want then
+						for n = #variant.ids, 1, -1 do
+							if variant.ids[n] == plugin_id then
+								table.remove(variant.ids, n)
+							end
+						end
+						if #variant.ids == 0 then
+							table.remove(variants, k)
+						end
+					end
+				end
+				if #variants == 0 then
+					route_map[existing_lhs] = nil
+					table.remove(matching, idx)
+				end
+			end
+		end
+		return
+	end
+	-- Fallback for callers without an index (the compile path always passes one).
+	local matching_lhs = {}
 	for existing_lhs in pairs(route_map) do
 		if existing_lhs == lhs or canonical_lhs(existing_lhs) == canon then
-			matching[#matching + 1] = existing_lhs
+			matching_lhs[#matching_lhs + 1] = existing_lhs
 		end
 	end
-	for _, existing_lhs in ipairs(matching) do
+	for _, existing_lhs in ipairs(matching_lhs) do
 		local variants = route_map[existing_lhs]
 		for k = #variants, 1, -1 do
 			local variant = variants[k]
@@ -709,18 +740,31 @@ end
 --- a disabled plugin's rhs/desc cannot leak to an active plugin sharing the key; plan.lua unions active entries.
 --- Within one plugin, the last declaration for the same effective key/mode/ft wins; `rhs = false` removes this
 --- plugin's earlier binding for the equivalent key/mode/ft in declaration order.
-local function add_to_key_route(route_map, keys, plugin_id, warn)
+local function add_to_key_route(route_map, keys, plugin_id, warn, canon_index)
 	for i = 1, #keys do
 		local ke = keys[i]
 		local lhs = ke.lhs
-		local modes = type(ke.mode) == "table" and ke.mode or { ke.mode }
-		local seen_modes = {}
-		for j = 1, #modes do
-			local mode = modes[j]
+		local canon = canonical_lhs(lhs)
+		local canon_list
+		if canon_index then
+			canon_list = canon_index[canon]
+			if not canon_list then
+				canon_list = {}
+				canon_index[canon] = canon_list
+			end
+		end
+		local mode_list = ke.mode
+		local is_mode_array = type(mode_list) == "table"
+		local mode_count = is_mode_array and #mode_list or 1
+		local seen_modes = is_mode_array and {} or nil
+		for j = 1, mode_count do
+			local mode = is_mode_array and mode_list[j] or mode_list
 			-- Dedup repeated modes. An empty mode array creates no variants (lazy.nvim resolves no handler and keeps the
 			-- plugin lazy), so do not leave an empty route behind.
-			if not seen_modes[mode] then
-				seen_modes[mode] = true
+			if not seen_modes or not seen_modes[mode] then
+				if seen_modes then
+					seen_modes[mode] = true
+				end
 				-- `ft` is part of lazy.nvim's handler id, so a buffer-local
 				-- and a global declaration for the same lhs/mode are distinct.
 				local ft = ke.ft
@@ -733,12 +777,15 @@ local function add_to_key_route(route_map, keys, plugin_id, warn)
 				-- lazy.nvim resolves a plugin's own keys into an id-keyed map: a later declaration (including false)
 				-- replaces/removes this plugin's id, and a later binding re-adds it. A shared variant only loses this
 				-- plugin's id; other plugins keep the key.
-				remove_plugin_key_variants(route_map, lhs, mode, want, plugin_id)
+				remove_plugin_key_variants(route_map, canon_index, lhs, canon, mode, want, plugin_id)
 				if ke.rhs ~= false then
 					local variants = route_map[lhs]
 					if not variants then
 						variants = {}
 						route_map[lhs] = variants
+					end
+					if canon_list and not contains(canon_list, lhs) then
+						canon_list[#canon_list + 1] = lhs
 					end
 					-- A later declaration by the same plugin replaces its earlier binding for the same effective key,
 					-- mode and ft (last wins). Detach it from the old variant first; a variant shared with other
@@ -2137,6 +2184,7 @@ local function compile(specs, opts)
 	-- Key routes are replayed in declaration order after function triggers are resolved, so a static `rhs = false`
 	-- cancels an earlier function-provided binding (and vice versa) exactly like lazy.nvim.
 	local key_ops = {}
+	local key_canon_index = {}
 
 	for pos, spec in ipairs(expanded) do
 		local idx = expanded_idx[pos]
@@ -2508,7 +2556,7 @@ local function compile(specs, opts)
 	end
 	local function noop_warn() end
 	for _, op in ipairs(key_ops) do
-		add_to_key_route(routes.keys, op.keys, op.name, op.silent and noop_warn or warn)
+		add_to_key_route(routes.keys, op.keys, op.name, op.silent and noop_warn or warn, key_canon_index)
 	end
 
 	-- Dependency cycles are a compile-time error, not something to discover when a trigger happens to fire. The load
