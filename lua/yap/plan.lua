@@ -162,6 +162,11 @@ end
 ---@param overrides? { dir?: string, manifest_main?: string }
 ---@return table
 local function plugin_view(id, entry, pack_dir, overrides)
+	local lazy = entry.lazy
+	if lazy == nil then
+		-- An inline dependency defaults to lazy in lazy.nvim even when its eager parent activates it at startup.
+		lazy = entry.inline_dep == true or not entry.eager
+	end
 	return {
 		name = id,
 		dir = (overrides and overrides.dir)
@@ -169,7 +174,7 @@ local function plugin_view(id, entry, pack_dir, overrides)
 			or entry.install_dir
 			or (entry.pkg and (pack_dir .. "/" .. entry.pack_kind .. "/" .. entry.pkg)),
 		url = entry.src,
-		lazy = not entry.eager,
+		lazy = lazy,
 		opts = entry.opts,
 		main = entry.main,
 		manifest_main = overrides and overrides.manifest_main or nil,

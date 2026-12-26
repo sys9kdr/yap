@@ -772,13 +772,16 @@ test("startup: local eager dependencies source before their dependent", function
 		"local-dep-order",
 		table.concat({
 			"yap.setup({",
-			("  { dir = %q, name = 'local-parent', dependencies = { { dir = %q, name = 'local-dep' } } },"):format(
+			("  { dir = %q, name = 'local-parent', dependencies = { { dir = %q, name = 'local-dep', config = function(p) vim.g.local_dep_plugin_lazy = p.lazy end } } },"):format(
 				parent,
 				dep
 			),
 			"})",
 		}, "\n"),
-		"assert(vim.g.local_dep_order == 'DP', 'source order ' .. tostring(vim.g.local_dep_order))"
+		table.concat({
+			"assert(vim.g.local_dep_order == 'DP', 'source order ' .. tostring(vim.g.local_dep_order))",
+			"assert(vim.g.local_dep_plugin_lazy == true, 'inline dep plugin.lazy ' .. tostring(vim.g.local_dep_plugin_lazy))",
+		}, "\n")
 	)
 end)
 
