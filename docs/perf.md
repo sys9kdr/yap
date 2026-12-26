@@ -503,3 +503,30 @@ and larger module load ~+0.1ms, partially offset by `run_plan` improvements. Syn
 local-dir plan runs remain ~2.6–3.0ms (vs 27.7ms/107ms before batched rtp work). The validation
 cost is retained deliberately for the confirmed safety/correctness fixes; no startup win is
 claimed for this batch.
+
+## Recovered startup lead after the second audit (2026-12-26)
+
+Two hot-path cuts recovered the validation/lifecycle overhead and moved yap ahead of lazy.nvim
+in the same interleaved setup:
+
+- The startup `manifest`/`atomic` modules were loaded only to resolve `manifest_main` for explicit
+  `config` functions that never use it. `auto_main` now marks only desugared `config = true` /
+  `opts` plugins, and `manifest.read` no longer requires the atomic writer module.
+- Trigger maps use `nvim_set_keymap`/`nvim_buf_set_keymap` directly instead of `vim.keymap.set`'s
+  per-map Lua option normalization (measured ~10× faster for the 11 startup maps), while keeping
+  the same noremap/expr/desc/silent/nowait/script/replace_keycodes/unique semantics.
+- Local rtp tracking returns added-entry flags from the batched prepend instead of calling
+  `nvim_list_runtime_paths()` per directory, `rtp_escape` has a plain-path fast path, and
+  `dependency_items` results are reused from dependency expansion in validation.
+
+Interleaved fresh-process benchmark (same `common.lua` specs, isolated XDG, `vim.loader` warm,
+n=21, host under load):
+
+| manager | median | min | max |
+|---|---:|---:|---:|
+| yap | **9.04ms** | 8.26ms | 9.96ms |
+| lazy.nvim | 9.64ms | 9.06ms | 11.00ms |
+| vim.pack | 13.02ms | 12.10ms | 13.75ms |
+
+yap is ~6% faster than lazy.nvim and ~31% faster than vim.pack in this run; the gap is small
+enough that absolute numbers move with host load, so paired/interleaved medians are the claim.

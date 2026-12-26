@@ -1,6 +1,5 @@
 --- Install-time package manifest. Written during sync/update/clean and read lazily at runtime only when a plugin
 --- needs main-module resolution or after/plugin sourcing, avoiding runtime filesystem scans and globbing.
-local atomic = require("yap.internal.atomic")
 local uv = vim.uv
 
 local M = {}
@@ -88,6 +87,7 @@ end
 ---@param broken? table<string, string>
 ---@return table
 function M.build(pack_dir, broken)
+	local atomic = require("yap.internal.atomic")
 	local plugins = {}
 	for _, kind in ipairs({ "start", "opt" }) do
 		local root = pack_dir .. "/" .. kind
@@ -190,10 +190,29 @@ local function safe_after_file(value)
 	return true
 end
 
+---@param fd integer
+---@return string?
+local function read_all(fd)
+	local chunk = 4096
+	local raw = uv.fs_read(fd, chunk, 0)
+	if raw and #raw == chunk then
+		local stat = uv.fs_fstat(fd)
+		if stat and stat.size > chunk then
+			raw = uv.fs_read(fd, stat.size, 0)
+		end
+	end
+	return raw
+end
+
 ---@param pack_dir string
 ---@return table?
 function M.read(pack_dir)
-	local raw = atomic.read_all(M.path(pack_dir))
+	local fd = uv.fs_open(M.path(pack_dir), "r", 438)
+	if not fd then
+		return nil
+	end
+	local raw = read_all(fd)
+	uv.fs_close(fd)
 	if not raw or raw == "" then
 		return nil
 	end
@@ -237,7 +256,7 @@ end
 ---@return string? err
 function M.write(pack_dir, manifest)
 	local data = vim.json.encode(manifest, { sort_keys = true }) .. "\n"
-	return atomic.write(M.path(pack_dir), data)
+	return require("yap.internal.atomic").write(M.path(pack_dir), data)
 end
 
 --- Rebuild and persist the manifest. The manifest is derived from the directory scan, so concurrent rebuilds are

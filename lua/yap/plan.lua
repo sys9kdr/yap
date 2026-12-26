@@ -511,6 +511,61 @@ local function modules_array(entry)
 	return type(m) == "table" and m or nil
 end
 
+--- Fast mapping setter equivalent to vim.keymap.set for the single-mode/string-lhs maps used by the loader.
+--- nvim_set_keymap avoids vim.keymap.set's Lua option-normalization overhead on every startup trigger map.
+---@param mode string
+---@param lhs string
+---@param rhs string|fun()|nil
+---@param callback fun()?
+---@param opts table
+local function set_keymap(mode, lhs, rhs, callback, opts)
+	local noremap = opts.noremap
+	if opts.remap ~= nil then
+		noremap = not opts.remap
+	end
+	if noremap == nil then
+		noremap = true
+	end
+	local api_opts = { noremap = noremap }
+	if opts.desc ~= nil then
+		api_opts.desc = opts.desc
+	end
+	if opts.silent ~= nil then
+		api_opts.silent = opts.silent
+	end
+	if opts.nowait ~= nil then
+		api_opts.nowait = opts.nowait
+	end
+	if opts.expr ~= nil then
+		api_opts.expr = opts.expr
+	end
+	if opts.script ~= nil then
+		api_opts.script = opts.script
+	end
+	if opts.replace_keycodes ~= nil then
+		api_opts.replace_keycodes = opts.replace_keycodes
+	elseif opts.expr then
+		api_opts.replace_keycodes = true
+	end
+	if opts.unique ~= nil then
+		api_opts.unique = opts.unique
+	end
+	if callback ~= nil then
+		api_opts.callback = callback
+		rhs = ""
+	elseif type(rhs) == "function" then
+		api_opts.callback = rhs
+		rhs = ""
+	else
+		rhs = rhs or ""
+	end
+	if opts.buffer then
+		vim.api.nvim_buf_set_keymap(opts.buffer, mode, lhs, rhs, api_opts)
+	else
+		vim.api.nvim_set_keymap(mode, lhs, rhs, api_opts)
+	end
+end
+
 ---@param compiled YapCompiled
 ---@param opts? { pack_dir?: string, on_load?: fun(id: string, time_ms: number), on_fail?: fun(id: string, err: string), enabled_ok?: table<string, boolean>, cond_ok?: table<string, boolean>, loader?: YapLoader, packloadall_ran?: boolean }
 ---@return YapPlan
@@ -1016,7 +1071,7 @@ local function build_plan(compiled, opts)
 			end
 		end
 		local manifest_main
-		if entry.config and not entry.main and not entry.local_plugin then
+		if entry.config and entry.auto_main and not entry.main and not entry.local_plugin then
 			local m = get_manifest_entry(id)
 			if m and type(m.main) == "string" then
 				manifest_main = m.main
@@ -2362,7 +2417,7 @@ local function build_plan(compiled, opts)
 					if is_static then
 						-- lazy.nvim: an empty rhs / <nop> is a static no-op mapping, not a load trigger.
 						local key_opts = key_map_opts(group_entry, buf, true)
-						vim.keymap.set(mode, lhs, rhs, key_opts)
+						set_keymap(mode, lhs, rhs, nil, key_opts)
 						table.insert(installed_keys, {
 							mode = mode,
 							lhs = lhs,
@@ -2379,7 +2434,7 @@ local function build_plan(compiled, opts)
 						if rhs == nil then
 							return
 						end
-						vim.keymap.set(mode, lhs, rhs, key_map_opts(group_entry, buf, true))
+						set_keymap(mode, lhs, rhs, nil, key_map_opts(group_entry, buf, true))
 						table.insert(installed_keys, {
 							mode = mode,
 							lhs = lhs,
@@ -2405,7 +2460,7 @@ local function build_plan(compiled, opts)
 					}
 					table.insert(installed_keys, record)
 					table.insert(group_entry.trigger_maps, record)
-					vim.keymap.set(mode, lhs, trigger, key_opts)
+					set_keymap(mode, lhs, nil, trigger, key_opts)
 				end
 				if group_entry.ft then
 					-- lazy.nvim installs the buffer-local map only in buffers of the declared filetype(s), and does not
@@ -2446,7 +2501,7 @@ local function build_plan(compiled, opts)
 								if record.rhs ~= nil then
 									record.desc = group_entry.desc
 									record.callback = type(record.rhs) == "function" and record.rhs or nil
-									vim.keymap.set(record.mode, record.lhs, record.rhs, key_map_opts(group_entry, record.buf, true))
+									set_keymap(record.mode, record.lhs, record.rhs, nil, key_map_opts(group_entry, record.buf, true))
 								else
 									-- Trigger is gone; make the stale record match nothing on a later reload sweep.
 									record.callback = nil

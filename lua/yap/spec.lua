@@ -2138,6 +2138,7 @@ local function compile(specs, opts)
 		if config == nil and spec.opts ~= nil then
 			config = true
 		end
+		local auto_main = config == true
 		if config == true then
 			local explicit_main = spec.main
 			local plugin_name = name
@@ -2255,6 +2256,7 @@ local function compile(specs, opts)
 			local_plugin = is_local,
 			init = spec.init,
 			config = config,
+			auto_main = auto_main or nil,
 			spec = spec,
 			cond = spec.cond,
 			enabled = enabled,
