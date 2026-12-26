@@ -189,6 +189,13 @@ local function plugin_view(id, entry, pack_dir, overrides)
 		build = entry.build,
 		module = entry.module,
 		data = entry.data,
+		config = entry.raw_config,
+		init = entry.init,
+		event = entry.event,
+		cmd = entry.cmd,
+		ft = entry.ft,
+		keys = entry.keys,
+		dependencies = entry.dependencies,
 	}
 end
 

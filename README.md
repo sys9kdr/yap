@@ -221,8 +221,9 @@ A spec without a trigger is eager (`start`); one with a trigger is lazy (`opt`).
 
 `init`, `cond`, function-valued `opts`, and `config` receive a plugin table populated from the
 spec: `name`, `dir`, `url`, `lazy`, `opts`, `main`, `pkg`, `priority`, `dev`, `dev_path`, the
-`branch`/`tag`/`commit`/`version`/`pin` fields, and the hook/config metadata (`enabled`, `cond`,
-`silent`, `after`, `build`, `module`, `data`). During `config`, `dir` is the actual loaded path.
+`branch`/`tag`/`commit`/`version`/`pin` fields, trigger/dependency fields (`event`, `cmd`, `ft`,
+`keys`, `dependencies`), and the hook/config metadata (`enabled`, `cond`, `silent`, `after`,
+`build`, `module`, `data`, `init`, raw `config`). During `config`, `dir` is the actual loaded path.
 
 ### Identity and layout
 

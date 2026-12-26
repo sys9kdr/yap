@@ -831,14 +831,21 @@ end)
 
 test("startup: init receives opts, main, pkg and identity from the spec", function()
 	local dir = new_dir("init-view")
+	local dep = new_dir("init-view-dep")
 	run_child(
 		"init-view",
 		table.concat({
-			("yap.setup({ { dir = %q, name = 'init-view', lazy = true, opts = { x = 7 }, main = 'init-view-main', init = function(p)"):format(
+			("yap.setup({ { dir = %q, name = 'init-view', lazy = true, opts = { x = 7 }, main = 'init-view-main',"):format(
 				dir
 			),
-			"  vim.g.init_view = { name = p.name, dir = p.dir, lazy = p.lazy, x = p.opts and p.opts.x, main = p.main, pkg = p.pkg }",
-			"end } })",
+			("  event = 'User InitView', cmd = 'InitViewCmd', ft = 'lua', keys = { '<F9>' }, dependencies = { { dir = %q, name = 'init-dep' } },"):format(
+				dep
+			),
+			"  init = function(p)",
+			"    vim.g.init_view = { name = p.name, dir = p.dir, lazy = p.lazy, x = p.opts and p.opts.x, main = p.main, pkg = p.pkg,",
+			"      event = p.event, cmd = p.cmd, ft = p.ft, key = p.keys and p.keys[1], dep = p.dependencies and p.dependencies[1],",
+			"      config = p.config, init = type(p.init) }",
+			"  end } })",
 		}, "\n"),
 		table.concat({
 			"local v = vim.g.init_view or {}",
@@ -848,6 +855,13 @@ test("startup: init receives opts, main, pkg and identity from the spec", functi
 			"assert(v.x == 7, 'opts ' .. tostring(v.x))",
 			"assert(v.main == 'init-view-main', 'main ' .. tostring(v.main))",
 			"assert(v.pkg == nil, 'local dir pkg ' .. tostring(v.pkg))",
+			"assert(v.event == 'User InitView', 'event ' .. tostring(v.event))",
+			"assert(v.cmd == 'InitViewCmd', 'cmd ' .. tostring(v.cmd))",
+			"assert(v.ft == 'lua', 'ft ' .. tostring(v.ft))",
+			"assert(v.key == '<F9>', 'key ' .. tostring(v.key))",
+			"assert(v.dep == 'init-dep', 'dep ' .. tostring(v.dep))",
+			"assert(v.config == nil, 'raw config should stay nil with opts')",
+			"assert(v.init == 'function', 'init ' .. tostring(v.init))",
 		}, "\n")
 	)
 end)
