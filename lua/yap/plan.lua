@@ -1542,35 +1542,45 @@ local function build_plan(compiled, opts)
 		table.sort(lhs_names)
 		for _, lhs in ipairs(lhs_names) do
 			for _, entry in ipairs(routes.keys[lhs]) do
-				local group_id = table.concat({
-					lhs:find("[<>]") and vim.api.nvim_replace_termcodes(lhs, true, true, true) or lhs,
-					entry.mode,
-					entry.ft and table.concat(entry.ft, "\0") or "",
-				}, "\0")
-				local group_entry = key_groups[group_id]
-				if not group_entry then
-					group_entry = {
-						lhs = lhs,
-						mode = entry.mode,
-						rhs = entry.rhs,
-						desc = entry.desc,
-						silent = entry.silent,
-						nowait = entry.nowait,
-						noremap = entry.noremap,
-						remap = entry.remap,
-						expr = entry.expr,
-						script = entry.script,
-						replace_keycodes = entry.replace_keycodes,
-						unique = entry.unique,
-						ft = entry.ft,
-						ids = {},
-					}
-					key_groups[group_id] = group_entry
-					table.insert(key_order, group_entry)
-				end
+				-- Only entries with at least one active plugin may choose the shared map's rhs/options; otherwise a
+				-- disabled plugin's declaration would leak onto the active plugin sharing the key.
+				local active_ids = {}
 				for _, id in ipairs(entry.ids) do
-					if not vim.list_contains(group_entry.ids, id) then
-						table.insert(group_entry.ids, id)
+					if enabled_ok[id] and cond_ok[id] then
+						active_ids[#active_ids + 1] = id
+					end
+				end
+				if #active_ids > 0 then
+					local group_id = table.concat({
+						lhs:find("[<>]") and vim.api.nvim_replace_termcodes(lhs, true, true, true) or lhs,
+						entry.mode,
+						entry.ft and table.concat(entry.ft, "\0") or "",
+					}, "\0")
+					local group_entry = key_groups[group_id]
+					if not group_entry then
+						group_entry = {
+							lhs = lhs,
+							mode = entry.mode,
+							rhs = entry.rhs,
+							desc = entry.desc,
+							silent = entry.silent,
+							nowait = entry.nowait,
+							noremap = entry.noremap,
+							remap = entry.remap,
+							expr = entry.expr,
+							script = entry.script,
+							replace_keycodes = entry.replace_keycodes,
+							unique = entry.unique,
+							ft = entry.ft,
+							ids = {},
+						}
+						key_groups[group_id] = group_entry
+						table.insert(key_order, group_entry)
+					end
+					for _, id in ipairs(active_ids) do
+						if not vim.list_contains(group_entry.ids, id) then
+							table.insert(group_entry.ids, id)
+						end
 					end
 				end
 			end

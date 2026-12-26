@@ -22,11 +22,9 @@ local function is_version_token(s, i)
 	if b == 118 or b == 86 then -- v / V
 		i = i + 1
 	end
-	if not is_digit(s:byte(i)) then
-		return false
-	end
 
 	local numeric = 0
+	local components = 0
 	local wildcard = false
 	while i <= n do
 		b = s:byte(i)
@@ -38,9 +36,11 @@ local function is_version_token(s, i)
 				i = i + 1
 			until not is_digit(s:byte(i))
 			numeric = numeric + 1
+			components = components + 1
 		elseif is_wildcard(b) then
 			wildcard = true
 			i = i + 1
+			components = components + 1
 		else
 			break
 		end
@@ -53,7 +53,7 @@ local function is_version_token(s, i)
 			break
 		end
 	end
-	if numeric == 0 or numeric > 3 then
+	if components == 0 or numeric > 3 then
 		return false
 	end
 
@@ -149,8 +149,83 @@ local function looks_like_semver_range(v)
 	return is_range_operand(v, true)
 end
 
+--- Parse a string candidate strictly: valid full semver only (optional v/V prefix, prerelease/build identifiers),
+--- rejecting partials, trailing junk, surrounding whitespace, and leading-zero numeric components. This matches
+--- lazy.nvim's version parser and keeps `range:has("...")` from accepting e.g. "1.2.3junk" via Neovim's lenient parse.
+---@param candidate string
+---@return vim.Version?
+local function parse_candidate_string(candidate)
+	local s = candidate
+	local b = s:byte(1)
+	if b == 118 or b == 86 then -- v / V
+		s = s:sub(2)
+	end
+	local major, minor, patch, suffix = s:match("^(%d+)%.(%d+)%.(%d+)(.*)$")
+	if not major then
+		return nil
+	end
+	local function valid_numeric(id)
+		return id == "0" or not id:match("^0%d")
+	end
+	if not (valid_numeric(major) and valid_numeric(minor) and valid_numeric(patch)) then
+		return nil
+	end
+	local function valid_identifiers(text, numeric_rules)
+		if text == "" then
+			return false
+		end
+		local start = 1
+		while true do
+			local dot = text:find(".", start, true)
+			local id = dot and text:sub(start, dot - 1) or text:sub(start)
+			if id == "" or not id:match("^[0-9A-Za-z-]+$") then
+				return false
+			end
+			if numeric_rules and id:match("^%d+$") and not valid_numeric(id) then
+				return false
+			end
+			if not dot then
+				return true
+			end
+			start = dot + 1
+		end
+	end
+	if suffix ~= "" then
+		if suffix:byte(1) == 45 then -- "-"
+			local pre, build = suffix:match("^%-([^+]*)(%+.*)$")
+			if pre then
+				if not valid_identifiers(pre, true) then
+					return nil
+				end
+				if not valid_identifiers(build:sub(2), false) then
+					return nil
+				end
+			else
+				if not valid_identifiers(suffix:sub(2), true) then
+					return nil
+				end
+			end
+		elseif suffix:byte(1) == 43 then -- "+"
+			if not valid_identifiers(suffix:sub(2), false) then
+				return nil
+			end
+		else
+			return nil
+		end
+	end
+	local ok, parsed = pcall(vim.version.parse, s, { strict = true })
+	if ok and parsed then
+		return parsed
+	end
+	-- Older Neovim ignores the strict flag; the shape was validated above, so fall back to a plain parse.
+	local ok2, parsed2 = pcall(vim.version.parse, s)
+	return ok2 and parsed2 or nil
+end
+
 --- lazy.nvim's SemverRange:matches requires the candidate's prerelease to equal the lower bound's; vim.version.range
 --- does not, so `>1.2.3` would otherwise include `1.2.4-alpha`. Wrap only `has`; the range check stays Neovim's.
+--- Hyphen ranges in npm/lazy.nvim have an inclusive exact upper bound, while vim.version.range's `to` is exclusive;
+--- include the exact upper bound here when the hyphen right-hand side is a full version.
 ---@param spec string
 ---@param range vim.VersionRange
 ---@return vim.VersionRange
@@ -162,9 +237,21 @@ local function with_lower_prerelease(spec, range)
 		range = normalized
 	end
 	local lower = spec
+	local inclusive_upper = false
 	local hyphen = spec:find(" - ", 1, true)
 	if hyphen then
 		lower = spec:sub(1, hyphen - 1)
+		local upper = spec:sub(hyphen + 3)
+		local upper_ok, upper_range = pcall(vim.version.range, upper:lower())
+		if
+			upper_ok
+			and type(upper_range) == "table"
+			and upper_range.from ~= nil
+			and upper_range.to ~= nil
+			and upper_range.from == upper_range.to
+		then
+			inclusive_upper = true
+		end
 	end
 	-- lazy.nvim lowercases the whole bound (`spec:lower()` in lazy/manage/semver.lua), so its prerelease tag is
 	-- case-insensitive: `1.2.3-RC.1` accepts `1.2.3-rc.1` and rejects the uppercase spelling. Keep parity.
@@ -175,18 +262,24 @@ local function with_lower_prerelease(spec, range)
 
 	local wrapper = { from = range.from, to = range.to }
 	wrapper.has = function(_, candidate)
-		local version_obj = candidate
+		local version_obj
 		if type(candidate) == "string" then
-			local parsed_ok, parsed_obj = pcall(vim.version.parse, (candidate:gsub("^v", "")))
-			if not parsed_ok or not parsed_obj then
+			version_obj = parse_candidate_string(candidate)
+			if not version_obj then
 				return false
 			end
-			version_obj = parsed_obj
+		elseif type(candidate) == "table" then
+			version_obj = candidate
+		else
+			return false
 		end
 		if (version_obj.prerelease or nil) ~= want then
 			return false
 		end
-		return range:has(version_obj)
+		if range:has(version_obj) then
+			return true
+		end
+		return inclusive_upper and range.to ~= nil and version_obj == range.to
 	end
 	return setmetatable(wrapper, {
 		__index = range,

@@ -2296,19 +2296,32 @@ test("compile: function triggers evaluate with plugin table for event/cmd/ft/key
 		},
 	})
 	assert(not ok2 and tostring(err2):find("non%-empty lhs"), tostring(err2))
-	local ok3, err3 = pcall(
-		yap.compile,
-		{ {
+	local ok3, compiled3 = pcall(yap.compile, {
+		{
 			"author/throwfn",
 			name = "throwfn",
 			cmd = function()
 				error("boom")
 			end,
-		} }
+			ft = function()
+				return "throwft"
+			end,
+		},
+	})
+	assert(ok3, tostring(compiled3))
+	local throw_msg = table.concat(
+		vim.tbl_map(function(d)
+			return d.message or d.detail or ""
+		end, compiled3.diagnostics),
+		"\n"
 	)
 	assert(
-		not ok3 and tostring(err3):find("cmd trigger function failed:") and tostring(err3):find("boom"),
-		tostring(err3)
+		throw_msg:find("cmd trigger function failed:") and throw_msg:find("boom"),
+		"throwing trigger warning missing: " .. throw_msg
+	)
+	assert(
+		vim.tbl_contains(compiled3.routes.fts.throwft or {}, "throwfn"),
+		"valid trigger field lost after throwing sibling: " .. vim.inspect(compiled3.routes.fts)
 	)
 end)
 
@@ -3854,6 +3867,397 @@ test("commands: status summary includes errors, unmanaged and error detail", fun
 		}, { fargs = { "status" }, bang = false })
 	end)
 	assert(contains(fallback_calls[1].msg, "errors 1"), fallback_calls[1].msg)
+end)
+
+---------------------------------------------------------------------------
+-- Spec validation / compatibility regressions
+---------------------------------------------------------------------------
+
+test("compile: validates unsafe names/paths, sparse arrays and cyclic specs", function()
+	local spec_lib = require("yap.spec")
+	local function fails(specs, needle, opts)
+		local ok, err = pcall(spec_lib.compile, specs, opts)
+		assert(not ok, "expected failure containing " .. needle)
+		assert(tostring(err):find(needle, 1, true), ("%s not in %s"):format(needle, tostring(err)))
+	end
+
+	-- NUL/control bytes in names and path-like fields must be rejected before any path is built.
+	fails({ { "author/a", name = "foo\0bar" } }, "NUL")
+	fails({ { "author/a", name = "foo\1bar" } }, "control")
+	fails({ { src = "/tmp/foo\0bar", name = "a" } }, "NUL")
+	fails({ { dir = "/tmp/foo\0bar", name = "a" } }, "NUL")
+	fails({ { url = "file:///tmp/foo\0bar", name = "a" } }, "NUL")
+	fails({ { "author/a", dev = "/tmp/foo\0bar" } }, "NUL")
+	fails({ { "author/a", dev_path = "/tmp/foo\0bar" } }, "NUL")
+	fails({ { "author/a", branch = "main\0x" } }, "NUL")
+
+	-- dev_path type/non-empty validation.
+	fails({ { "author/a", dev_path = 42 } }, "dev_path")
+	fails({ { "author/a", dev_path = {} } }, "dev_path")
+	fails({ { "author/a", dev_path = "" } }, "dev_path")
+	fails({ { "author/a", dev = 42 } }, "dev must be")
+
+	-- keys entry desc type and empty keys[].ft arrays.
+	fails({ { "author/a", keys = { { "<F5>", desc = 42 } } } }, "desc")
+	fails({ { "author/a", keys = { { "<F5>", ft = {} } } } }, "empty array")
+	fails({ { "author/a", keys = { { "<F5>", ft = { [1] = "lua", [3] = "python" } } } } }, "sparse")
+	fails({ { "author/a", keys = { { "<F5>", ft = { lua = true } } } } }, "sparse")
+
+	-- Empty event patterns/pattern arrays.
+	fails({ { "author/a", event = { { event = "BufRead", pattern = "" } } } }, "pattern")
+	fails({ { "author/a", event = { { event = "BufRead", pattern = {} } } } }, "pattern array must not be empty")
+	fails({ { "author/a", event = { { event = "BufRead", pattern = { "*.rs", "" } } } } }, "pattern must not be empty")
+	fails({ { "author/a", event = { { event = {} } } } }, "event must not be empty")
+	fails({ { "author/a", event = { pattern = "*.rs" } } }, "event must be specified")
+
+	-- Empty module string/array and sparse arrays in trigger/install fields.
+	fails({ { "author/a", module = "" } }, "module must be a non-empty string")
+	fails({ { "author/a", module = { [1] = "a", [3] = "b" } } }, "sparse")
+	fails({ { "author/a", ft = { [1] = "lua", [3] = "python" } } }, "sparse")
+	fails({ { "author/a", cmd = { [2] = "Foo" } } }, "sparse")
+	fails({ { "author/a", after = { [1] = "x", [3] = "y" } } }, "sparse")
+	fails({ { "author/a", build = { [1] = "echo one", [3] = "echo two" } } }, "sparse")
+	fails({ { "author/a", dependencies = { [1] = "dep-a", [3] = "dep-b" } } }, "sparse")
+	fails({ { "author/a" } }, "sparse", { dev = { patterns = { [1] = "author/", [3] = "other/" } } })
+	fails({ { "author/a" } }, "sparse", { dev = { patterns = { ["author/"] = true } } })
+
+	-- Cyclic and sparse spec tables must fail with an actionable error, never recurse/crash.
+	local cyclic = {}
+	cyclic[1] = cyclic
+	fails({ cyclic }, "cyclic")
+	fails({ { [1] = "author/a", [3] = "author/b" } }, "sparse")
+	fails({ { [1] = "author/a", [3] = "author/b", name = "x" } }, "sparse")
+
+	local ok_spec = yap.compile({ { "author/ok", name = "ok", keys = { { "<F5>", desc = "valid desc" } } } })
+	assert(ok_spec.registry.ok, "valid keys desc was rejected")
+end)
+
+test("compile: local/dev source precedence, root path, url preservation and schemes", function()
+	local dev_root = new_dir("semantics-dev-root")
+	local local_dir = new_dir("semantics-local-dir")
+	local dev_dir = new_dir("semantics-dev-dir")
+	vim.fn.mkdir(vim.fs.joinpath(dev_root, "dirwins"), "p")
+	local seen
+	local compiled = yap.compile({
+		{ "author/dirwins", name = "dirwins", dir = local_dir, dev = dev_dir },
+		{ "author/devpathwins", name = "devpathwins", dir = local_dir, dev_path = dev_dir },
+		{ "author/fallback", name = "fallback", dev = true },
+		{ dir = "/", name = "rootdir" },
+		{ src = "/", name = "rootsrc" },
+		{ "file:///tmp/yap-repo", name = "file-src" },
+		{ "ssh://git@example.invalid/x.git", name = "ssh-src" },
+		{ "git://example.invalid/x.git", name = "git-src" },
+		{ "ext::git-upload-pack /tmp/yap-repo", name = "ext-src" },
+		{
+			"author/urlcheck",
+			name = "urlcheck",
+			dir = local_dir,
+			event = function(plugin)
+				seen = plugin
+				return "User YapUrlCheck"
+			end,
+		},
+	}, { dev = { path = dev_root, fallback = true } })
+
+	local dirwins = compiled.registry.dirwins
+	assert(dirwins.local_plugin == true and dirwins.dir == local_dir, "dir did not win: " .. vim.inspect(dirwins))
+	assert(dirwins.src == "https://github.com/author/dirwins", "remote src lost: " .. tostring(dirwins.src))
+	local devpathwins = compiled.registry.devpathwins
+	assert(
+		devpathwins.local_plugin == true and devpathwins.dir == local_dir,
+		"dir did not win over dev_path: " .. vim.inspect(devpathwins)
+	)
+	local fallback = compiled.registry.fallback
+	assert(fallback.local_plugin == false, "missing dev fallback stayed local")
+	assert(fallback.dev == nil and fallback.dev_path == nil, "fallback did not clear dev: " .. vim.inspect(fallback))
+	assert(fallback.src == "https://github.com/author/fallback", "fallback src: " .. tostring(fallback.src))
+	assert(compiled.registry.rootdir.dir == "/", "root dir became " .. vim.inspect(compiled.registry.rootdir.dir))
+	assert(compiled.registry.rootdir.src == "/", "root src became " .. vim.inspect(compiled.registry.rootdir.src))
+	assert(compiled.registry.rootsrc.dir == "/", "root src dir became " .. vim.inspect(compiled.registry.rootsrc.dir))
+	assert(compiled.registry["file-src"].src == "file:///tmp/yap-repo", "file:// src mangled")
+	assert(compiled.registry["ssh-src"].src == "ssh://git@example.invalid/x.git", "ssh:// src mangled")
+	assert(compiled.registry["git-src"].src == "git://example.invalid/x.git", "git:// src mangled")
+	assert(compiled.registry["ext-src"].src == "ext::git-upload-pack /tmp/yap-repo", "ext:: src mangled")
+	assert(
+		compiled.registry.urlcheck.src == "https://github.com/author/urlcheck"
+			and compiled.registry.urlcheck.dir == local_dir,
+		"local plugin lost remote url: " .. vim.inspect(compiled.registry.urlcheck)
+	)
+	assert(seen and seen.dir == local_dir and seen.url == "https://github.com/author/urlcheck", vim.inspect(seen))
+
+	-- Version ranges are validated even for local dir/dev specs (but never lowered/applied to local checkouts).
+	local function fails_version(spec, opts)
+		local ok, err = pcall(yap.compile, { spec }, opts)
+		assert(not ok and tostring(err):find("semver range"), tostring(err))
+	end
+	fails_version({ dir = local_dir, name = "v-dir", version = "not-a-range" })
+	fails_version({ "author/v-dev", name = "v-dev", dev = true, version = "not-a-range" }, { dev = { path = dev_root } })
+	fails_version({ "author/v-devpath", name = "v-devpath", dev_path = dev_dir, version = "not-a-range" })
+	local good = yap.compile({ { dir = local_dir, name = "v-good", version = "^1.0.0" } })
+	assert(good.registry["v-good"].version == "^1.0.0", "local version metadata missing")
+end)
+
+test("compile: dependencies single spec-table forms and unsupported-only specs", function()
+	local local_dir = new_dir("dep-single-local")
+	local compiled = yap.compile({
+		{
+			"author/parent",
+			name = "parent",
+			dependencies = { "author/dep", name = "dep-renamed", opts = { x = 7 }, lazy = true },
+		},
+		{
+			"author/parent2",
+			name = "parent2",
+			dependencies = {
+				dir = local_dir,
+				name = "dep-local",
+				opts = { y = 9 },
+				config = function() end,
+			},
+		},
+	})
+	local dep = compiled.registry["dep-renamed"]
+	assert(dep and dep.opts and dep.opts.x == 7 and dep.lazy == true, "single dep fields dropped: " .. vim.inspect(dep))
+	assert(
+		vim.tbl_contains(compiled.registry.parent.after, "dep-renamed"),
+		"single dep not wired into after: " .. vim.inspect(compiled.registry.parent.after)
+	)
+	local local_dep = compiled.registry["dep-local"]
+	assert(
+		local_dep and local_dep.local_plugin == true and local_dep.dir == local_dir and local_dep.opts.y == 9,
+		"map-only dep dropped fields: " .. vim.inspect(local_dep)
+	)
+	assert(
+		vim.tbl_contains(compiled.registry.parent2.after, "dep-local"),
+		"map-only dep not wired into after: " .. vim.inspect(compiled.registry.parent2.after)
+	)
+
+	local spec_lib = require("yap.spec")
+	local unsupported = spec_lib.compile({
+		{ import = "my.plugins" },
+		{ specs = { { "author/x" } } },
+	})
+	assert(vim.tbl_count(unsupported.registry) == 0, "unsupported-only specs registered plugins")
+	local ids = {}
+	for _, d in ipairs(unsupported.diagnostics) do
+		if d.id == "yap-020" then
+			ids[d.id] = (ids[d.id] or 0) + 1
+		end
+	end
+	assert((ids["yap-020"] or 0) == 2, "missing yap-020 diagnostics: " .. vim.inspect(unsupported.diagnostics))
+	local with_source = spec_lib.compile({ { "author/x", name = "x", import = "my.plugins" } })
+	assert(with_source.registry.x, "sourced spec with import was dropped")
+	assert(
+		#with_source.diagnostics == 1 and with_source.diagnostics[1].id == "yap-020",
+		"import diagnostic missing: " .. vim.inspect(with_source.diagnostics)
+	)
+end)
+
+test("compile: disabled/throwing function triggers and key route cancellation", function()
+	local calls = 0
+	local compiled = yap.compile({
+		{
+			"author/disabled-event",
+			name = "disabled-event",
+			enabled = false,
+			event = function()
+				calls = calls + 1
+				return "User YapDisabledFn"
+			end,
+		},
+		{
+			"author/disabled-cmd",
+			name = "disabled-cmd",
+			cond = false,
+			cmd = function()
+				calls = calls + 1
+				return "YapDisabledFnCmd"
+			end,
+		},
+		{
+			"author/enabled-cmd",
+			name = "enabled-cmd",
+			cmd = function()
+				return "YapEnabledFnCmd"
+			end,
+		},
+	})
+	assert(calls == 0, "statically disabled trigger functions executed")
+	assert(compiled.routes.events.User == nil, "disabled event route registered")
+	assert(compiled.routes.cmds.YapDisabledFnCmd == nil, "disabled cmd route registered")
+	assert(vim.tbl_contains(compiled.routes.cmds.YapEnabledFnCmd or {}, "enabled-cmd"), "valid cmd route missing")
+	assert(compiled.registry["disabled-event"].pack_kind == "opt", "disabled function trigger must stay lazy")
+
+	local ok, thrown = pcall(yap.compile, {
+		{
+			"author/throwfn",
+			name = "throwfn",
+			cmd = function()
+				error("boom")
+			end,
+			ft = function()
+				return "throwft"
+			end,
+		},
+		{
+			"author/goodfn",
+			name = "goodfn",
+			cmd = function()
+				return "YapGoodFnCmd"
+			end,
+		},
+	})
+	assert(ok, tostring(thrown))
+	local msg = table.concat(
+		vim.tbl_map(function(d)
+			return d.message or d.detail or ""
+		end, thrown.diagnostics),
+		"\n"
+	)
+	assert(msg:find("cmd trigger function failed:") and msg:find("boom"), "throw warning missing: " .. msg)
+	assert(vim.tbl_contains(thrown.routes.fts.throwft or {}, "throwfn"), "sibling valid trigger lost")
+	assert(vim.tbl_contains(thrown.routes.cmds.YapGoodFnCmd or {}, "goodfn"), "other plugin trigger lost")
+
+	-- Equivalent lhs cancellation: <C-h> and <c-H> address the same key.
+	local cancelled = yap.compile({
+		{
+			"author/key-equiv",
+			name = "key-equiv",
+			keys = { { "<C-h>", rhs = "x" }, { "<c-H>", rhs = false } },
+		},
+	})
+	assert(cancelled.routes.keys["<C-h>"] == nil and cancelled.routes.keys["<c-H>"] == nil, "equivalent lhs not canceled")
+
+	-- Mixed function/static declaration order for rhs=false cancellation.
+	local fn_then_false = yap.compile({
+		{
+			"author/fn-key",
+			name = "fn-key",
+			keys = function()
+				return "<F5>"
+			end,
+		},
+		{ "author/static-false", name = "static-false", keys = { { "<F5>", rhs = false } } },
+	})
+	assert(fn_then_false.routes.keys["<F5>"] == nil, "later static false did not cancel function key")
+	local false_then_fn = yap.compile({
+		{ "author/static-false", name = "static-false", keys = { { "<F5>", rhs = false } } },
+		{
+			"author/fn-key",
+			name = "fn-key",
+			keys = function()
+				return "<F5>"
+			end,
+		},
+	})
+	assert(
+		vim.tbl_contains((false_then_fn.routes.keys["<F5>"] or {})[1].ids or {}, "fn-key"),
+		"later function binding did not re-add canceled key"
+	)
+
+	-- Statically disabled plugin options/rhs must not leak onto an active shared key.
+	local shared = yap.compile({
+		{
+			"author/disabled-key",
+			name = "disabled-key",
+			enabled = false,
+			keys = { { "<F6>", rhs = "BAD", desc = "BAD" } },
+		},
+		{ "author/active-key", name = "active-key", keys = { { "<F6>", rhs = "GOOD", desc = "GOOD" } } },
+	})
+	local variants = shared.routes.keys["<F6>"] or {}
+	assert(#variants == 1, "disabled key variant leaked: " .. vim.inspect(variants))
+	assert(
+		variants[1].rhs == "GOOD" and variants[1].desc == "GOOD" and vim.deep_equal(variants[1].ids, { "active-key" }),
+		"disabled key options leaked: " .. vim.inspect(variants)
+	)
+	local not_canceled = yap.compile({
+		{ "author/active-key2", name = "active-key2", keys = { "<F7>" } },
+		{ "author/disabled-false", name = "disabled-false", enabled = false, keys = { { "<F7>", rhs = false } } },
+	})
+	assert(not_canceled.routes.keys["<F7>"] ~= nil, "disabled plugin false canceled active key")
+
+	-- Dynamic (function verdict) disabled plugin options/rhs must not leak in plan grouping either.
+	local disabled_dir = new_dir("keys-dyn-disabled")
+	local active_dir = new_dir("keys-dyn-active")
+	write(vim.fs.joinpath(disabled_dir, "plugin/plugin.lua"), "vim.g.keys_dyn_disabled = true\n")
+	write(vim.fs.joinpath(active_dir, "plugin/plugin.lua"), "vim.g.keys_dyn_active = (vim.g.keys_dyn_active or 0) + 1\n")
+	run_child(
+		"keys-dynamic-disabled-options",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'dyn-disabled', cond = function() return false end, keys = { { '<F8>', rhs = function() vim.g.keys_dyn_bad = true end, desc = 'BAD' } } },"):format(
+				disabled_dir
+			),
+			("  { dir = %q, name = 'dyn-active', keys = { { '<F8>', rhs = function() vim.g.keys_dyn_rhs = true end, desc = 'GOOD' } } },"):format(
+				active_dir
+			),
+			"})",
+		}, "\n"),
+		table.concat({
+			"local map = vim.fn.maparg('<F8>', 'n', false, true)",
+			"assert(map.desc == 'GOOD', 'disabled desc leaked: ' .. tostring(map.desc))",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F8>', true, false, true), 'mx', false)",
+			"assert(vim.g.keys_dyn_active == 1, 'active plugin did not load')",
+			"assert(vim.g.keys_dyn_rhs == true, 'active rhs did not run')",
+			"assert(vim.g.keys_dyn_bad == nil, 'disabled rhs ran')",
+		}, "\n")
+	)
+end)
+
+test("semver: wildcard hyphen ranges, inclusive upper bound and strict string candidates", function()
+	local semver = require("yap.internal.semver")
+	local function range(spec)
+		return semver.to_semver_range(spec)
+	end
+
+	local one_star = range("1 - *")
+	assert(one_star:has("1.0.0") and one_star:has("2.5.0"), "1 - * lower/unbounded failed")
+	assert(not one_star:has("0.9.9"), "1 - * included below lower bound")
+	assert(not one_star:has("1.0.0-alpha"), "1 - * included prerelease without lower prerelease")
+
+	local star_one = range("* - 1")
+	assert(star_one:has("0.9.9") and star_one:has("1.9.9"), "* - 1 range failed")
+	assert(not star_one:has("2.0.0"), "* - 1 included partial upper major")
+
+	local partial_star = range("1.2 - *")
+	assert(partial_star:has("1.2.0") and partial_star:has("2.0.0"), "1.2 - * failed")
+	assert(not partial_star:has("1.1.9"), "1.2 - * included below lower bound")
+	assert(range("1 - x"):has("2.0.0"), "1 - x failed")
+	assert(range("* - *"):has("0.0.0") and range("* - *"):has("5.0.0"), "* - * failed")
+
+	-- Hyphen upper bound is inclusive for a full version (npm/lazy.nvim), unlike vim.version.range's exclusive `to`.
+	local inclusive = range("1.2.3 - 2.0.0")
+	assert(inclusive:has("1.2.3") and inclusive:has("2.0.0"), "exact hyphen upper bound excluded")
+	assert(not inclusive:has("2.0.1"), "hyphen range included above upper bound")
+	local partial_upper = range("1.2 - 2")
+	assert(partial_upper:has("2.9.9"), "partial hyphen upper excluded 2.x")
+	assert(not partial_upper:has("3.0.0"), "partial hyphen upper included next major")
+
+	-- lazy.nvim parity: candidate prerelease must equal the lower bound's prerelease tag, including the exact upper bound.
+	local prerelease = range("1.2.3-alpha - 2.0.0-alpha")
+	assert(prerelease:has("1.2.3-alpha") and prerelease:has("2.0.0-alpha"), "prerelease hyphen bounds failed")
+	assert(not prerelease:has("2.0.0-beta") and not prerelease:has("2.0.0"), "prerelease parity mismatch")
+	local stable_lower = range("1.2.3 - 2.0.0-alpha")
+	assert(stable_lower:has("1.2.3"), "stable lower bound missing")
+	assert(not stable_lower:has("2.0.0-alpha") and not stable_lower:has("2.0.0"), "stable lower accepted prerelease")
+
+	-- String candidates use strict full-semver parsing; only an optional v/V prefix is accepted.
+	local caret = range("^1.2.3")
+	assert(caret:has("1.2.3") and caret:has("v1.2.3") and caret:has("V1.2.3"), "valid string candidates rejected")
+	for _, bad in ipairs({
+		"1.2.3junk",
+		"1.2.3.4",
+		"1.2",
+		" 1.2.3",
+		"1.02.3",
+		"abc123",
+		"1.2.4-alpha",
+	}) do
+		assert(not caret:has(bad), "non-strict string candidate accepted: " .. bad)
+	end
+	assert(not caret:has(42) and not caret:has(nil), "non-version candidates should be false")
+	assert(caret:has(vim.version.parse("1.2.3")), "Version object candidate rejected")
 end)
 
 ---------------------------------------------------------------------------
