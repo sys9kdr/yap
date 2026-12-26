@@ -805,11 +805,24 @@ test("extras: setup() registers no command; yap.extras.setup() registers :Yap on
 		("yap.setup({ { url = 'file://%s', name = 'demo' } }, { pack_dir = %q })"):format(repo, pack_dir),
 		table.concat({
 			"assert(vim.fn.exists(':Yap') == 0, 'setup() must not register :Yap')",
+			"local api = require('yap')",
+			"local calls = {}",
+			"api.status = function() calls[#calls + 1] = 'status'; return { plugins = {}, summary = {} } end",
+			"api.sync = function() calls[#calls + 1] = 'sync'; return { installed = {} } end",
+			"api.update = function(names) calls[#calls + 1] = 'update:' .. table.concat(names or {}, ','); return { updated = {} } end",
+			"api.clean = function() calls[#calls + 1] = 'clean'; return { removed = {} } end",
+			"api.reload = function() calls[#calls + 1] = 'reload'; return { diagnostics = {} } end",
 			"require('yap.extras').setup()",
 			"require('yap.extras').setup()",
 			"assert(vim.fn.exists(':Yap') == 2, ':Yap registered after extras.setup()')",
 			-- no subcommand: warns, must not error
 			"vim.cmd('Yap')",
+			"vim.cmd('Yap status')",
+			"vim.cmd('Yap sync')",
+			"vim.cmd('Yap update demo')",
+			"vim.cmd('Yap clean')",
+			"vim.cmd('Yap reload')",
+			"assert(table.concat(calls, ',') == 'status,sync,update:demo,clean,reload', 'dispatched: ' .. table.concat(calls, ','))",
 		}, "\n")
 	)
 end)

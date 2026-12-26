@@ -2,23 +2,6 @@
 --- Nothing registers the command implicitly; call `require("yap.extras").setup()`, which runs `M.register()` below.
 local M = {}
 
---- Register the `:Yap` user command. Idempotent.
-function M.register()
-	if vim.fn.exists(":Yap") ~= 0 then
-		return
-	end
-	vim.api.nvim_create_user_command("Yap", function(cmd)
-		require("yap.commands").dispatch(require("yap"), cmd)
-	end, {
-		nargs = "*",
-		bang = true,
-		complete = function(arglead, cmdline)
-			return M.complete(arglead, cmdline)
-		end,
-		desc = "yap: native package manager (status/sync/update/clean/reload)",
-	})
-end
-
 local SUBCOMMANDS = { "status", "sync", "update", "clean", "reload" }
 
 ---@param candidates string[]
@@ -193,10 +176,14 @@ function M.dispatch(api, cmd)
 	end
 end
 
----@param api table The public `yap` module (avoid a require cycle at registration time).
+--- Register the `:Yap` user command. Idempotent.
+---@param api? table The public `yap` module; defaults to requiring it at invocation time (no require cycle).
 function M.register(api)
+	if vim.fn.exists(":Yap") ~= 0 then
+		return
+	end
 	vim.api.nvim_create_user_command("Yap", function(cmd)
-		M.dispatch(api, cmd)
+		M.dispatch(api or require("yap"), cmd)
 	end, {
 		nargs = "*",
 		bang = true,
