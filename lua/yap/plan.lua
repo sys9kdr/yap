@@ -1161,7 +1161,7 @@ local function build_plan(compiled, opts)
 	end
 
 	return function()
-		deferred_local_rtp = {}
+		deferred_local_rtp = nil
 		run_inits()
 
 		-- Keymaps and command stubs have no group to clear. The sweep bodies parse only on a rebuild, when a previous plan left stubs.
@@ -1691,6 +1691,7 @@ local function build_plan(compiled, opts)
 				return a.id < b.id
 			end)
 		end
+		deferred_local_rtp = {}
 		for _, entry in ipairs(eager) do
 			-- Deps reached here load synchronously with their parent (see the eager_depth note above), matching lazy.nvim's
 			-- dep-before-parent config order.

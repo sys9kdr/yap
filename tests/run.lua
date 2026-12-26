@@ -743,6 +743,26 @@ test("compile: shared inline dependency stays active through an active parent", 
 	assert(compiled.registry["shared-dep"].pack_kind == "start", "shared dep lost its eager kind")
 end)
 
+test("startup: init can require an eager local plugin's module", function()
+	local dir = new_dir("init-local-require")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.init_local_require_loaded = true\n")
+	write(vim.fs.joinpath(dir, "lua/initlocalmod.lua"), "return { value = 'ok' }\n")
+	run_child(
+		"init-local-require",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'init-local-require', init = function() vim.g.init_local_require = require('initlocalmod').value end },"):format(
+				dir
+			),
+			"})",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.init_local_require == 'ok', 'init require ' .. tostring(vim.g.init_local_require))",
+			"assert(vim.g.init_local_require_loaded == true, 'plugin files not sourced')",
+		}, "\n")
+	)
+end)
+
 test("startup: local eager dependencies source before their dependent", function()
 	local dep = new_dir("local-dep")
 	local parent = new_dir("local-parent")
