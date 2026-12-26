@@ -2385,39 +2385,76 @@ local function compile(specs, opts)
 			or spec.keys ~= nil
 			or (modname ~= nil and modname ~= false)
 
-		registry[name] = {
+		local entry = {
 			id = name,
 			src = entry_src,
-			dir = local_dir,
 			local_plugin = is_local,
-			init = spec.init,
 			config = config,
-			auto_main = auto_main or nil,
 			spec = spec,
-			cond = spec.cond,
 			enabled = enabled,
 			after = after,
 			silent = spec.silent == true,
-			build = build,
-			module = modname,
-			main = spec.main,
-			opts = spec.opts,
 			priority = type(spec.priority) == "number" and spec.priority or 50,
-			dev = resolved_dev,
-			dev_path = spec.dev_path,
 			lazy = spec.lazy,
 			has_route = has_route,
-			version = version_spec,
-			branch = spec.branch,
-			tag = spec.tag,
-			commit = spec.commit,
 			pin = spec.pin == true,
-			data = spec.data,
-			dependencies = dep_after[spec],
 			pkg = (not is_local) and pkg or nil,
-			inline_dep = inline_specs and inline_specs[spec] or nil,
-			dep_parents = inline_specs and inline_specs[spec] and dep_parents_by_id and dep_parents_by_id[name] or nil,
 		}
+		if local_dir ~= nil then
+			entry.dir = local_dir
+		end
+		if spec.init ~= nil then
+			entry.init = spec.init
+		end
+		if auto_main then
+			entry.auto_main = true
+		end
+		if spec.cond ~= nil then
+			entry.cond = spec.cond
+		end
+		if build ~= nil then
+			entry.build = build
+		end
+		if modname ~= nil then
+			entry.module = modname
+		end
+		if spec.main ~= nil then
+			entry.main = spec.main
+		end
+		if spec.opts ~= nil then
+			entry.opts = spec.opts
+		end
+		if resolved_dev ~= nil then
+			entry.dev = resolved_dev
+		end
+		if spec.dev_path ~= nil then
+			entry.dev_path = spec.dev_path
+		end
+		if version_spec ~= nil then
+			entry.version = version_spec
+		end
+		if spec.branch ~= nil then
+			entry.branch = spec.branch
+		end
+		if spec.tag ~= nil then
+			entry.tag = spec.tag
+		end
+		if spec.commit ~= nil then
+			entry.commit = spec.commit
+		end
+		if spec.data ~= nil then
+			entry.data = spec.data
+		end
+		if dep_after[spec] ~= nil then
+			entry.dependencies = dep_after[spec]
+		end
+		if inline_specs and inline_specs[spec] then
+			entry.inline_dep = true
+			if dep_parents_by_id then
+				entry.dep_parents = dep_parents_by_id[name]
+			end
+		end
+		registry[name] = entry
 
 		ids[#ids + 1] = name
 
