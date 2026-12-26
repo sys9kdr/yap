@@ -7,6 +7,8 @@
 ---   3. every .lua file parses with loadfile and avoids Lua 5.2+ APIs/removed modules
 ---   4. every literal require("yap...") resolves to a module under lua/
 ---   5. NOTICE/LICENSE exist and after/plugin/yap.lua stays require-free
+---   6. LuaCATS type references resolve to defined classes/aliases or known builtins
+---   7. annotation-only type modules (e.g. lua/yap/types.lua) stay runtime-free and unrequired
 local uv = vim.uv
 
 local function dirname(path)
@@ -112,6 +114,7 @@ end
 
 local function lex(src)
 	local tokens = {}
+	local comments = {}
 	local i, n, line = 1, #src, 1
 	local function at(pos)
 		return src:sub(pos, pos)
@@ -140,8 +143,14 @@ local function lex(src)
 					advance(n - i + 1)
 				end
 			else
+				local comment_start = i
+				local comment_line = line
 				while i <= n and at(i) ~= "\n" do
 					advance()
+				end
+				local text = src:sub(comment_start, i - 1)
+				if text:sub(1, 3) == "---" then
+					comments[#comments + 1] = { line = comment_line, text = text }
 				end
 			end
 		elseif c == "[" then
@@ -265,7 +274,7 @@ local function lex(src)
 			advance(#sym)
 		end
 	end
-	return tokens
+	return tokens, comments
 end
 
 local function function_depths(tokens)
@@ -395,6 +404,430 @@ local function add_diag(rel, line, message)
 	diagnostics[#diagnostics + 1] = { rel = rel, line = line or 0, message = message }
 end
 
+-- LuaCATS annotation type checking (heuristic, source-line based).
+local BUILTIN_TYPES = {}
+for _, name in ipairs({
+	"any",
+	"boolean",
+	"false",
+	"function",
+	"integer",
+	"lightuserdata",
+	"never",
+	"nil",
+	"number",
+	"self",
+	"string",
+	"table",
+	"thread",
+	"true",
+	"unknown",
+	"userdata",
+	"void",
+	"vim.NIL",
+	"vim.SystemCompleted",
+	"vim.SystemObj",
+	"vim.Version",
+	"vim.VersionRange",
+	"vim.api.Buffer",
+	"vim.api.Tabpage",
+	"vim.api.Window",
+	"vim.diagnostic.Diagnostic",
+	"vim.fs.Path",
+	"vim.lsp.Client",
+}) do
+	BUILTIN_TYPES[name] = true
+end
+
+-- Contract classes referenced by the base tree before the dedicated annotation
+-- module lands; WS-A defines these as @class entries, which supersede this list.
+local PENDING_PROJECT_TYPES = {
+	YapCompiled = true,
+	YapEntry = true,
+	YapPlan = true,
+	YapSpec = true,
+}
+
+local function is_ident_start(c)
+	return c ~= "" and c:find("[%a_]") ~= nil
+end
+
+local function is_ident_char(c)
+	return c ~= "" and c:find("[%w_]") ~= nil
+end
+
+local function skip_ws(s, pos)
+	while true do
+		local c = s:sub(pos, pos)
+		if c == " " or c == "\t" or c == "\r" then
+			pos = pos + 1
+		else
+			break
+		end
+	end
+	return pos
+end
+
+local function parse_ident(s, pos)
+	if not is_ident_start(s:sub(pos, pos)) then
+		return nil, pos
+	end
+	local start = pos
+	pos = pos + 1
+	while is_ident_char(s:sub(pos, pos)) do
+		pos = pos + 1
+	end
+	return s:sub(start, pos - 1), pos
+end
+
+local function parse_name_path(s, pos)
+	local name, p = parse_ident(s, pos)
+	if not name then
+		return nil, pos
+	end
+	local parts = { name }
+	while s:sub(p, p) == "." do
+		local part, np = parse_ident(s, p + 1)
+		if not part then
+			break
+		end
+		parts[#parts + 1] = part
+		p = np
+	end
+	return table.concat(parts, "."), p
+end
+
+local function add_type_ref(refs, name, line)
+	if not BUILTIN_TYPES[name] then
+		refs[#refs + 1] = { name = name, line = line }
+	end
+end
+
+local parse_type
+local parse_table_shape
+local parse_fun_params
+local parse_primary
+local parse_postfix
+
+local function parse_string_literal(s, pos)
+	local quote = s:sub(pos, pos)
+	pos = pos + 1
+	while pos <= #s do
+		local c = s:sub(pos, pos)
+		if c == "\\" then
+			pos = pos + 2
+		elseif c == quote then
+			return pos + 1
+		else
+			pos = pos + 1
+		end
+	end
+	return nil
+end
+
+parse_table_shape = function(s, pos, refs, line)
+	while true do
+		pos = skip_ws(s, pos)
+		local c = s:sub(pos, pos)
+		if c == "}" then
+			return pos + 1
+		end
+		if c == "" then
+			return nil
+		end
+		if s:sub(pos, pos + 2) == "..." then
+			pos = pos + 3
+		elseif c == "[" then
+			pos = pos + 1
+			local np = parse_type(s, pos, refs, line)
+			if not np then
+				return nil
+			end
+			pos = skip_ws(s, np)
+			if s:sub(pos, pos) ~= "]" then
+				return nil
+			end
+			pos = skip_ws(s, pos + 1)
+			if s:sub(pos, pos) == ":" then
+				np = parse_type(s, pos + 1, refs, line)
+				if not np then
+					return nil
+				end
+				pos = np
+			end
+		else
+			local save = pos
+			local name, p = parse_ident(s, pos)
+			local is_field = false
+			if name then
+				p = skip_ws(s, p)
+				if s:sub(p, p) == "?" then
+					p = skip_ws(s, p + 1)
+				end
+				if s:sub(p, p) == ":" then
+					is_field = true
+					local np = parse_type(s, p + 1, refs, line)
+					if not np then
+						return nil
+					end
+					pos = np
+				end
+			end
+			if not is_field then
+				pos = save
+				local np = parse_type(s, pos, refs, line)
+				if not np then
+					return nil
+				end
+				pos = np
+			end
+		end
+		pos = skip_ws(s, pos)
+		local sep = s:sub(pos, pos)
+		if sep == "," or sep == ";" then
+			pos = pos + 1
+		elseif sep == "}" then
+			return pos + 1
+		else
+			return nil
+		end
+	end
+end
+
+parse_fun_params = function(s, pos, refs, line)
+	while true do
+		pos = skip_ws(s, pos)
+		local c = s:sub(pos, pos)
+		if c == ")" then
+			return pos + 1
+		end
+		if c == "" then
+			return nil
+		end
+		if s:sub(pos, pos + 2) == "..." then
+			pos = skip_ws(s, pos + 3)
+			if s:sub(pos, pos) == ":" then
+				local np = parse_type(s, pos + 1, refs, line)
+				if not np then
+					return nil
+				end
+				pos = np
+			end
+		else
+			local save = pos
+			local name, p = parse_ident(s, pos)
+			local is_named = false
+			if name then
+				p = skip_ws(s, p)
+				if s:sub(p, p) == "?" then
+					p = skip_ws(s, p + 1)
+				end
+				if s:sub(p, p) == ":" then
+					is_named = true
+					local np = parse_type(s, p + 1, refs, line)
+					if not np then
+						return nil
+					end
+					pos = np
+				end
+			end
+			if not is_named then
+				pos = save
+				local np = parse_type(s, pos, refs, line)
+				if not np then
+					return nil
+				end
+				pos = np
+			end
+		end
+		pos = skip_ws(s, pos)
+		local sep = s:sub(pos, pos)
+		if sep == "," then
+			pos = pos + 1
+		elseif sep == ")" then
+			return pos + 1
+		else
+			return nil
+		end
+	end
+end
+
+parse_primary = function(s, pos, refs, line)
+	pos = skip_ws(s, pos)
+	local c = s:sub(pos, pos)
+	if c == "" then
+		return nil
+	end
+	if c == "(" then
+		local p = parse_type(s, pos + 1, refs, line)
+		if not p then
+			return nil
+		end
+		p = skip_ws(s, p)
+		if s:sub(p, p) ~= ")" then
+			return nil
+		end
+		return p + 1
+	elseif c == "{" then
+		return parse_table_shape(s, pos + 1, refs, line)
+	elseif c == '"' or c == "'" then
+		return parse_string_literal(s, pos)
+	elseif c:find("%d") then
+		local p = pos + 1
+		while s:sub(p, p):find("[%d%.]") do
+			p = p + 1
+		end
+		return p
+	elseif s:sub(pos, pos + 2) == "..." then
+		return pos + 3
+	elseif is_ident_start(c) then
+		local word, p = parse_ident(s, pos)
+		if word == "fun" then
+			p = skip_ws(s, p)
+			if s:sub(p, p) ~= "(" then
+				return nil
+			end
+			p = parse_fun_params(s, p + 1, refs, line)
+			if not p then
+				return nil
+			end
+			p = skip_ws(s, p)
+			if s:sub(p, p) == ":" then
+				local rp = parse_type(s, p + 1, refs, line)
+				if not rp then
+					return nil
+				end
+				p = rp
+			end
+			return p
+		elseif word == "table" then
+			p = skip_ws(s, p)
+			if s:sub(p, p) == "<" then
+				p = p + 1
+				while true do
+					local tp = parse_type(s, p, refs, line)
+					if not tp then
+						return nil
+					end
+					p = skip_ws(s, tp)
+					local sep = s:sub(p, p)
+					if sep == "," then
+						p = p + 1
+					elseif sep == ">" then
+						p = p + 1
+						break
+					else
+						return nil
+					end
+				end
+			end
+			return p
+		end
+		local name = word
+		while s:sub(p, p) == "." do
+			local part, np = parse_ident(s, p + 1)
+			if not part then
+				break
+			end
+			name = name .. "." .. part
+			p = np
+		end
+		add_type_ref(refs, name, line)
+		return p
+	end
+	return nil
+end
+
+parse_postfix = function(s, pos, refs, line)
+	local p = parse_primary(s, pos, refs, line)
+	if not p then
+		return nil
+	end
+	while true do
+		local c = s:sub(p, p)
+		if c == "?" then
+			p = p + 1
+		elseif s:sub(p, p + 1) == "[]" then
+			p = p + 2
+		else
+			break
+		end
+	end
+	return p
+end
+
+parse_type = function(s, pos, refs, line)
+	pos = skip_ws(s, pos)
+	local p = parse_postfix(s, pos, refs, line)
+	if not p then
+		return nil
+	end
+	while true do
+		local q = skip_ws(s, p)
+		local c = s:sub(q, q)
+		if c == "|" or c == "&" then
+			local np = parse_postfix(s, q + 1, refs, line)
+			if not np then
+				return nil
+			end
+			p = np
+		else
+			break
+		end
+	end
+	return p
+end
+
+local function looks_like_type_start(s, pos)
+	pos = skip_ws(s, pos)
+	local c = s:sub(pos, pos)
+	if c == "" then
+		return false
+	end
+	if c == "{" or c == "(" or c == '"' or c == "'" or c == "[" then
+		return true
+	end
+	if is_ident_start(c) then
+		local word = parse_ident(s, pos)
+		if BUILTIN_TYPES[word] or word == "fun" or word == "table" or word == "vim" then
+			return true
+		end
+		return word:sub(1, 1):match("%u") ~= nil
+	end
+	if c:find("%d") or s:sub(pos, pos + 2) == "..." then
+		return true
+	end
+	return false
+end
+
+local function parse_return_types(s, pos, refs, line)
+	local p = parse_type(s, pos, refs, line)
+	if not p then
+		return nil
+	end
+	while true do
+		p = skip_ws(s, p)
+		local name, np = parse_ident(s, p)
+		if name then
+			p = np
+		end
+		p = skip_ws(s, p)
+		if s:sub(p, p) ~= "," then
+			break
+		end
+		local nextp = skip_ws(s, p + 1)
+		if not looks_like_type_start(s, nextp) then
+			break
+		end
+		local tp = parse_type(s, nextp, refs, line)
+		if not tp then
+			break
+		end
+		p = tp
+	end
+	return p
+end
+
 local HOT_FILES = {
 	"lua/yap/init.lua",
 	"lua/yap/spec.lua",
@@ -439,7 +872,8 @@ local parsed = {}
 for _, rel in ipairs(lua_files) do
 	local abs = ROOT .. "/" .. rel
 	local src = read_file(abs)
-	parsed[rel] = { abs = abs, tokens = lex(src) }
+	local tokens, comments = lex(src)
+	parsed[rel] = { abs = abs, tokens = tokens, comments = comments }
 end
 
 -- Check 3a: every Lua file must parse under the running Lua 5.1/LuaJIT interpreter.
@@ -579,6 +1013,217 @@ else
 	end
 	if not reads_package_loaded then
 		add_diag(AFTER_PLUGIN, 1, "after/plugin/yap.lua must read package.loaded without requiring modules")
+	end
+end
+
+-- Check 6: LuaCATS annotation type references resolve to a defined class/alias or known builtin.
+local defined_types = {}
+local type_refs = {}
+local function flush_type_refs(rel, refs)
+	for _, ref in ipairs(refs) do
+		type_refs[#type_refs + 1] = { rel = rel, line = ref.line, name = ref.name }
+	end
+end
+for _, rel in ipairs(lua_files) do
+	for _, comment in ipairs(parsed[rel].comments or {}) do
+		local text = comment.text:gsub("\r$", "")
+		local body = text:match("^%-%-%-%s*(.*)$")
+		local tag, rest
+		if body then
+			tag, rest = body:match("^@([%w_%-]+)%s*(.*)$")
+		end
+		if tag then
+			local line = comment.line
+			local refs = {}
+			if tag == "class" or tag == "enum" then
+				local pos = skip_ws(rest, 1)
+				if rest:sub(pos, pos) == "(" then
+					local close = rest:find(")", pos, true)
+					if close then
+						pos = skip_ws(rest, close + 1)
+					end
+				end
+				local name, np = parse_name_path(rest, pos)
+				if name then
+					defined_types[name] = true
+					pos = skip_ws(rest, np)
+					if rest:sub(pos, pos) == "<" then
+						local close = rest:find(">", pos, true)
+						if close then
+							for gname in rest:sub(pos + 1, close - 1):gmatch("[%a_][%w_]*") do
+								defined_types[gname] = true
+							end
+							pos = skip_ws(rest, close + 1)
+						end
+					end
+					if tag == "class" and rest:sub(pos, pos) == ":" then
+						pos = pos + 1
+						while pos <= #rest do
+							pos = skip_ws(rest, pos)
+							local p = parse_type(rest, pos, refs, line)
+							if not p then
+								break
+							end
+							pos = skip_ws(rest, p)
+							if rest:sub(pos, pos) ~= "," then
+								break
+							end
+							pos = pos + 1
+						end
+					end
+				else
+					add_diag(rel, line, "could not parse @" .. tag .. " annotation")
+				end
+			elseif tag == "alias" then
+				local pos = skip_ws(rest, 1)
+				local name, np = parse_name_path(rest, pos)
+				if name then
+					defined_types[name] = true
+					pos = skip_ws(rest, np)
+					if rest:sub(pos, pos) == "<" then
+						local close = rest:find(">", pos, true)
+						if close then
+							for gname in rest:sub(pos + 1, close - 1):gmatch("[%a_][%w_]*") do
+								defined_types[gname] = true
+							end
+							pos = skip_ws(rest, close + 1)
+						end
+					end
+					if not parse_type(rest, pos, refs, line) then
+						add_diag(rel, line, "could not parse @alias type")
+					end
+				else
+					add_diag(rel, line, "could not parse @alias annotation")
+				end
+			elseif tag == "generic" then
+				local name = parse_ident(rest, skip_ws(rest, 1))
+				if name then
+					defined_types[name] = true
+				end
+			elseif tag == "field" then
+				local pos = skip_ws(rest, 1)
+				if rest:sub(pos, pos) == "[" then
+					local p = parse_type(rest, pos + 1, refs, line)
+					if p then
+						p = skip_ws(rest, p)
+						if rest:sub(p, p) == "]" then
+							pos = skip_ws(rest, p + 1)
+							if rest:sub(pos, pos) == ":" then
+								pos = skip_ws(rest, pos + 1)
+							end
+						else
+							pos = nil
+						end
+					else
+						pos = nil
+					end
+				else
+					local name, np = parse_ident(rest, pos)
+					if name then
+						pos = skip_ws(rest, np)
+						if rest:sub(pos, pos) == "?" then
+							pos = skip_ws(rest, pos + 1)
+						end
+					else
+						pos = nil
+					end
+				end
+				if pos then
+					if not parse_type(rest, pos, refs, line) then
+						add_diag(rel, line, "could not parse @field type")
+					end
+				else
+					add_diag(rel, line, "could not parse @field annotation")
+				end
+			elseif tag == "param" then
+				local pos = skip_ws(rest, 1)
+				local has_name = false
+				if rest:sub(pos, pos + 2) == "..." then
+					pos = skip_ws(rest, pos + 3)
+					has_name = true
+				else
+					local name, np = parse_ident(rest, pos)
+					if name then
+						pos = skip_ws(rest, np)
+						if rest:sub(pos, pos) == "?" then
+							pos = skip_ws(rest, pos + 1)
+						end
+						has_name = true
+					end
+				end
+				if has_name then
+					if not parse_type(rest, pos, refs, line) then
+						add_diag(rel, line, "could not parse @param type")
+					end
+				else
+					add_diag(rel, line, "could not parse @param annotation")
+				end
+			elseif tag == "return" then
+				if not parse_return_types(rest, skip_ws(rest, 1), refs, line) then
+					add_diag(rel, line, "could not parse @return type")
+				end
+			elseif tag == "type" or tag == "vararg" or tag == "overload" then
+				if not parse_type(rest, skip_ws(rest, 1), refs, line) then
+					add_diag(rel, line, "could not parse @" .. tag .. " type")
+				end
+			end
+			flush_type_refs(rel, refs)
+		end
+	end
+end
+for _, ref in ipairs(type_refs) do
+	if not defined_types[ref.name] and not BUILTIN_TYPES[ref.name] and not PENDING_PROJECT_TYPES[ref.name] then
+		add_diag(
+			ref.rel,
+			ref.line,
+			("unknown LuaCATS type %q (define it with @class/@alias or use a known builtin)"):format(ref.name)
+		)
+	end
+end
+
+-- Check 7: annotation-only modules (including lua/yap/types.lua when present) must stay
+-- free of runtime statements and must not be required anywhere.
+local function module_names_for_rel(rel)
+	if rel:sub(1, 4) ~= "lua/" or rel:sub(-4) ~= ".lua" then
+		return {}
+	end
+	local mod = rel:sub(5, -5):gsub("/", ".")
+	local names = { mod }
+	if mod:sub(-5) == ".init" then
+		names[#names + 1] = mod:sub(1, -6)
+	end
+	return names
+end
+
+local annotation_module_by_name = {}
+local TYPES_MODULE = "lua/yap/types.lua"
+for _, rel in ipairs(lua_files) do
+	local info = parsed[rel]
+	local is_types_module = rel == TYPES_MODULE
+	local has_annotation = false
+	for _, comment in ipairs(info.comments or {}) do
+		if comment.text:sub(1, 3) == "---" then
+			has_annotation = true
+			break
+		end
+	end
+	if is_types_module and #info.tokens > 0 then
+		local first = info.tokens[1]
+		add_diag(rel, first.line, "lua/yap/types.lua must be annotation-only (found runtime code)")
+	end
+	if is_types_module or (rel:sub(1, 4) == "lua/" and #info.tokens == 0 and has_annotation) then
+		for _, mod in ipairs(module_names_for_rel(rel)) do
+			annotation_module_by_name[mod] = rel
+		end
+	end
+end
+for _, rel in ipairs(lua_files) do
+	for _, call in ipairs(scan_requires(parsed[rel].tokens)) do
+		local target = call.target
+		local owner = target and annotation_module_by_name[target]
+		if owner then
+			add_diag(rel, call.line, ("annotation-only module %q (%s) must not be required at runtime"):format(target, owner))
+		end
 	end
 end
 
