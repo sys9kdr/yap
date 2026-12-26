@@ -1277,6 +1277,38 @@ test("startup: key trigger replays the key through the active mapping", function
 	)
 end)
 
+test("startup: requiring a lazy plugin's Lua module loads it automatically", function()
+	local dir = new_dir("auto-require")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.auto_require_loaded = (vim.g.auto_require_loaded or 0) + 1\n")
+	write(vim.fs.joinpath(dir, "lua/autoreqmod/init.lua"), "return { value = 'root' }\n")
+	write(vim.fs.joinpath(dir, "lua/autoreqmod/sub.lua"), "return { value = 'sub' }\n")
+	local blocked = new_dir("auto-require-blocked")
+	write(vim.fs.joinpath(blocked, "plugin/plugin.lua"), "vim.g.auto_require_blocked_loaded = true\n")
+	write(vim.fs.joinpath(blocked, "lua/blockedmod.lua"), "return { value = 'blocked' }\n")
+	run_child(
+		"auto-require",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'auto-require', lazy = true, config = function() vim.g.auto_require_config = (vim.g.auto_require_config or 0) + 1 end },"):format(
+				dir
+			),
+			("  { dir = %q, name = 'auto-require-blocked', lazy = true, module = false },"):format(blocked),
+			"})",
+		}, "\n"),
+		table.concat({
+			"local sub = require('autoreqmod.sub')",
+			"assert(sub.value == 'sub', 'submodule value ' .. tostring(sub.value))",
+			"assert(vim.g.auto_require_loaded == 1, 'plugin count ' .. tostring(vim.g.auto_require_loaded))",
+			"assert(vim.g.auto_require_config == 1, 'config count ' .. tostring(vim.g.auto_require_config))",
+			"local root = require('autoreqmod')",
+			"assert(root.value == 'root', 'root value ' .. tostring(root.value))",
+			"assert(vim.g.auto_require_loaded == 1, 'plugin reloaded ' .. tostring(vim.g.auto_require_loaded))",
+			"assert(not pcall(require, 'blockedmod'), 'module=false plugin was auto-loaded')",
+			"assert(vim.g.auto_require_blocked_loaded == nil, 'module=false plugin files were sourced')",
+		}, "\n")
+	)
+end)
+
 test("startup: key triggers detach when another path loads the plugin", function()
 	local dir = new_dir("keys-detach")
 	write(

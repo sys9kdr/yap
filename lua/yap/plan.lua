@@ -54,19 +54,27 @@ local submodule_triggers = {}
 ---@type (fun())?
 local startup_hooks_runner
 
+-- Latest plan's lazy-module lookup for unloaded plugins (lazy.nvim auto-require parity). Replaced on every plan build.
+---@type (fun(modname: string): fun()?)|nil
+local auto_module_loader
+
 -- Appended to package.loaders, so it runs only after every other loader missed: requires that resolve stay untouched.
 local function submodule_searcher(modname)
 	local prefix = modname
 	while true do
 		prefix = prefix:match("^(.+)%.[^.]+$")
 		if not prefix then
-			return nil
+			break
 		end
 		local trigger = submodule_triggers[prefix]
 		if trigger then
 			return trigger
 		end
 	end
+	if auto_module_loader then
+		return auto_module_loader(modname)
+	end
+	return nil
 end
 
 -- { { mode, lhs, desc, buf? } }. Module-level for the same reason; desc-guarded deletion lets a plugin map
@@ -1054,6 +1062,47 @@ local function build_plan(compiled, opts)
 		end
 		return mod
 	end
+	-- Lazy plugin modules are discoverable without an explicit `module` field, like lazy.nvim. The candidate list is
+	-- built lazily on the first missed require so an ordinary startup pays nothing for this search.
+	local auto_candidates
+	auto_module_loader = function(modname)
+		if type(modname) ~= "string" or modname == "" then
+			return nil
+		end
+		if not auto_candidates then
+			auto_candidates = {}
+			for id, entry in pairs(registry) do
+				if entry.module ~= false and enabled_ok[id] and cond_ok[id] then
+					auto_candidates[#auto_candidates + 1] = id
+				end
+			end
+			table.sort(auto_candidates)
+		end
+		local rel = modname:gsub("%.", "/")
+		for _, id in ipairs(auto_candidates) do
+			local r = loader.by_id[id]
+			if not (r and r.processed) then
+				local entry = registry[id]
+				local dir = find_plugin_dir(entry)
+				if dir then
+					local lua = dir .. "/lua/" .. rel
+					if uv.fs_stat(lua .. ".lua") or uv.fs_stat(lua .. "/init.lua") then
+						return function()
+							-- require holds an in-flight sentinel in package.loaded while this runs; clear it so a config
+							-- that requires the same module (or load_with_deps' own requires) sees the real file.
+							package.loaded[modname] = nil
+							load_with_deps(id)
+							local mod = original_require(modname)
+							partial_hooks(id)
+							return mod
+						end
+					end
+				end
+			end
+		end
+		return nil
+	end
+
 	-- Captured so a stale plan's trigger cannot consume an entry of the plan that replaced it.
 	local triggers = {}
 	submodule_triggers = triggers
@@ -1075,7 +1124,7 @@ local function build_plan(compiled, opts)
 			return require_through(name, ids)
 		end
 	end
-	if next(triggers) and not vim.list_contains(package.loaders, submodule_searcher) then
+	if (next(triggers) or auto_module_loader) and not vim.list_contains(package.loaders, submodule_searcher) then
 		table.insert(package.loaders, submodule_searcher)
 	end
 

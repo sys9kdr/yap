@@ -206,6 +206,7 @@ The first positional value is the repository identifier. A bare `author/repo` be
 | `dependencies` | Plugin ids, activated before the dependent |
 | `after` | Additional load ordering dependencies |
 | `event`, `cmd`, `ft`, `keys` | Lazy triggers |
+| `module` | Explicit Lua module trigger(s); `false` disables automatic `require()` loading |
 | `init` | Runs synchronously inside `setup()`, before anything loads |
 | `opts` | Passed to `require(main).setup(opts)` unless `config` is given |
 | `config` | `function`, or `true` for the default `setup(opts)` |
@@ -257,6 +258,10 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
   `after/plugin/` -> `config` order. Disabling `loadplugins` after `setup()` disables Neovim's
   native sourcing entirely; the VimEnter finalizer still runs `config` once, without those
   files ever being sourced.
+- Requiring a Lua module provided by an unloaded plugin (`lua/<module>.lua` or
+  `lua/<module>/init.lua`) loads that plugin automatically, like lazy.nvim. Set `module = false`
+  to opt out, or declare `module` explicitly for a module name that does not match the checkout
+  layout.
 - Lazy triggers activate dependencies first, then `:packadd` the plugin, then handle that
   plugin's `after/plugin` scripts. Once a plugin loads (by any path), its key triggers and
   command stubs are removed before its files are sourced, so they cannot shadow mappings or
