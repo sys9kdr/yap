@@ -2000,8 +2000,10 @@ local function compile(specs, opts)
 					cached_name_reason[spec] = name_reason
 				end
 			end
-			if base then
-				-- Malformed source fields are reported by validate_spec below; do not crash resolving them here.
+			-- Only an explicit name can differ from the source-derived name, so only those specs need the resolved-source
+			-- index for dependency lookup. Other specs resolve their source in the main loop after validation, avoiding
+			-- a duplicate path/control scan during the pre-pass.
+			if base and spec.name ~= nil then
 				local src_str = type(raw_src) == "string" and raw_src or nil
 				local url_str = type(spec.url) == "string" and spec.url or nil
 				local dir_str = type(spec.dir) == "string" and spec.dir or nil
