@@ -455,3 +455,40 @@ A/B — interleaved fresh-process runs of the real bench config (`vim.loader` wa
 Phase attribution (`prof-setup-phases.lua`, interleaved n=21, medians): `run_plan`
 370.1µs → 343.9µs (**-26.2µs, -7.1%**); compile was unchanged within noise. The
 hook/eager ordering semantics and existing startup tests are unchanged.
+
+## Measured wins: batched local rtp, active colorscheme check, memoized runtime-load chains (2026-12-26)
+
+Three confirmed hot paths in `lua/yap/plan.lua`:
+
+- Deferred eager local dirs are now prepended to 'runtimepath' in one batched read/write
+  instead of one `prepend_plugin_rtp` per directory (each re-reading, scanning and copying
+  the whole option string). The batch keeps the exact reverse activation order,
+  main-before-`after/` order and existing-entry deduplication/trailing-comma behavior. A
+  differential check over nine rtp shapes (normal, `after/`, trailing comma, duplicate
+  entries, existing entries in the middle, reversed pair, empty rtp, duplicate dirs, empty
+  comma entries) produced byte-identical final 'runtimepath' against baseline `d4c5014`.
+- `ColorSchemePre` no longer calls `getcompletion("", "color")` on every invocation; it
+  checks active 'runtimepath' entries for `colors/<name>.{vim,lua}` directly (~20µs vs
+  ~400µs), preserving direct-name semantics and falling through to the lazy plugin scan
+  (whose directory probe now checks the color file before the install-directory stat).
+  Nested names still take the old lazy-scan path.
+- `needs_runtime_load` memoizes its per-id answer for a plan run (compile rejects
+  dependency cycles), removing repeated dependency-chain walks for eager entries.
+
+A/B — fresh-process probe runs against baseline `d4c5014` and the optimized tree (isolated
+XDG, `vim.loader` warm, after warmup; 25/200 in-process samples per run):
+
+| probe | baseline (med / min) | optimized (med / min) | delta |
+|---|---|---|---|
+| 300 local dirs, no `after/`, whole plan run (n=25) | 32.58ms / 31.68ms | 1.23ms / 1.07ms | **-96.2%** |
+| 300 local dirs, all with `after/`, whole plan run (n=25) | 114.46ms / 113.12ms | 1.34ms / 1.22ms | **-98.8%** |
+| `ColorSchemePre` callback for active `habamax` (n=200) | 468.2µs / 435.9µs | 29.0µs / 26.9µs | **-93.8%** |
+| `needs_runtime_load` chain, 300 eager start packages (n=25) | 1.93ms / 1.59ms | 0.24ms / 0.16ms | **-87.7%** |
+
+The batched rtp delta is dominated by the old O(N²) option copies; the remaining ~1.2ms of
+the 300-local plan run is per-plugin pending-record/load bookkeeping, not rtp work. Full
+real-config startup A/B (`ab-startup2.zsh`, 31 interleaved fresh-process rounds,
+`vim.loader` warm, `NVIM STARTED`) measured 9.49ms → 9.43ms median (-0.06ms) and
+9.38ms → 9.34ms median (-0.03ms) in two batches: inside this host's noise floor, so no
+full-startup win is claimed for the common 21-spec config. The wins are on the targeted
+paths (many local specs, colorscheme selection, deep dependency chains).

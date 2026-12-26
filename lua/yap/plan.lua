@@ -3,7 +3,7 @@ local uv = vim.uv
 
 --- Prepend `path` to 'runtimepath' without materializing the option through `vim.opt.rtp` when it is not present yet
 --- (the startup case); a cold `vim.opt` get/prepend costs tens of microseconds. If already present, fall back to
---- `vim.opt.rtp:prepend` to keep its move-to-front behavior.
+--- `vim.opt.rtp:prepend` so the option's own duplicate handling is preserved.
 ---@param path string
 local function prepend_rtp(path)
 	local rtp = vim.o.runtimepath
@@ -30,8 +30,9 @@ local function prepend_rtp(path)
 end
 
 --- Add a package directory and its existing `after/` sibling to 'runtimepath' in native `:packadd` order (main
---- directory first, then `after/`). `prepend_rtp` moves an existing entry to the front, so calling it for `after/`
---- first and the main directory second also repairs a reversed pair left by older yap.
+--- directory first, then `after/`). `prepend_rtp` deduplicates entries already on 'runtimepath', so calling it for
+--- `after/` first and the main directory second also repairs a reversed pair left by older yap when the entries are
+--- new.
 ---@param dir string
 local function prepend_plugin_rtp(dir)
 	local after_dir = dir .. "/after"
@@ -39,6 +40,55 @@ local function prepend_plugin_rtp(dir)
 		prepend_rtp(after_dir)
 	end
 	prepend_rtp(dir)
+end
+
+--- Batch form of `prepend_plugin_rtp` for deferred eager local dirs. Applies the same reverse activation order,
+--- dir-before-`after/` order and existing-entry deduplication as calling `prepend_plugin_rtp` per directory, but
+--- reads and writes 'runtimepath' once instead of rescanning and copying it for every directory. `dirs` is in
+--- activation order, so the resulting prefix is too (dependencies before dependents, higher priority first).
+---@param dirs string[]
+local function prepend_plugin_rtp_batch(dirs)
+	local n = #dirs
+	if n == 0 then
+		return
+	end
+	local rtp = vim.o.runtimepath
+	local present = {}
+	if rtp ~= "" then
+		local pos = 1
+		local len = #rtp
+		while pos <= len do
+			local comma = rtp:find(",", pos, true)
+			local stop = comma and comma - 1 or len
+			present[rtp:sub(pos, stop)] = true
+			if not comma then
+				break
+			end
+			pos = comma + 1
+		end
+	end
+	local added = {}
+	for i = n, 1, -1 do
+		local dir = dirs[i]
+		local after_dir = dir .. "/after"
+		if not present[after_dir] and uv.fs_stat(after_dir) then
+			present[after_dir] = true
+			added[#added + 1] = after_dir
+		end
+		if not present[dir] then
+			present[dir] = true
+			added[#added + 1] = dir
+		end
+	end
+	if #added == 0 then
+		return
+	end
+	local parts = {}
+	for i = #added, 1, -1 do
+		parts[#parts + 1] = added[i]
+	end
+	local prefix = table.concat(parts, ",")
+	vim.o.runtimepath = rtp == "" and prefix or (prefix .. "," .. rtp)
 end
 
 -- Module-level so a rebuilt plan clears the previous plan's preload entries instead of stacking stale trigger closures.
@@ -126,6 +176,37 @@ local function in_rtp(path)
 		if paths[i] == path then
 			return true
 		end
+	end
+	return false
+end
+
+--- True when an active 'runtimepath' entry provides `name` as `colors/<name>.{vim,lua}`. Equivalent to the
+--- direct-name part of `getcompletion("", "color")` (which scans the same runtime dirs and returns basenames only)
+--- without the Vimscript completion machinery: ~20us vs ~400us per ColorSchemePre invocation.
+---@param name string
+---@return boolean
+local function active_color_exists(name)
+	local rtp = vim.o.runtimepath
+	if rtp == "" then
+		return false
+	end
+	local suffix = "/colors/" .. name
+	local pos = 1
+	local len = #rtp
+	while pos <= len do
+		local comma = rtp:find(",", pos, true)
+		local stop = comma and comma - 1 or len
+		local dir = stop >= pos and rtp:sub(pos, stop) or ""
+		if dir == "" then
+			dir = "."
+		end
+		if uv.fs_stat(dir .. suffix .. ".vim") or uv.fs_stat(dir .. suffix .. ".lua") then
+			return true
+		end
+		if not comma then
+			break
+		end
+		pos = comma + 1
 	end
 	return false
 end
@@ -552,6 +633,47 @@ local function build_plan(compiled, opts)
 			local path = pack_dir .. "/" .. kind .. "/" .. entry.pkg
 			if uv.fs_stat(path) then
 				return path
+			end
+		end
+		return nil
+	end
+
+	-- Colorscheme lookup needs the same directory choice as `find_plugin_dir`, but only when that directory actually
+	-- contains the requested color file. Probing the color file first avoids the separate directory stat on a hit
+	-- and avoids probing both file extensions after a missing install is already known.
+	---@param entry YapEntry
+	---@param suffix string
+	---@return string?
+	local function find_color_dir(entry, suffix)
+		local function has_color(dir)
+			return uv.fs_stat(dir .. suffix .. ".lua") or uv.fs_stat(dir .. suffix .. ".vim")
+		end
+		if entry.dir then
+			return has_color(entry.dir) and entry.dir or nil
+		end
+		if entry.install_dir then
+			if has_color(entry.install_dir) then
+				return entry.install_dir
+			end
+			if uv.fs_stat(entry.install_dir) or not entry.pkg then
+				return nil
+			end
+			local other = entry.pack_kind == "start" and "opt" or "start"
+			local path = pack_dir .. "/" .. other .. "/" .. entry.pkg
+			return has_color(path) and path or nil
+		end
+		if not entry.pkg then
+			return nil
+		end
+		for _, kind in ipairs({ "start", "opt" }) do
+			local path = pack_dir .. "/" .. kind .. "/" .. entry.pkg
+			if has_color(path) then
+				return path
+			end
+			-- Preserve find_plugin_dir's first-existing-kind choice: a color in the other kind must not win when
+			-- this kind exists but lacks it.
+			if uv.fs_stat(path) then
+				return nil
 			end
 		end
 		return nil
@@ -1197,7 +1319,9 @@ local function build_plan(compiled, opts)
 				if type(name) ~= "string" or name == "" then
 					return
 				end
-				if vim.tbl_contains(vim.fn.getcompletion("", "color"), name) then
+				-- getcompletion("", "color") lists direct files only (no slash in the returned name); keep nested
+				-- names on the lazy-scan path so their behavior is unchanged.
+				if not name:find("/", 1, true) and not name:find("\\", 1, true) and active_color_exists(name) then
 					return
 				end
 				local best_id, best_dir
@@ -1206,12 +1330,8 @@ local function build_plan(compiled, opts)
 					if enabled_ok[id] and cond_ok[id] then
 						local r = loader.by_id[id]
 						if not (r and r.processed) then
-							local dir = find_plugin_dir(entry)
-							if
-								dir
-								and (uv.fs_stat(dir .. suffix .. ".lua") or uv.fs_stat(dir .. suffix .. ".vim"))
-								and (best_id == nil or id < best_id)
-							then
+							local dir = find_color_dir(entry, suffix)
+							if dir and (best_id == nil or id < best_id) then
 								best_id, best_dir = id, dir
 							end
 						end
@@ -1648,34 +1768,48 @@ local function build_plan(compiled, opts)
 			return native_start_ready
 		end
 
+		-- Per-id result cache: compile rejects dependency cycles, so an entry's answer (including its whole `after`
+		-- subtree) is stable for this plan run; without it every eager entry re-walked shared chains (O(N²)).
+		local runtime_load_cache = {}
 		local function needs_runtime_load(entry, seen)
-			if entry.dir or entry.pack_kind ~= "start" then
-				return true
+			local id = entry.id
+			local cached = id and runtime_load_cache[id]
+			if cached ~= nil then
+				return cached
 			end
+			local result
 			-- Hooks/measurement callbacks force a runtime load regardless of the native scan result, so answer before
 			-- scanning pack_dir/start (the common eager start plugin has config = true from opts/config).
-			if entry.config ~= nil or entry.module ~= nil or on_load ~= nil then
-				return true
-			end
-			local ready = native_start_set()
-			if not ready or not ready[entry.pkg] then
-				return true
-			end
-			local after = entry.after
-			if after and after[1] then
-				seen = seen or {}
-				if seen[entry.id] then
-					return false
-				end
-				seen[entry.id] = true
-				for i = 1, #after do
-					local dep = registry[after[i]]
-					if dep and enabled_ok[dep.id] and cond_ok[dep.id] and needs_runtime_load(dep, seen) then
-						return true
+			if entry.dir or entry.pack_kind ~= "start" or entry.config ~= nil or entry.module ~= nil or on_load ~= nil then
+				result = true
+			else
+				local ready = native_start_set()
+				if not ready or not ready[entry.pkg] then
+					result = true
+				else
+					result = false
+					local after = entry.after
+					if after and after[1] then
+						seen = seen or {}
+						if seen[id] then
+							-- Cycle guard: compile rejects cycles; never memoize a traversal-dependent false.
+							return false
+						end
+						seen[id] = true
+						for i = 1, #after do
+							local dep = registry[after[i]]
+							if dep and enabled_ok[dep.id] and cond_ok[dep.id] and needs_runtime_load(dep, seen) then
+								result = true
+								break
+							end
+						end
 					end
 				end
 			end
-			return false
+			if id then
+				runtime_load_cache[id] = result
+			end
+			return result
 		end
 
 		local eager = {}
@@ -1714,10 +1848,8 @@ local function build_plan(compiled, opts)
 			end
 		end
 		if deferred_local_rtp then
-			for i = #deferred_local_rtp, 1, -1 do
-				prepend_plugin_rtp(deferred_local_rtp[i])
-			end
 			if #deferred_local_rtp > 0 then
+				prepend_plugin_rtp_batch(deferred_local_rtp)
 				rtp_index = nil
 			end
 			deferred_local_rtp = nil

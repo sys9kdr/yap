@@ -949,6 +949,84 @@ test("startup: lazy local plugin activation adds its after/ directory to runtime
 	)
 end)
 
+test("startup: deferred local dirs keep priority, dependency and after/ runtimepath order", function()
+	local function batch_dir(label, order)
+		local dir = new_dir(label)
+		write(
+			vim.fs.joinpath(dir, "plugin/plugin.lua"),
+			("vim.g.batch_order = (vim.g.batch_order or '') .. %q\n"):format(order)
+		)
+		return dir
+	end
+	local dep = batch_dir("batch-dep", "D")
+	local parent = batch_dir("batch-parent", "P")
+	local high = batch_dir("batch-high", "H")
+	local mid = batch_dir("batch-mid", "M")
+	local low = batch_dir("batch-low", "L")
+	for _, dir in ipairs({ dep, parent, high }) do
+		vim.fn.mkdir(vim.fs.joinpath(dir, "after"), "p")
+	end
+	local expected_prefix = table.concat({
+		dep,
+		dep .. "/after",
+		parent,
+		parent .. "/after",
+		high,
+		high .. "/after",
+		mid,
+		low,
+	}, ",")
+	run_child(
+		"local-batch-order",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'batch-low', priority = 10 },"):format(low),
+			("  { dir = %q, name = 'batch-mid', priority = 30 },"):format(mid),
+			("  { dir = %q, name = 'batch-high', priority = 50 },"):format(high),
+			("  { dir = %q, name = 'batch-parent', priority = 70, dependencies = { { dir = %q, name = 'batch-dep' } } },"):format(
+				parent,
+				dep
+			),
+			"})",
+			"vim.g.rtp_after_setup = vim.o.runtimepath",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.batch_order == 'DPHML', 'source order ' .. tostring(vim.g.batch_order))",
+			("local expected = %q"):format(expected_prefix),
+			"assert(",
+			"  vim.g.rtp_after_setup:sub(1, #expected) == expected,",
+			"  'rtp prefix ' .. vim.g.rtp_after_setup",
+			")",
+		}, "\n")
+	)
+end)
+
+test("startup: deferred local rtp batching keeps existing entries and trailing commas", function()
+	local existing = new_dir("batch-existing")
+	local added = new_dir("batch-added")
+	vim.fn.mkdir(vim.fs.joinpath(added, "after"), "p")
+	run_child(
+		"local-batch-rtp-existing",
+		table.concat({
+			("vim.opt.rtp:append(%q)"):format(ROOT .. "/after"),
+			("vim.o.runtimepath = %q .. ',' .. vim.o.runtimepath .. ','"):format(existing),
+			"local before_rtp = vim.o.runtimepath",
+			("yap.setup({ { dir = %q, name = 'batch-existing', priority = 100 }, { dir = %q, name = 'batch-added' } })"):format(
+				existing,
+				added
+			),
+			"vim.g.rtp_before_setup = before_rtp",
+			"vim.g.rtp_after_setup = vim.o.runtimepath",
+		}, "\n"),
+		table.concat({
+			("local prefix = %q"):format(added .. "," .. added .. "/after"),
+			"local expected = prefix .. ',' .. vim.g.rtp_before_setup",
+			"assert(vim.g.rtp_after_setup == expected, 'rtp ' .. vim.g.rtp_after_setup)",
+			"assert(vim.g.rtp_after_setup:sub(-1) == ',', 'trailing comma lost')",
+		}, "\n")
+	)
+end)
+
 test("startup: init receives opts, main, pkg and identity from the spec", function()
 	local dir = new_dir("init-view")
 	local dep = new_dir("init-view-dep")
@@ -1584,6 +1662,49 @@ test("startup: selecting a lazy plugin's colorscheme loads the plugin", function
 			"assert(vim.g.auto_colorscheme_loaded == 1, 'plugin count ' .. tostring(vim.g.auto_colorscheme_loaded))",
 			"assert(vim.g.auto_colorscheme_config == 1, 'config count ' .. tostring(vim.g.auto_colorscheme_config))",
 			"assert(vim.g.auto_colorscheme_file == 1, 'colorscheme count ' .. tostring(vim.g.auto_colorscheme_file))",
+		}, "\n")
+	)
+end)
+
+test("startup: active runtimepath colorscheme wins over a lazy plugin with the same name", function()
+	local active = new_dir("active-colorscheme")
+	local lazy = new_dir("lazy-colorscheme")
+	write(vim.fs.joinpath(active, "colors/sharedcolor.vim"), "let g:shared_color = 'active'\n")
+	write(vim.fs.joinpath(lazy, "colors/sharedcolor.lua"), "vim.g.shared_color = 'lazy'\n")
+	write(vim.fs.joinpath(lazy, "plugin/plugin.lua"), "vim.g.shared_color_lazy_loaded = true\n")
+	run_child(
+		"active-colorscheme",
+		table.concat({
+			("vim.opt.rtp:prepend(%q)"):format(active),
+			"yap.setup({",
+			("  { dir = %q, name = 'lazy-colorscheme', lazy = true },"):format(lazy),
+			"})",
+			"local color_ok, color_err = pcall(vim.cmd, 'colorscheme sharedcolor')",
+			"assert(color_ok, tostring(color_err))",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.shared_color == 'active', 'colorscheme ' .. tostring(vim.g.shared_color))",
+			"assert(vim.g.shared_color_lazy_loaded == nil, 'lazy plugin loaded despite active colorscheme')",
+		}, "\n")
+	)
+end)
+
+test("startup: lazy vim colorscheme loads its plugin", function()
+	local dir = new_dir("lazy-vim-colorscheme")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.vim_color_loaded = (vim.g.vim_color_loaded or 0) + 1\n")
+	write(vim.fs.joinpath(dir, "colors/vimcolor.vim"), "let g:vim_color_file = get(g:, 'vim_color_file', 0) + 1\n")
+	run_child(
+		"lazy-vim-colorscheme",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'lazy-vim-colorscheme', lazy = true },"):format(dir),
+			"})",
+			"local color_ok, color_err = pcall(vim.cmd, 'colorscheme vimcolor')",
+			"assert(color_ok, tostring(color_err))",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.vim_color_loaded == 1, 'plugin count ' .. tostring(vim.g.vim_color_loaded))",
+			"assert(vim.g.vim_color_file == 1, 'colorscheme count ' .. tostring(vim.g.vim_color_file))",
 		}, "\n")
 	)
 end)
