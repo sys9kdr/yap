@@ -236,6 +236,36 @@ test("compile: identity, package kind and routes", function()
 	assert(vim.tbl_count(compiled.registry) == 5, "registry holds every spec")
 end)
 
+test("compile: precomputes module arrays and local native-runtime flags", function()
+	local compiled = yap.compile({
+		{ "author/modstr", name = "modstr", module = "modstr.mod" },
+		{ "author/modtable", name = "modtable", module = { "modtable", "modtable.sub" } },
+		{ "author/modfalse", name = "modfalse", module = false },
+		{ "author/modnil", name = "modnil" },
+		{ dir = "/tmp/yap-plain-local", name = "plainlocal" },
+		{ dir = "/tmp/yap,comma-local", name = "commalocal" },
+		{ dir = "/tmp/yap-$special[]{}", name = "speciallocal" },
+	})
+	local modstr = compiled.registry.modstr
+	assert(modstr.module == "modstr.mod", "public module string changed")
+	assert(vim.deep_equal(modstr.modules, { "modstr.mod" }), "string module not normalized")
+	local modtable = compiled.registry.modtable
+	assert(modtable.module[1] == "modtable" and modtable.module[2] == "modtable.sub", "public module table changed")
+	assert(
+		vim.deep_equal(modtable.modules, { "modtable", "modtable.sub" }),
+		"table module not normalized: " .. vim.inspect(modtable.modules)
+	)
+	assert(compiled.registry.modfalse.module == false and compiled.registry.modfalse.modules == nil, "module=false")
+	assert(compiled.registry.modnil.module == nil and compiled.registry.modnil.modules == nil, "module=nil")
+	assert(vim.tbl_contains(compiled.routes.modules["modstr.mod"], "modstr"), "string module route missing")
+	assert(vim.tbl_contains(compiled.routes.modules.modtable, "modtable"), "table module route missing")
+	assert(vim.tbl_contains(compiled.routes.modules["modtable.sub"], "modtable"), "submodule route missing")
+	assert(compiled.routes.modules[""] == nil, "false/nil module registered a route")
+	assert(compiled.registry.plainlocal.local_native_runtime_ok == true, "plain local dir flagged special")
+	assert(compiled.registry.commalocal.local_native_runtime_ok == true, "comma local dir should stay native-ok")
+	assert(compiled.registry.speciallocal.local_native_runtime_ok == false, "special local dir not flagged")
+end)
+
 test("compile: empty trigger fields still make a plugin lazy unless lazy is false", function()
 	local compiled = yap.compile({
 		{ "author/empty-ft", ft = {} },
@@ -3176,6 +3206,55 @@ test("startup: explicit module trigger loads root and submodule", function()
 	)
 end)
 
+test("startup: direct build_plan guards unknown/disabled/cond ids and falls back for entry.module", function()
+	local mod_dir = new_dir("direct-plan-mod")
+	write(
+		vim.fs.joinpath(mod_dir, "plugin/plugin.lua"),
+		"vim.g.direct_plan_mod_plugin = (vim.g.direct_plan_mod_plugin or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(mod_dir, "lua/directplanmod.lua"), "return { value = 'direct' }\n")
+	local disabled_dir = new_dir("direct-plan-disabled")
+	write(vim.fs.joinpath(disabled_dir, "plugin/plugin.lua"), "vim.g.direct_plan_disabled = true\n")
+	local cond_dir = new_dir("direct-plan-cond")
+	write(vim.fs.joinpath(cond_dir, "plugin/plugin.lua"), "vim.g.direct_plan_cond = true\n")
+	local pack_dir = vim.fs.joinpath(new_dir("pack-direct-plan"), "pack", "yap")
+	run_child(
+		"direct-plan",
+		table.concat({
+			"local spec_lib = require('yap.spec')",
+			"local plan_lib = require('yap.plan')",
+			("local compiled = spec_lib.compile({ { dir = %q, name = 'direct-mod', lazy = true, module = 'directplanmod' }, { dir = %q, name = 'direct-disabled', event = 'User DirectDisabled', enabled = false }, { dir = %q, name = 'direct-cond', event = 'User DirectCond', cond = false } })"):format(
+				mod_dir,
+				disabled_dir,
+				cond_dir
+			),
+			"-- Simulate direct build_plan callers whose entries lack the precomputed metadata.",
+			"for _, entry in pairs(compiled.registry) do",
+			"  entry.modules = nil",
+			"  entry.local_native_runtime_ok = nil",
+			"end",
+			"table.insert(compiled.routes.events.User, { pattern = 'DirectUnknown', ids = { 'direct-disabled', 'direct-cond', 'direct-unknown' } })",
+			("local enabled_ok, cond_ok = plan_lib.resolve_verdicts(compiled.registry, %q)"):format(pack_dir),
+			"enabled_ok['direct-unknown'] = true",
+			"cond_ok['direct-unknown'] = true",
+			("local plan = plan_lib.build_plan(compiled, { pack_dir = %q, enabled_ok = enabled_ok, cond_ok = cond_ok })"):format(
+				pack_dir
+			),
+			"plan()",
+		}, "\n"),
+		table.concat({
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'DirectUnknown' })",
+			"assert(vim.g.direct_plan_disabled == nil and vim.g.direct_plan_cond == nil, 'disabled/cond/unknown route loaded')",
+			"local mod = require('directplanmod')",
+			"assert(mod.value == 'direct', 'module fallback value: ' .. tostring(mod and mod.value))",
+			"assert(vim.g.direct_plan_mod_plugin == 1, 'fallback module load did not source plugin: ' .. tostring(vim.g.direct_plan_mod_plugin))",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'DirectDisabled' })",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'DirectCond' })",
+			"assert(vim.g.direct_plan_disabled == nil and vim.g.direct_plan_cond == nil, 'disabled/cond event loaded')",
+		}, "\n")
+	)
+end)
+
 test("startup: static nop and false key entries do not load the plugin", function()
 	local dir = new_dir("keys-static")
 	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.keys_static_loaded = (vim.g.keys_static_loaded or 0) + 1\n")
@@ -3350,6 +3429,52 @@ test("startup: failed setup/reload rolls back triggers, preloads, loader state a
 			"assert(vim.o.packpath == packpath_before_compile, 'compile failure changed packpath')",
 			"assert(vim.o.runtimepath == rtp_before_compile, 'compile failure changed runtimepath')",
 			"assert(yap.get_compiled() == old_compiled, 'compile failure replaced last plan')",
+		}, "\n")
+	)
+end)
+
+test("startup: failed setup restores pre-existing callback, empty, <Nop> and buffer keymaps", function()
+	local dir = new_dir("rollback-user-maps")
+	local pack = vim.fs.joinpath(new_dir("pack-rollback-user-maps"), "pack", "yap")
+	run_child(
+		"rollback-user-maps",
+		"",
+		table.concat({
+			"local buf = vim.api.nvim_get_current_buf()",
+			"vim.keymap.set('n', '<F5>', function() vim.g.user_cb = (vim.g.user_cb or 0) + 1 end, { desc = 'user cb', silent = true })",
+			"vim.api.nvim_set_keymap('n', '<F6>', '', { noremap = true, silent = true, desc = 'user empty' })",
+			"vim.api.nvim_set_keymap('n', '<F7>', '<Nop>', { noremap = true, desc = 'user nop' })",
+			"vim.keymap.set('n', '<F8>', function() vim.g.user_buf_cb = true end, { buffer = buf, desc = 'user buf cb' })",
+			"local before5 = vim.fn.maparg('<F5>', 'n', false, true)",
+			"local before6 = vim.fn.maparg('<F6>', 'n', false, true)",
+			"local before7 = vim.fn.maparg('<F7>', 'n', false, true)",
+			"local before8",
+			"for _, km in ipairs(vim.api.nvim_buf_get_keymap(buf, 'n')) do",
+			"  if km.lhs == '<F8>' then before8 = km end",
+			"end",
+			"assert(before5.callback and before6.rhs == '' and before7.rhs == '<Nop>' and before8 and before8.callback, 'fixture maps missing')",
+			("local ok, err = pcall(yap.setup, { { dir = %q, name = 'rollback-user-maps', keys = { '<F5>', '<F6>', '<F7>', '<F8>', { '<F9>', mode = 'z' } } } }, { pack_dir = %q })"):format(
+				dir,
+				pack
+			),
+			"assert(not ok, 'invalid key mode accepted')",
+			"assert(tostring(err):find('Invalid mode', 1, true) or tostring(err):find('load plan', 1, true), tostring(err))",
+			"assert(yap.get_compiled() == nil, 'failed initial setup installed last plan')",
+			"local after5 = vim.fn.maparg('<F5>', 'n', false, true)",
+			"local after6 = vim.fn.maparg('<F6>', 'n', false, true)",
+			"local after7 = vim.fn.maparg('<F7>', 'n', false, true)",
+			"assert(after5.callback == before5.callback and after5.desc == 'user cb' and after5.silent == 1, 'callback map not restored: ' .. vim.inspect(after5))",
+			"assert(after6.rhs == '' and after6.desc == 'user empty' and after6.silent == 1, 'empty rhs map not restored: ' .. vim.inspect(after6))",
+			"assert(after7.rhs == '<Nop>' and after7.desc == 'user nop', '<Nop> map not restored: ' .. vim.inspect(after7))",
+			"local after8",
+			"for _, km in ipairs(vim.api.nvim_buf_get_keymap(buf, 'n')) do",
+			"  if km.lhs == '<F8>' then after8 = km end",
+			"end",
+			"assert(after8 and after8.callback == before8.callback and after8.desc == 'user buf cb', 'buffer map not restored: ' .. vim.inspect(after8))",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F5>', true, true, true), 'x', false)",
+			"assert(vim.g.user_cb == 1, 'restored callback map did not run: ' .. tostring(vim.g.user_cb))",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F8>', true, true, true), 'x', false)",
+			"assert(vim.g.user_buf_cb == true, 'restored buffer callback map did not run')",
 		}, "\n")
 	)
 end)
@@ -5640,6 +5765,11 @@ test("setup: relative pack_dir is anchored and special-character pack_dir is esc
 			"relative pack_dir: " .. tostring(compiled.registry.demo.install_dir)
 		)
 		assert(
+			compiled.registry.demo.managed_native_start_ok == true
+				and compiled.registry.demo.managed_start_native_plugin_ok == true,
+			"plain managed install path flags wrong"
+		)
+		assert(
 			vim.o.packpath:find(vim.fs.joinpath(base, "relative"), 1, true),
 			"relative site not absolute in packpath: " .. vim.o.packpath
 		)
@@ -5673,6 +5803,10 @@ test("setup: relative pack_dir is anchored and special-character pack_dir is esc
 			"vim.g.special_pack_packpath_2 = vim.o.packpath",
 		}, "\n"),
 		table.concat({
+			"local compiled = yap.get_compiled()",
+			"local special_entry = compiled.registry.special",
+			"assert(special_entry.managed_native_start_ok == false, 'special managed start path not flagged')",
+			"assert(special_entry.managed_start_native_plugin_ok == false, 'special managed plugin path not flagged')",
 			("assert(vim.g.special_pack_packpath_1:find(%q, 1, true), 'escaped site missing: ' .. vim.g.special_pack_packpath_1)"):format(
 				escaped_site
 			),

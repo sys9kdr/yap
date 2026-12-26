@@ -364,6 +364,41 @@ local function managed_start_native_plugin_ok(dir)
 	return not dir:find("[%$%[%]{}]")
 end
 
+--- Compiled local entries carry their special-path verdict from spec.compile; annotated managed entries carry theirs
+--- from init.lua annotate(). Direct build_plan callers with manually built entries fall back to the runtime scans.
+---@param entry table
+---@param dir string
+---@return boolean
+local function entry_local_native_runtime_ok(entry, dir)
+	local precomputed = entry.local_native_runtime_ok
+	if precomputed ~= nil then
+		return precomputed
+	end
+	return local_dir_native_runtime_ok(dir)
+end
+
+---@param entry table
+---@param dir string
+---@return boolean
+local function entry_managed_native_start_ok(entry, dir)
+	local precomputed = entry.managed_native_start_ok
+	if precomputed ~= nil then
+		return precomputed
+	end
+	return managed_dir_native_start_ok(dir)
+end
+
+---@param entry table
+---@param dir string
+---@return boolean
+local function entry_managed_start_native_plugin_ok(entry, dir)
+	local precomputed = entry.managed_start_native_plugin_ok
+	if precomputed ~= nil then
+		return precomputed
+	end
+	return managed_start_native_plugin_ok(dir)
+end
+
 ---@param path string
 ---@return boolean
 local function in_rtp(path)
@@ -528,6 +563,11 @@ end
 ---@param entry YapEntry
 ---@return string[]?
 local function modules_array(entry)
+	local modules = entry.modules
+	if modules ~= nil then
+		return modules
+	end
+	-- Fallback for direct build_plan callers whose entries were not produced by spec.compile.
 	local m = entry.module
 	if type(m) == "string" then
 		return { m }
@@ -539,9 +579,14 @@ end
 ---@param lhs string
 ---@param buf? integer
 ---@return table?
-local function find_keymap(mode, lhs, buf)
+local function find_keymap(mode, lhs, buf, want)
 	if not buf then
 		-- maparg does an exact C-side lookup; scanning every map in the mode cost ~10x more per startup trigger.
+		-- Without the dict flag it returns "" only when no mapping exists (callbacks return "<Lua ...>" and empty
+		-- rhs/<Nop> mappings return "<Nop>"), so skip the dictionary allocation on the common no-existing-map path.
+		if vim.fn.maparg(lhs, mode) == "" then
+			return nil
+		end
 		local map = vim.fn.maparg(lhs, mode, false, true)
 		if type(map) == "table" and map.lhs then
 			return map
@@ -551,7 +596,7 @@ local function find_keymap(mode, lhs, buf)
 	if not vim.api.nvim_buf_is_valid(buf) then
 		return nil
 	end
-	local want = vim.api.nvim_replace_termcodes(lhs, true, true, true)
+	want = want or vim.api.nvim_replace_termcodes(lhs, true, true, true)
 	for _, km in ipairs(vim.api.nvim_buf_get_keymap(buf, mode)) do
 		if vim.api.nvim_replace_termcodes(km.lhs, true, true, true) == want then
 			return km
@@ -577,7 +622,7 @@ local function snapshot_keymap(mode, lhs, buf)
 		mode = mode,
 		lhs = lhs,
 		buf = buf,
-		map = find_keymap(mode, lhs, buf),
+		map = find_keymap(mode, lhs, buf, want),
 	}
 end
 
@@ -1555,16 +1600,8 @@ local function build_plan(compiled, opts)
 			return false, waits_for_finalizer(r) or r.native_start_pending == true
 		end
 
+		-- load_with_deps verifies the root/dependency entry and its enabled/cond verdicts before calling here.
 		local entry = registry[id]
-		if not entry then
-			return false
-		end
-		if not enabled_ok[id] then
-			return false
-		end
-		if not cond_ok[id] then
-			return false
-		end
 
 		local start = on_load and vim.uv.hrtime() or nil
 		r = loader:record(id)
@@ -1612,14 +1649,14 @@ local function build_plan(compiled, opts)
 				files_sourced = true
 			elseif phase == "before" and deferred_local_rtp then
 				deferred_local_rtp[#deferred_local_rtp + 1] = { dir = entry.dir, id = id }
-				defer_explicit_source = not local_dir_native_runtime_ok(entry.dir)
+				defer_explicit_source = not entry_local_native_runtime_ok(entry, entry.dir)
 			else
 				prepend_plugin_rtp_tracked(r, entry.dir)
 				rtp_index = nil
 			end
 			if
 				not activate_only
-				and (phase ~= "before" or (not sourced_now and not local_dir_native_runtime_ok(entry.dir)))
+				and (phase ~= "before" or (not sourced_now and not entry_local_native_runtime_ok(entry, entry.dir)))
 			then
 				-- Neovim's startup plugin/ and after/plugin/ passes cannot resolve literal paths containing `$` or
 				-- glob bracket/brace characters; source plugin/ now and let the finalizer handle after/plugin/
@@ -1651,7 +1688,7 @@ local function build_plan(compiled, opts)
 					-- kind directory. Neovim's start scan will not see an opt package, so activate it through :packadd!
 					-- instead of assuming native loading.
 					local expected = entry.install_dir or (pack_dir .. "/" .. entry.pack_kind .. "/" .. (entry.pkg or ""))
-					if plugin_dir ~= expected or not managed_dir_native_start_ok(plugin_dir) then
+					if plugin_dir ~= expected or not entry_managed_native_start_ok(entry, plugin_dir) then
 						-- A moved package is not part of Neovim's start scan, and a path with `$`/glob characters or a
 						-- comma is not reliably resolvable by the native pack/start scan; handle it explicitly below.
 						native_start = false
@@ -1667,11 +1704,11 @@ local function build_plan(compiled, opts)
 					-- not source plugin/ a second time.
 					plugin_dir = find_plugin_dir(entry)
 					if plugin_dir then
-						if not managed_dir_native_start_ok(plugin_dir) then
+						if not entry_managed_native_start_ok(entry, plugin_dir) then
 							-- Special managed paths cannot rely on `:packadd`: it inserts the package path unescaped.
 							-- Add the literal escaped main entry for colorscheme/module lookup and source explicitly,
 							-- except when the native start wildcard will source plugin/ itself (comma-only paths).
-							local wildcard_plugin = managed_start_native_plugin_ok(plugin_dir)
+							local wildcard_plugin = entry_managed_start_native_plugin_ok(entry, plugin_dir)
 								and entry.pkg
 								and plugin_dir == (pack_dir .. "/start/" .. entry.pkg)
 								and not opts.packloadall_ran
@@ -1708,7 +1745,7 @@ local function build_plan(compiled, opts)
 							sourced_now = true
 							files_sourced = true
 						end
-						if not packadd_failed and managed_dir_native_start_ok(plugin_dir) then
+						if not packadd_failed and entry_managed_native_start_ok(entry, plugin_dir) then
 							restore_rtp[plugin_dir] = true
 						end
 					end
@@ -1735,9 +1772,9 @@ local function build_plan(compiled, opts)
 								-- when possible so mixed local/moved packages share one runtimepath rewrite in activation
 								-- order; literal `$`/glob/comma paths must be on rtp before their files are sourced
 								-- explicitly and their after/ directory is deferred to the finalizer.
-								if deferred_local_rtp and managed_dir_native_start_ok(plugin_dir) then
+								if deferred_local_rtp and entry_managed_native_start_ok(entry, plugin_dir) then
 									deferred_local_rtp[#deferred_local_rtp + 1] = { dir = plugin_dir, id = id }
-								elseif managed_dir_native_start_ok(plugin_dir) then
+								elseif entry_managed_native_start_ok(entry, plugin_dir) then
 									prepend_plugin_rtp_tracked(r, plugin_dir)
 								else
 									if not in_rtp(plugin_dir) then
@@ -1745,7 +1782,7 @@ local function build_plan(compiled, opts)
 									end
 								end
 								rtp_index = nil
-							elseif not managed_dir_native_start_ok(plugin_dir) then
+							elseif not entry_managed_native_start_ok(entry, plugin_dir) then
 								-- Special managed paths: bypass :packadd, which inserts the package path unescaped and can
 								-- source plugin/ files while still leaving the directory off the literal runtimepath.
 								if phase ~= "before" then
@@ -1767,7 +1804,7 @@ local function build_plan(compiled, opts)
 						end
 					end
 					if packadd_failed and plugin_dir then
-						if phase == "before" and not managed_dir_native_start_ok(plugin_dir) then
+						if phase == "before" and not entry_managed_native_start_ok(entry, plugin_dir) then
 							prepend_rtp(plugin_dir)
 						else
 							prepend_plugin_rtp_tracked(r, plugin_dir)
@@ -1782,7 +1819,7 @@ local function build_plan(compiled, opts)
 							files_sourced = true
 						end
 					end
-					if plugin_dir and not managed_dir_native_start_ok(plugin_dir) then
+					if plugin_dir and not entry_managed_native_start_ok(entry, plugin_dir) then
 						-- `:packadd`/native startup lookup cannot reliably resolve literal `$`/glob/comma paths in a
 						-- package directory. Ensure the escaped directory is on rtp for module lookup and source
 						-- plugin/ftdetect explicitly; the finalizer/post-load path handles after/plugin via safe_source.
@@ -1799,7 +1836,7 @@ local function build_plan(compiled, opts)
 								and not opts.packloadall_ran
 								and entry.pkg
 								and plugin_dir == (pack_dir .. "/start/" .. entry.pkg)
-								and managed_start_native_plugin_ok(plugin_dir)
+								and entry_managed_start_native_plugin_ok(entry, plugin_dir)
 							if wildcard_plugin then
 								-- Comma-only start packages are still picked up by Neovim's packpath wildcard plugin
 								-- pass; only ftdetect/ is missed there. Defer config so plugin/ stays load-relative.
@@ -1845,8 +1882,12 @@ local function build_plan(compiled, opts)
 		-- the whole plugin/ and after/plugin/ pass).
 		if defer_hooks then
 			local source_later = (phase ~= "before") and not sourced_now and force_source_later
-			local native_runtime = entry.dir and local_dir_native_runtime_ok(plugin_dir)
-				or managed_dir_native_start_ok(plugin_dir)
+			local native_runtime
+			if entry.dir then
+				native_runtime = entry_local_native_runtime_ok(entry, plugin_dir)
+			else
+				native_runtime = entry_managed_native_start_ok(entry, plugin_dir)
+			end
 			local after_via_phase = (phase == "before" and native_runtime)
 				or (phase == "plugin_round" and native_runtime and in_rtp(plugin_dir .. "/after"))
 			r.pending = {
@@ -1925,7 +1966,7 @@ local function build_plan(compiled, opts)
 			if i <= #deps then
 				cursor[depth] = i + 1
 				local dep = deps[i]
-				if enabled_ok[dep] and cond_ok[dep] then
+				if registry[dep] and enabled_ok[dep] and cond_ok[dep] then
 					local dep_r = loader.by_id[dep]
 					if dep_r and dep_r.processed and eager_depth > 0 then
 						-- Only queued for the startup hook so far; an eager dependent needs its config first.
@@ -2369,7 +2410,7 @@ local function build_plan(compiled, opts)
 						if
 							best_entry
 							and best_entry.dir
-							and not local_dir_native_runtime_ok(best_dir)
+							and not entry_local_native_runtime_ok(best_entry, best_dir)
 							and not best_dir:find("$", 1, true)
 						then
 							-- Neovim's own colorscheme lookup cannot resolve bracket/brace paths, so no ColorScheme
@@ -2899,7 +2940,7 @@ local function build_plan(compiled, opts)
 				or entry.config ~= nil
 				or entry.module ~= nil
 				or on_load ~= nil
-				or not managed_dir_native_start_ok(install_dir)
+				or not entry_managed_native_start_ok(entry, install_dir)
 			then
 				result = true
 			else

@@ -463,6 +463,15 @@ local function resolve_src(src, dir, url)
 	error("resolve_src: no source available (specify [1], .dir, or .url)", 0)
 end
 
+--- Neovim's runtime-file lookup expands `$VAR` and treats glob bracket/brace characters specially even when
+--- 'runtimepath' entries are escaped, so plugin/ and after/plugin/ files in such a local directory are not resolved
+--- natively. Compile computes this once per local entry; plan.lua keeps a scan fallback for manually built entries.
+---@param dir string
+---@return boolean
+local function local_dir_native_runtime_ok(dir)
+	return not dir:find("[%$%[%]{}]")
+end
+
 --- Normalize a local checkout path for exact runtimepath use, preserving the filesystem root "/".
 ---@param path string
 ---@return string
@@ -2324,8 +2333,15 @@ local function compile(specs, opts)
 		end
 
 		-- Module name(s) that trigger on require(). Explicit only: repo names
-		-- do not reliably match module names (cmp-buffer ships cmp_buffer).
+		-- do not reliably match module names (cmp-buffer ships cmp_buffer). Keep `entry.module` as the public/plugin
+		-- view and precompute the normalized array once so the load path never allocates or type-checks it.
 		local modname = spec.module
+		local normalized_modules
+		if type(modname) == "string" then
+			normalized_modules = { modname }
+		elseif type(modname) == "table" then
+			normalized_modules = modname
+		end
 
 		-- Resolved once here. A non-nil dev_src also marks a local checkout. An explicit `dir` wins over dev/dev_path
 		-- (lazy.nvim parity), and a missing root-derived dev clone with dev.fallback clears the active dev field.
@@ -2412,6 +2428,7 @@ local function compile(specs, opts)
 		}
 		if local_dir ~= nil then
 			entry.dir = local_dir
+			entry.local_native_runtime_ok = local_dir_native_runtime_ok(local_dir)
 		end
 		if spec.init ~= nil then
 			entry.init = spec.init
@@ -2427,6 +2444,9 @@ local function compile(specs, opts)
 		end
 		if modname ~= nil then
 			entry.module = modname
+		end
+		if normalized_modules ~= nil then
+			entry.modules = normalized_modules
 		end
 		if spec.main ~= nil then
 			entry.main = spec.main
@@ -2505,8 +2525,8 @@ local function compile(specs, opts)
 				key_ops[#key_ops + 1] = { idx = idx, name = name, keys = norm_keys, silent = spec.silent == true }
 			end
 		end
-		if modname then
-			add_to_route(routes.modules, type(modname) == "table" and modname or { modname }, name)
+		if normalized_modules then
+			add_to_route(routes.modules, normalized_modules, name)
 		end
 	end
 

@@ -158,7 +158,11 @@ local function annotate(compiled, pack_dir)
 			local base = pack_dir .. "/"
 			for _, entry in pairs(compiled.registry) do
 				if not entry.local_plugin and entry.pkg then
-					entry.install_dir = base .. entry.pack_kind .. "/" .. entry.pkg
+					local install_dir = base .. entry.pack_kind .. "/" .. entry.pkg
+					entry.install_dir = install_dir
+					local special = install_dir:find("[%$%[%]{}]")
+					entry.managed_native_start_ok = not special and not install_dir:find(",", 1, true)
+					entry.managed_start_native_plugin_ok = not special
 				end
 			end
 			return
@@ -166,7 +170,11 @@ local function annotate(compiled, pack_dir)
 	end
 	for _, entry in pairs(compiled.registry) do
 		if not entry.local_plugin and entry.pkg then
-			entry.install_dir = vim.fs.joinpath(pack_dir, entry.pack_kind, entry.pkg)
+			local install_dir = vim.fs.joinpath(pack_dir, entry.pack_kind, entry.pkg)
+			entry.install_dir = install_dir
+			local special = install_dir:find("[%$%[%]{}]")
+			entry.managed_native_start_ok = not special and not install_dir:find(",", 1, true)
+			entry.managed_start_native_plugin_ok = not special
 		end
 	end
 end
