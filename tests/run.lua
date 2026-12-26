@@ -5267,6 +5267,260 @@ test("startup: event replay attaches data to the triggering event", function()
 	)
 end)
 
+test("startup: local plugin path with glob and source magic characters loads files", function()
+	local dir = new_dir("path-$HOME#hash%pct,comma[1]{a}")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.special_plugin = (vim.g.special_plugin or 0) + 1\n")
+	write(vim.fs.joinpath(dir, "ftdetect/plugin.lua"), "vim.g.special_ftdetect = (vim.g.special_ftdetect or 0) + 1\n")
+	write(vim.fs.joinpath(dir, "after/plugin/plugin.lua"), "vim.g.special_after = (vim.g.special_after or 0) + 1\n")
+	run_child(
+		"special-path",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'special-path', event = 'User YapSpecialPath', config = function() vim.g.special_config = (vim.g.special_config or 0) + 1 end },"):format(
+				dir
+			),
+			"})",
+		}, "\n"),
+		table.concat({
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapSpecialPath' })",
+			"assert(vim.g.special_plugin == 1, 'plugin count ' .. tostring(vim.g.special_plugin))",
+			"assert(vim.g.special_ftdetect == 1, 'ftdetect count ' .. tostring(vim.g.special_ftdetect))",
+			"assert(vim.g.special_after == 1, 'after/plugin count ' .. tostring(vim.g.special_after))",
+			"assert(vim.g.special_config == 1, 'config count ' .. tostring(vim.g.special_config))",
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal dir missing from runtimepath')"):format(
+				dir
+			),
+		}, "\n")
+	)
+end)
+
+test("startup: lazy ft trigger sources ftdetect from a special-character path", function()
+	local dir = new_dir("ftdetect-special-$HOME#h%p,comma[1]{a}")
+	write(
+		vim.fs.joinpath(dir, "ftdetect/plugin.lua"),
+		"vim.filetype.add({ extension = { yapftspecial = 'yapftspecial' } })\n"
+	)
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.special_ft_plugin = (vim.g.special_ft_plugin or 0) + 1\n")
+	write(vim.fs.joinpath(dir, "after/plugin/plugin.lua"), "vim.g.special_ft_after = (vim.g.special_ft_after or 0) + 1\n")
+	local target = vim.fs.joinpath(TMP, "ftdetect-special-target.yapftspecial")
+	write(target, "x")
+	run_child(
+		"ftdetect-special",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'ftdetect-special', ft = 'yapftspecial', config = function() vim.g.special_ft_config = (vim.g.special_ft_config or 0) + 1 end },"):format(
+				dir
+			),
+			"})",
+		}, "\n"),
+		table.concat({
+			"assert(vim.bo.filetype == 'yapftspecial', 'filetype ' .. tostring(vim.bo.filetype))",
+			"assert(vim.g.special_ft_plugin == 1, 'plugin count ' .. tostring(vim.g.special_ft_plugin))",
+			"assert(vim.g.special_ft_after == 1, 'after count ' .. tostring(vim.g.special_ft_after))",
+			"assert(vim.g.special_ft_config == 1, 'config count ' .. tostring(vim.g.special_ft_config))",
+		}, "\n"),
+		{ target }
+	)
+end)
+
+test("startup: deferred local rtp batching escapes comma and env paths", function()
+	local special = new_dir("batch-special-$HOME#h%p,comma[1]{a}")
+	local plain = new_dir("batch-plain")
+	vim.fn.mkdir(vim.fs.joinpath(special, "after"), "p")
+	local function rtp_escape(path)
+		return (path:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1"))
+	end
+	local expected_prefix = table.concat({
+		rtp_escape(special),
+		rtp_escape(special .. "/after"),
+		rtp_escape(plain),
+	}, ",")
+	run_child(
+		"batch-special-rtp",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'batch-special', priority = 100 },"):format(special),
+			("  { dir = %q, name = 'batch-plain', priority = 10 },"):format(plain),
+			"})",
+			"vim.g.rtp_after_setup = vim.o.runtimepath",
+		}, "\n"),
+		table.concat({
+			("local expected = %q"):format(expected_prefix),
+			"assert(",
+			"  vim.g.rtp_after_setup:sub(1, #expected) == expected,",
+			"  'escaped rtp prefix ' .. vim.g.rtp_after_setup",
+			")",
+			"local paths = vim.api.nvim_list_runtime_paths()",
+			("assert(vim.tbl_contains(paths, %q), 'literal special dir missing')"):format(special),
+			("assert(vim.tbl_contains(paths, %q), 'literal special after dir missing')"):format(special .. "/after"),
+			("assert(vim.tbl_contains(paths, %q), 'literal plain dir missing')"):format(plain),
+		}, "\n")
+	)
+end)
+
+test("startup: colorscheme during init sources plugin files from a comma/source-magic path", function()
+	local dir = new_dir("init-color-special-#h%p,comma")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.init_special_color_plugin = (vim.g.init_special_color_plugin or 0) + 1",
+			"vim.g.init_special_color_order = (vim.g.init_special_color_order or '') .. 'P'",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(dir, "colors/specialcolor.lua"),
+		table.concat({
+			"vim.g.init_special_color_file = (vim.g.init_special_color_file or 0) + 1",
+			"vim.g.init_special_color_order = (vim.g.init_special_color_order or '') .. 'C'",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(dir, "after/plugin/plugin.lua"),
+		table.concat({
+			"vim.g.init_special_color_after = (vim.g.init_special_color_after or 0) + 1",
+			"vim.g.init_special_color_order = (vim.g.init_special_color_order or '') .. 'A'",
+		}, "\n")
+	)
+	run_child(
+		"init-color-special",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'init-color-special', lazy = true, config = function()"):format(dir),
+			"  vim.g.init_special_color_config = (vim.g.init_special_color_config or 0) + 1",
+			"  vim.g.init_special_color_order = (vim.g.init_special_color_order or '') .. 'c'",
+			"end } })",
+			"local ok, err = pcall(vim.cmd, 'colorscheme specialcolor')",
+			"assert(ok, tostring(err))",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.init_special_color_plugin == 1, 'plugin count ' .. tostring(vim.g.init_special_color_plugin))",
+			"assert(vim.g.init_special_color_file == 1, 'colors file count ' .. tostring(vim.g.init_special_color_file))",
+			"assert(vim.g.init_special_color_after == 1, 'after count ' .. tostring(vim.g.init_special_color_after))",
+			"assert(vim.g.init_special_color_config == 1, 'config count ' .. tostring(vim.g.init_special_color_config))",
+			"local order = vim.g.init_special_color_order or ''",
+			"assert(order == 'PCAc', 'order ' .. order)",
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'dir missing after colorscheme restore')"):format(
+				dir
+			),
+		}, "\n")
+	)
+end)
+
+test("startup: silent suppresses init, config, enabled and cond warnings", function()
+	local quiet = new_dir("silent-hooks")
+	local loud = new_dir("loud-hooks")
+	write(vim.fs.joinpath(quiet, "plugin/plugin.lua"), "vim.g.silent_hooks_plugin = true\n")
+	write(vim.fs.joinpath(loud, "plugin/plugin.lua"), "vim.g.loud_hooks_plugin = true\n")
+	run_child(
+		"silent-hooks",
+		table.concat({
+			"vim.g.silent_hook_notes = ''",
+			"vim.notify = function(msg) vim.g.silent_hook_notes = vim.g.silent_hook_notes .. tostring(msg) .. '\\n' end",
+			"yap.setup({",
+			("  { dir = %q, name = 'silent-hooks', silent = true, init = function() error('init boom') end, config = function() error('config boom') end },"):format(
+				quiet
+			),
+			("  { dir = %q, name = 'silent-enabled', silent = true, lazy = true, enabled = function() error('enabled boom') end },"):format(
+				quiet
+			),
+			("  { dir = %q, name = 'silent-cond', silent = true, lazy = true, cond = function() error('cond boom') end },"):format(
+				quiet
+			),
+			("  { dir = %q, name = 'loud-enabled', lazy = true, enabled = function() error('enabled boom') end },"):format(
+				loud
+			),
+			("  { dir = %q, name = 'loud-cond', lazy = true, cond = function() error('cond boom') end },"):format(loud),
+			"})",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.silent_hooks_plugin == true, 'silent plugin files did not load')",
+			"local notes = vim.g.silent_hook_notes or ''",
+			"assert(not notes:find('failed for silent%-hooks'), 'silent plugin warned: ' .. notes)",
+			"assert(not notes:find('failed for silent%-enabled'), 'silent enabled warned: ' .. notes)",
+			"assert(not notes:find('failed for silent%-cond'), 'silent cond warned: ' .. notes)",
+			"assert(notes:find('enabled hook failed for loud%-enabled'), 'loud enabled warning missing: ' .. notes)",
+			"assert(notes:find('cond hook failed for loud%-cond'), 'loud cond warning missing: ' .. notes)",
+		}, "\n")
+	)
+end)
+
+test("startup: module=false auto-require reports an explicit error", function()
+	local dir = new_dir("auto-require-disabled")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		"vim.g.auto_require_disabled_loaded = (vim.g.auto_require_disabled_loaded or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(dir, "lua/disabledmod.lua"), "return { value = 'disabled' }\n")
+	run_child(
+		"auto-require-disabled",
+		("yap.setup({ { dir = %q, name = 'auto-require-disabled', lazy = true, module = false } })"):format(dir),
+		table.concat({
+			"local ok, err = pcall(require, 'disabledmod')",
+			"assert(not ok, 'module=false plugin module loaded')",
+			"assert(tostring(err):find('module = false', 1, true), 'explicit error missing: ' .. tostring(err))",
+			"assert(tostring(err):find('auto-require-disabled', 1, true), 'plugin id missing: ' .. tostring(err))",
+			"assert(vim.g.auto_require_disabled_loaded == nil, 'module=false plugin files were sourced')",
+		}, "\n")
+	)
+end)
+
+test("startup: auto-require discovers C modules under lua/", function()
+	local so_dir = new_dir("auto-require-so")
+	write(
+		vim.fs.joinpath(so_dir, "plugin/plugin.lua"),
+		"vim.g.auto_require_so_loaded = (vim.g.auto_require_so_loaded or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(so_dir, "lua/cmodule.so"), "not a real shared object\n")
+	local dll_dir = new_dir("auto-require-dll")
+	write(
+		vim.fs.joinpath(dll_dir, "plugin/plugin.lua"),
+		"vim.g.auto_require_dll_loaded = (vim.g.auto_require_dll_loaded or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(dll_dir, "lua/dllmodule.dll"), "not a real shared object\n")
+	run_child(
+		"auto-require-c",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'auto-require-so', lazy = true },"):format(so_dir),
+			("  { dir = %q, name = 'auto-require-dll', lazy = true },"):format(dll_dir),
+			"})",
+		}, "\n"),
+		table.concat({
+			"local ok_so, err_so = pcall(require, 'cmodule')",
+			"assert(not ok_so, 'fake C module unexpectedly loaded')",
+			"assert(vim.g.auto_require_so_loaded == 1, 'require of .so module did not load plugin: ' .. tostring(err_so))",
+			"local ok_dll, err_dll = pcall(require, 'dllmodule')",
+			"assert(not ok_dll, 'fake DLL module unexpectedly loaded')",
+			"assert(vim.g.auto_require_dll_loaded == 1, 'require of .dll module did not load plugin: ' .. tostring(err_dll))",
+		}, "\n")
+	)
+end)
+
+test("mainmod: get_main drains scandir handle on early match and detects C modules", function()
+	local mainmod = require("yap.internal.mainmod")
+	local dir = new_dir("mainmod-drain")
+	write(vim.fs.joinpath(dir, "lua/alpha.lua"), "return {}\n")
+	write(vim.fs.joinpath(dir, "lua/zeta.lua"), "return {}\n")
+	write(vim.fs.joinpath(dir, "lua/cmain.so"), "x")
+	write(vim.fs.joinpath(dir, "lua/dmain.dll"), "x")
+	local uv = vim.uv
+	local original = uv.fs_scandir_next
+	local saw_nil = false
+	uv.fs_scandir_next = function(handle)
+		local name, t = original(handle)
+		if name == nil then
+			saw_nil = true
+		end
+		return name, t
+	end
+	local ok, res = pcall(mainmod.get_main, dir, "alpha")
+	uv.fs_scandir_next = original
+	assert(ok, tostring(res))
+	assert(res == "alpha", "main result " .. tostring(res))
+	assert(saw_nil, "scandir handle was not drained after early match")
+	assert(mainmod.get_main(dir, "cmain") == "cmain", "C .so module not detected")
+	assert(mainmod.get_main(dir, "dmain") == "dmain", "C .dll module not detected")
+end)
+
 --------------------------------------------------------------------------
 -- Runner (sequential, sharded, or cost-balanced parallel workers)
 ---------------------------------------------------------------------------

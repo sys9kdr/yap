@@ -277,11 +277,18 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
   `after/plugin/` -> `config` order. Disabling `loadplugins` after `setup()` disables Neovim's
   native sourcing entirely; the VimEnter finalizer still runs `config` once, without those
   files ever being sourced.
-- Requiring a Lua module provided by an unloaded plugin (`lua/<module>.lua` or
-  `lua/<module>/init.lua`) loads that plugin automatically, like lazy.nvim. Set `module = false`
-  to opt out, or declare `module` explicitly for a module name that does not match the checkout
-  layout. Selecting `:colorscheme <name>` likewise loads the first unloaded plugin that provides
-  `colors/<name>.{lua,vim}`.
+- Requiring a Lua or C module provided by an unloaded plugin (`lua/<module>.lua`,
+  `lua/<module>/init.lua`, or `lua/<module>.so`/`.dll`) loads that plugin automatically, like
+  lazy.nvim. Set `module = false` to opt out (requiring such a module raises an explicit error
+  naming the plugin instead of loading it), or declare `module` explicitly for a module name that
+  does not match the checkout layout. Selecting `:colorscheme <name>` likewise loads the first
+  unloaded plugin that provides `colors/<name>.{lua,vim}`.
+- Local `dir` paths may contain `$`, `#`, `%`, commas and glob metacharacters; yap escapes them
+  when sourcing `plugin/`, `ftdetect/` and `after/plugin/` files and when updating
+  'runtimepath'. Neovim itself still expands `$VAR` when resolving runtime files from
+  'runtimepath' (for example `:colorscheme` or `nvim_get_runtime_file`), so runtime files
+  Neovim resolves itself are subject to that limitation when a path contains `$`; yap's explicit
+  sourcing of those three directories is unaffected.
 - Lazy triggers activate dependencies first, then `:packadd` the plugin, then handle that
   plugin's `after/plugin` scripts. Once a plugin loads (by any path), its key triggers and
   command stubs are removed before its files are sourced, so they cannot shadow mappings or

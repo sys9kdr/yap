@@ -361,6 +361,20 @@ exactly-once execution of arbitrary detection scripts is not guaranteed.
 `ft` values use Neovim FileType autocmd pattern semantics: comma-separated alternatives
 (`"lua,vim"`) and globs (`"lua*"`) are matched in addition to exact filetype names.
 
+### Path characters and module auto-loading
+
+Local `dir` paths are treated literally when yap sources `plugin/`, `ftdetect/` and
+`after/plugin/` files and when it updates 'runtimepath': `$`, `#`, `%`, commas and glob
+metacharacters are escaped. Neovim's own runtime-file lookup still expands `$VAR` in
+'runtimepath' entries, so runtime files Neovim resolves itself (such as `:colorscheme` or
+`nvim_get_runtime_file`) are not available from a directory whose path contains `$`; yap's
+explicit sourcing of those three directories is unaffected.
+
+Requiring a module provided by an unloaded lazy plugin auto-loads the plugin for `.lua`,
+`init.lua`, `.so` and `.dll` modules under `lua/`. A plugin with `module = false` opts out;
+requiring a module that only such a plugin provides raises an explicit error naming the plugin
+instead of auto-loading it.
+
 ### Activation sequence
 
 1. Resolve the requested plugin.

@@ -25,6 +25,7 @@ local function get_main(plugin_dir, name)
 	local normname = norm_module_name(name)
 	local mods = {}
 	local seen = {}
+	local matched
 	while true do
 		local entry_name, t = uv.fs_scandir_next(handle)
 		if not entry_name then
@@ -48,10 +49,20 @@ local function get_main(plugin_dir, name)
 		if topname and not seen[topname] then
 			seen[topname] = true
 			if norm_module_name(topname) == normname then
-				return topname
+				matched = topname
+				break
 			end
 			table.insert(mods, topname)
 		end
+	end
+	if matched then
+		-- Drain the directory handle so luv closes it before the early return.
+		while true do
+			if not uv.fs_scandir_next(handle) then
+				break
+			end
+		end
+		return matched
 	end
 	return #mods == 1 and mods[1] or nil
 end

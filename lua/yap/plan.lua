@@ -1,32 +1,80 @@
 local loader_lib = require("yap.internal.loader")
 local uv = vim.uv
 
+-- 'runtimepath' is a comma-separated option: a path containing a comma needs `\,`, and Neovim expands environment
+-- variables and wildcards in option entries, so literal `$` and glob metacharacters need a backslash as well.
+---@param path string
+---@return string
+local function rtp_escape(path)
+	return (path:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1"))
+end
+
+-- Split a raw 'runtimepath' option value on unescaped commas, keeping each entry's original escaping so entries we do
+-- not touch round-trip unchanged (including trailing empty entries).
+---@param rtp string
+---@return string[]
+local function rtp_split(rtp)
+	if rtp == "" then
+		return {}
+	end
+	local entries = {}
+	local start = 1
+	local i = 1
+	local len = #rtp
+	while i <= len do
+		local ch = rtp:sub(i, i)
+		if ch == "\\" and i < len then
+			i = i + 2
+		elseif ch == "," then
+			entries[#entries + 1] = rtp:sub(start, i - 1)
+			start = i + 1
+			i = i + 1
+		else
+			i = i + 1
+		end
+	end
+	entries[#entries + 1] = rtp:sub(start)
+	return entries
+end
+
+---@param raw string
+---@return string
+local function rtp_unescape(raw)
+	if not raw:find("\\", 1, true) then
+		return raw
+	end
+	local out = {}
+	local i = 1
+	local len = #raw
+	while i <= len do
+		local ch = raw:sub(i, i)
+		if ch == "\\" and i < len then
+			out[#out + 1] = raw:sub(i + 1, i + 1)
+			i = i + 2
+		else
+			out[#out + 1] = ch
+			i = i + 1
+		end
+	end
+	return table.concat(out)
+end
+
 --- Prepend `path` to 'runtimepath' without materializing the option through `vim.opt.rtp` when it is not present yet
---- (the startup case); a cold `vim.opt` get/prepend costs tens of microseconds. If already present, fall back to
---- `vim.opt.rtp:prepend` so the option's own duplicate handling is preserved.
+--- (the startup case); a cold `vim.opt` get/prepend costs tens of microseconds. Escapes commas, `$` and wildcard
+--- metacharacters because Neovim expands them in option values, and leaves an already-present entry in place.
 ---@param path string
 local function prepend_rtp(path)
 	local rtp = vim.o.runtimepath
 	if rtp == "" then
-		vim.o.runtimepath = path
+		vim.o.runtimepath = rtp_escape(path)
 		return
 	end
-	local pos = 1
-	local n = #rtp
-	local plen = #path
-	while pos <= n do
-		local comma = rtp:find(",", pos, true)
-		local stop = comma and comma - 1 or n
-		if stop - pos + 1 == plen and rtp:sub(pos, stop) == path then
-			vim.opt.rtp:prepend(path)
+	for _, raw in ipairs(rtp_split(rtp)) do
+		if rtp_unescape(raw) == path then
 			return
 		end
-		if not comma then
-			break
-		end
-		pos = comma + 1
 	end
-	vim.o.runtimepath = path .. "," .. rtp
+	vim.o.runtimepath = rtp_escape(path) .. "," .. rtp
 end
 
 --- Remove every exact `path` entry from 'runtimepath' without expanding wildcard entries.
@@ -34,19 +82,10 @@ end
 local function remove_rtp(path)
 	local rtp = vim.o.runtimepath
 	local out = {}
-	local pos = 1
-	local n = #rtp
-	while pos <= n do
-		local comma = rtp:find(",", pos, true)
-		local stop = comma and comma - 1 or n
-		local entry = rtp:sub(pos, stop)
-		if entry ~= path then
-			out[#out + 1] = entry
+	for _, raw in ipairs(rtp_split(rtp)) do
+		if rtp_unescape(raw) ~= path then
+			out[#out + 1] = raw
 		end
-		if not comma then
-			break
-		end
-		pos = comma + 1
 	end
 	vim.o.runtimepath = table.concat(out, ",")
 end
@@ -77,16 +116,8 @@ local function prepend_plugin_rtp_batch(dirs)
 	local rtp = vim.o.runtimepath
 	local present = {}
 	if rtp ~= "" then
-		local pos = 1
-		local len = #rtp
-		while pos <= len do
-			local comma = rtp:find(",", pos, true)
-			local stop = comma and comma - 1 or len
-			present[rtp:sub(pos, stop)] = true
-			if not comma then
-				break
-			end
-			pos = comma + 1
+		for _, raw in ipairs(rtp_split(rtp)) do
+			present[rtp_unescape(raw)] = true
 		end
 	end
 	local added = {}
@@ -107,7 +138,7 @@ local function prepend_plugin_rtp_batch(dirs)
 	end
 	local parts = {}
 	for i = #added, 1, -1 do
-		parts[#parts + 1] = added[i]
+		parts[#parts + 1] = rtp_escape(added[i])
 	end
 	local prefix = table.concat(parts, ",")
 	vim.o.runtimepath = rtp == "" and prefix or (prefix .. "," .. rtp)
@@ -167,11 +198,68 @@ local has_run_plan = false
 local sourced_ftdetect = {}
 
 -- Vim's glob magic for one literal path segment. Neovim has no globescape(): prefix every metacharacter (and the
--- backslash itself) so a pkg dir containing e.g. brackets still matches by name instead of being read as a pattern.
+-- backslash itself) so a pkg dir containing e.g. brackets or `$HOME` still matches by name instead of being read as a
+-- pattern or environment variable.
 ---@param segment string
 ---@return string
 local function glob_escape(segment)
-	return (segment:gsub("[\\%[%]{}*?]", "\\%0"))
+	return (segment:gsub("[\\%[%]{}*?$]", "\\%0"))
+end
+
+local source_env_counter = 0
+
+-- `:source` expands `$VAR`/`${VAR}` even with `magic.file = false`, which breaks literal paths containing `$`.
+-- Rewrite each `$` token to a temporary environment variable whose value is the original literal token, then source
+-- the resulting path through the structured command API. Values are not re-expanded, so the literal path is opened;
+-- `magic.file = false, bar = false` protects `#`, `%`, wildcards and `|` at the same time.
+---@param path string
+local function safe_source(path)
+	local target = path
+	local saved
+	if path:find("$", 1, true) then
+		saved = {}
+		local out = {}
+		local i = 1
+		local len = #path
+		while i <= len do
+			if path:sub(i, i) == "$" then
+				local token_end
+				local brace_name, brace_stop = path:match("^%$%{([A-Za-z_][A-Za-z0-9_]*)%}()", i)
+				if brace_name then
+					token_end = brace_stop - 1
+				else
+					local name, name_stop = path:match("^%$([A-Za-z_][A-Za-z0-9_]*)()", i)
+					token_end = name and (name_stop - 1) or i
+				end
+				source_env_counter = source_env_counter + 1
+				local tmp = "YAPSRC" .. source_env_counter
+				while vim.env[tmp] ~= nil do
+					tmp = tmp .. "X"
+				end
+				vim.env[tmp] = path:sub(i, token_end)
+				saved[#saved + 1] = tmp
+				out[#out + 1] = "${" .. tmp .. "}"
+				i = token_end + 1
+			else
+				local next_dollar = path:find("$", i + 1, true)
+				if next_dollar then
+					out[#out + 1] = path:sub(i, next_dollar - 1)
+					i = next_dollar
+				else
+					out[#out + 1] = path:sub(i)
+					break
+				end
+			end
+		end
+		target = table.concat(out)
+	end
+	local ok, err = pcall(vim.cmd.source, { target, magic = { file = false, bar = false } })
+	if saved then
+		for _, tmp in ipairs(saved) do
+			vim.env[tmp] = nil
+		end
+	end
+	return ok, err
 end
 
 --- Source a plugin's ftdetect files so a lazy `ft` trigger can see filetypes the plugin itself defines. Mirrors
@@ -191,7 +279,7 @@ local function source_ftdetect(dir)
 	table.sort(files)
 	pcall(vim.cmd, "augroup filetypedetect")
 	for _, file in ipairs(files) do
-		pcall(vim.cmd.source, file)
+		safe_source(file)
 	end
 	pcall(vim.cmd, "augroup END")
 end
@@ -219,22 +307,14 @@ local function active_color_exists(name)
 		return false
 	end
 	local suffix = "/colors/" .. name
-	local pos = 1
-	local len = #rtp
-	while pos <= len do
-		local comma = rtp:find(",", pos, true)
-		local stop = comma and comma - 1 or len
-		local dir = stop >= pos and rtp:sub(pos, stop) or ""
+	for _, raw in ipairs(rtp_split(rtp)) do
+		local dir = rtp_unescape(raw)
 		if dir == "" then
 			dir = "."
 		end
 		if uv.fs_stat(dir .. suffix .. ".vim") or uv.fs_stat(dir .. suffix .. ".lua") then
 			return true
 		end
-		if not comma then
-			break
-		end
-		pos = comma + 1
 	end
 	return false
 end
@@ -323,13 +403,15 @@ local function resolve_verdicts(registry, pack_dir)
 			return value ~= false
 		end
 		local ok, res
-		if entry then
+		if entry and hook == "cond" then
 			ok, res = pcall(value, plugin_view(id, entry, pack_dir))
 		else
 			ok, res = pcall(value)
 		end
 		if not ok then
-			require("yap.internal.diag").warn(("%s hook failed for %s: %s"):format(hook, id, tostring(res)))
+			if not (entry and entry.silent) then
+				require("yap.internal.diag").warn(("%s hook failed for %s: %s"):format(hook, id, tostring(res)))
+			end
 			return false
 		end
 		-- lazy.nvim treats a function-valued enabled/cond as a boolean predicate: nil/false disable the plugin.
@@ -341,7 +423,7 @@ local function resolve_verdicts(registry, pack_dir)
 	for id, entry in pairs(registry) do
 		local en = entry.enabled
 		if type(en) == "function" then
-			enabled_ok[id] = verdict(en, "enabled", id)
+			enabled_ok[id] = verdict(en, "enabled", id, entry)
 		else
 			enabled_ok[id] = en ~= false
 		end
@@ -819,7 +901,7 @@ local function build_plan(compiled, opts)
 					return
 				end
 				for i = 1, #m.after_files do
-					pcall(vim.cmd.source, dir .. "/" .. m.after_files[i])
+					safe_source(dir .. "/" .. m.after_files[i])
 				end
 				return
 			end
@@ -830,7 +912,7 @@ local function build_plan(compiled, opts)
 		local files = vim.fn.glob(glob_escape(dir) .. "/after/plugin/**/*.{lua,vim}", true, true)
 		table.sort(files)
 		for _, file in ipairs(files) do
-			pcall(vim.cmd.source, file)
+			safe_source(file)
 		end
 	end
 
@@ -839,7 +921,7 @@ local function build_plan(compiled, opts)
 			return
 		end
 		for _, file in ipairs(vim.fn.glob(glob_escape(dir) .. pattern, true, true)) do
-			pcall(vim.cmd.source, file)
+			safe_source(file)
 		end
 	end
 
@@ -926,7 +1008,9 @@ local function build_plan(compiled, opts)
 				end)
 				if not ok_cfg then
 					r.config_failed = true
-					require("yap.internal.diag").warn("config failed for " .. id .. ": " .. tostring(err_cfg))
+					if not entry.silent then
+						require("yap.internal.diag").warn("config failed for " .. id .. ": " .. tostring(err_cfg))
+					end
 				end
 			end
 			pending.hooks_ran = true
@@ -954,7 +1038,9 @@ local function build_plan(compiled, opts)
 			if not ok_cfg then
 				-- Warn-only parity: hooks still count as run, but health reports the failure instead of losing it.
 				r.config_failed = true
-				require("yap.internal.diag").warn("config failed for " .. id .. ": " .. tostring(err_cfg))
+				if not entry.silent then
+					require("yap.internal.diag").warn("config failed for " .. id .. ": " .. tostring(err_cfg))
+				end
 			end
 		end
 		if pending then
@@ -1420,39 +1506,59 @@ local function build_plan(compiled, opts)
 	end
 	-- Lazy plugin modules are discoverable without an explicit `module` field, like lazy.nvim. The candidate list is
 	-- built lazily on the first missed require so an ordinary startup pays nothing for this search.
-	local auto_candidates
+	local auto_candidates, blocked_candidates
 	auto_module_loader = function(modname)
 		if type(modname) ~= "string" or modname == "" then
 			return nil
 		end
 		if not auto_candidates then
 			auto_candidates = {}
+			blocked_candidates = {}
 			for id, entry in pairs(registry) do
-				if entry.module ~= false and enabled_ok[id] and cond_ok[id] then
-					auto_candidates[#auto_candidates + 1] = id
+				if enabled_ok[id] and cond_ok[id] then
+					if entry.module == false then
+						blocked_candidates[#blocked_candidates + 1] = id
+					else
+						auto_candidates[#auto_candidates + 1] = id
+					end
 				end
 			end
 			table.sort(auto_candidates)
+			table.sort(blocked_candidates)
 		end
 		local rel = modname:gsub("%.", "/")
-		for _, id in ipairs(auto_candidates) do
+		local function provides(id)
 			local r = loader.by_id[id]
-			if not (r and r.processed) then
-				local entry = registry[id]
-				local dir = find_plugin_dir(entry)
-				if dir then
-					local lua = dir .. "/lua/" .. rel
-					if uv.fs_stat(lua .. ".lua") or uv.fs_stat(lua .. "/init.lua") then
-						return function()
-							-- require holds an in-flight sentinel in package.loaded while this runs; clear it so a config
-							-- that requires the same module (or load_with_deps' own requires) sees the real file.
-							package.loaded[modname] = nil
-							load_with_deps(id)
-							local mod = original_require(modname)
-							partial_hooks(id)
-							return mod
-						end
-					end
+			if r and r.processed then
+				return false
+			end
+			local dir = find_plugin_dir(registry[id])
+			if not dir then
+				return false
+			end
+			local lua = dir .. "/lua/" .. rel
+			return uv.fs_stat(lua .. ".lua")
+				or uv.fs_stat(lua .. "/init.lua")
+				or uv.fs_stat(lua .. ".so")
+				or uv.fs_stat(lua .. ".dll")
+		end
+		for _, id in ipairs(auto_candidates) do
+			if provides(id) then
+				return function()
+					-- require holds an in-flight sentinel in package.loaded while this runs; clear it so a config
+					-- that requires the same module (or load_with_deps' own requires) sees the real file.
+					package.loaded[modname] = nil
+					load_with_deps(id)
+					local mod = original_require(modname)
+					partial_hooks(id)
+					return mod
+				end
+			end
+		end
+		for _, id in ipairs(blocked_candidates) do
+			if provides(id) then
+				return function()
+					error(("module '%s' is provided by plugin '%s', which sets module = false"):format(modname, id), 0)
 				end
 			end
 		end
@@ -1536,7 +1642,7 @@ local function build_plan(compiled, opts)
 			ran_inits[id] = true
 			local entry = registry[id]
 			local ok_init, err_init = pcall(entry.init, plugin_view(id, entry, pack_dir))
-			if not ok_init then
+			if not ok_init and not entry.silent then
 				require("yap.internal.diag").warn(("init failed for %s: %s"):format(id, tostring(err_init)))
 			end
 		end
@@ -2224,7 +2330,7 @@ local function build_plan(compiled, opts)
 			eager_depth = eager_depth + 1
 			local ok, err = pcall(load_with_deps, entry.id)
 			eager_depth = eager_depth - 1
-			if not ok then
+			if not ok and not entry.silent then
 				require("yap.internal.diag").warn(("failed to load %s: %s"):format(entry.id, tostring(err)))
 			end
 		end
