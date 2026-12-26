@@ -7,6 +7,9 @@ local M = {}
 ---@param path string
 ---@return string
 function M.rtp_escape(path)
+	if not path:find("[\\,%[%]{}*?$]") then
+		return path
+	end
 	return (path:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1"))
 end
 
@@ -157,6 +160,31 @@ function M.safe_source(path)
 	end
 	if not ok then
 		error(err, 0)
+	end
+end
+
+--- Remove a file or directory tree using literal filesystem paths. `vim.fs.rm` expands `$VAR`/wildcards in path
+--- components, so a literal `$HOME` or backtick path fails or targets the wrong directory.
+---@param path string
+function M.rm(path)
+	local st = vim.uv.fs_lstat(path)
+	if not st then
+		return
+	end
+	if st.type == "directory" then
+		local handle = vim.uv.fs_scandir(path)
+		if handle then
+			while true do
+				local name = vim.uv.fs_scandir_next(handle)
+				if not name then
+					break
+				end
+				M.rm(path .. "/" .. name)
+			end
+		end
+		pcall(vim.uv.fs_rmdir, path)
+	else
+		pcall(vim.uv.fs_unlink, path)
 	end
 end
 

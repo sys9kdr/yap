@@ -9,13 +9,14 @@ local M = {}
 ---@return boolean ok
 ---@return any result
 local function with_cwd(dir, fn)
-	local previous = vim.fn.getcwd()
+	local uv = vim.uv
+	local previous = uv.cwd()
 	if dir ~= "" and dir ~= previous then
-		vim.fn.chdir(dir)
+		uv.chdir(dir)
 	end
 	local ok, result = pcall(fn)
-	if vim.fn.getcwd() ~= previous then
-		pcall(vim.fn.chdir, previous)
+	if uv.cwd() ~= previous then
+		pcall(uv.chdir, previous)
 	end
 	return ok, result
 end

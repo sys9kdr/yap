@@ -6,6 +6,9 @@ local uv = vim.uv
 ---@param path string
 ---@return string
 local function rtp_escape(path)
+	if not path:find("[\\,%[%]{}*?$]") then
+		return path
+	end
 	return (path:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1"))
 end
 
@@ -67,14 +70,15 @@ local function prepend_rtp(path)
 	local rtp = vim.o.runtimepath
 	if rtp == "" then
 		vim.o.runtimepath = rtp_escape(path)
-		return
+		return true
 	end
 	for _, raw in ipairs(rtp_split(rtp)) do
 		if rtp_unescape(raw) == path then
-			return
+			return false
 		end
 	end
 	vim.o.runtimepath = rtp_escape(path) .. "," .. rtp
+	return true
 end
 
 --- Remove every exact `path` entry from 'runtimepath' without expanding wildcard entries.
@@ -97,10 +101,12 @@ end
 ---@param dir string
 local function prepend_plugin_rtp(dir)
 	local after_dir = dir .. "/after"
+	local after_added = false
 	if uv.fs_stat(after_dir) then
-		prepend_rtp(after_dir)
+		after_added = prepend_rtp(after_dir)
 	end
-	prepend_rtp(dir)
+	local main_added = prepend_rtp(dir)
+	return main_added, after_added
 end
 
 --- Batch form of `prepend_plugin_rtp` for deferred eager local dirs. Applies the same reverse activation order,
@@ -110,8 +116,9 @@ end
 ---@param dirs string[]
 local function prepend_plugin_rtp_batch(dirs)
 	local n = #dirs
+	local added_set = {}
 	if n == 0 then
-		return
+		return added_set
 	end
 	local rtp = vim.o.runtimepath
 	local present = {}
@@ -134,7 +141,7 @@ local function prepend_plugin_rtp_batch(dirs)
 		end
 	end
 	if #added == 0 then
-		return
+		return added_set
 	end
 	local parts = {}
 	for i = #added, 1, -1 do
@@ -142,6 +149,10 @@ local function prepend_plugin_rtp_batch(dirs)
 	end
 	local prefix = table.concat(parts, ",")
 	vim.o.runtimepath = rtp == "" and prefix or (prefix .. "," .. rtp)
+	for _, dir in ipairs(added) do
+		added_set[dir] = true
+	end
+	return added_set
 end
 
 -- Module-level so a rebuilt plan clears the previous plan's preload entries instead of stacking stale trigger closures.
@@ -958,15 +969,12 @@ local function build_plan(compiled, opts)
 	---@param r YapLoadRecord?
 	---@param dir string
 	local function prepend_plugin_rtp_tracked(r, dir)
-		local after_dir = dir .. "/after"
-		local had_main = in_rtp(dir)
-		local had_after = in_rtp(after_dir)
-		prepend_plugin_rtp(dir)
-		if not had_main and in_rtp(dir) then
+		local main_added, after_added = prepend_plugin_rtp(dir)
+		if main_added then
 			record_rtp_added(r, dir)
 		end
-		if not had_after and in_rtp(after_dir) then
-			record_rtp_added(r, after_dir)
+		if after_added then
+			record_rtp_added(r, dir .. "/after")
 		end
 	end
 
@@ -2574,21 +2582,18 @@ local function build_plan(compiled, opts)
 		if deferred_local_rtp then
 			if #deferred_local_rtp > 0 then
 				local dirs = {}
-				local had = {}
 				for _, item in ipairs(deferred_local_rtp) do
 					dirs[#dirs + 1] = item.dir
-					had[item.dir] = in_rtp(item.dir)
-					had[item.dir .. "/after"] = in_rtp(item.dir .. "/after")
 				end
-				prepend_plugin_rtp_batch(dirs)
+				local added = prepend_plugin_rtp_batch(dirs)
 				rtp_index = nil
 				for _, item in ipairs(deferred_local_rtp) do
 					local r = loader.by_id[item.id]
-					if not had[item.dir] and in_rtp(item.dir) then
+					if added[item.dir] then
 						record_rtp_added(r, item.dir)
 					end
 					local after_dir = item.dir .. "/after"
-					if not had[after_dir] and in_rtp(after_dir) then
+					if added[after_dir] then
 						record_rtp_added(r, after_dir)
 					end
 				end

@@ -79,7 +79,7 @@ end
 
 ---@param path string
 local function rm(path)
-	vim.fs.rm(path, { recursive = true, force = true })
+	pathlib.rm(path)
 end
 
 --- Is `pid` another live process? Own-pid leftovers are safe to clean because this process is not concurrently

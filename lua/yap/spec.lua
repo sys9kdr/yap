@@ -1384,7 +1384,7 @@ end
 ---@param notify fun(id: string, detail: string)
 ---@param warn fun(message: string)
 ---@return vim.VersionRange|nil
-local function validate_spec(spec, idx, warned, notify, warn)
+local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
 	local function spec_at(msg)
 		require("yap.internal.diag").spec_at(idx, msg)
 	end
@@ -1548,10 +1548,15 @@ local function validate_spec(spec, idx, warned, notify, warn)
 	end
 	local dependencies = spec.dependencies
 	if dependencies ~= nil then
-		local items, derr = dependency_items(dependencies)
-		if not items then
-			err(derr)
-		else
+		local items = dependency_cache and dependency_cache[spec]
+		if items == nil then
+			local derr
+			items, derr = dependency_items(dependencies)
+			if not items then
+				err(derr)
+			end
+		end
+		if items then
 			for i = 1, #items do
 				local dep = items[i]
 				if type(dep) ~= "string" and type(dep) ~= "table" then
@@ -1941,6 +1946,7 @@ local function compile(specs, opts)
 	local warned = {}
 	-- `after` names derived from deps live here, not on user specs: a spec table may be passed to lazy.nvim later.
 	local dep_after = {}
+	local dependency_cache = {}
 	-- Inline dependency graph: top-level specs stay active per their own verdict; an expanded inline dep is active
 	-- only while at least one parent stays active (lazy.nvim drops a disabled plugin's inline deps). Allocated only
 	-- when a dependency actually appears, so dependency-free configs pay nothing.
@@ -1981,6 +1987,7 @@ local function compile(specs, opts)
 		if not deps then
 			error(label .. ": " .. derr, 0)
 		end
+		dependency_cache[spec] = deps
 		local dep_names = {}
 		local parent_id = cached_name[spec]
 		for i = 1, #deps do
@@ -2074,7 +2081,7 @@ local function compile(specs, opts)
 
 	for pos, spec in ipairs(expanded) do
 		local idx = expanded_idx[pos]
-		validate_spec(spec, idx, warned, notify_kd, warn)
+		validate_spec(spec, idx, warned, notify_kd, warn, dependency_cache)
 
 		local src = spec[1] or spec.src
 		local dir = spec.dir
