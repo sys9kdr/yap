@@ -260,6 +260,24 @@ Neovim already provides:
 
 yap should preserve these existing semantics rather than creating another implementation.
 
+### Native `start` scan limitations
+
+Neovim's native startup scan loads every installed package under `start/` in
+directory-name order. yap deliberately does not reorder or replace that scan, so
+plugin `config` hooks for eager managed plugins still run dependency-first, but
+their `plugin/` scripts do not: if managed `start` plugin `aparent` depends on
+managed `start` plugin `zdep`, Neovim sources `aparent`'s scripts before
+`zdep`'s. Make the dependent lazy (so yap activates it from `opt/` with its
+dependencies first) or use a local `dir` spec (whose runtimepath order yap
+controls) when `plugin/` source order matters.
+
+For the same reason, a managed plugin already installed under `start/` is still
+sourced by Neovim when its spec is disabled with `cond = false` or
+`enabled = false`. yap skips its triggers, `init`, `config`, and install/update
+work, and does not mutate the package layout during startup; preventing the
+native scan would require moving the checkout out of `start/` or taking over
+plugin loading. Disabled lazy plugins live under `opt/` and are never activated.
+
 ### Startup `config` timing
 
 The normal startup contract is load-relative, not phase-based: `init` runs synchronously inside

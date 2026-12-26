@@ -66,6 +66,18 @@ local function make_repo(label, versions)
 	return dir
 end
 
+--- A minimal git repository whose plugin/ script runs `script`.
+local function make_plugin_repo(label, script)
+	local dir = new_dir(label)
+	sh({ "git", "init", "-q", "-b", "main" }, dir)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, dir)
+	sh({ "git", "config", "user.name", "yap tests" }, dir)
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), script)
+	sh({ "git", "add", "-A" }, dir)
+	sh({ "git", "commit", "-qm", "initial" }, dir)
+	return dir
+end
+
 --- A local directory plugin (no git), for startup source-order tests.
 local function make_local_plugin(label, order)
 	local dir = new_dir(label)
@@ -1149,6 +1161,83 @@ test("startup: managed start package sources once via packloadall", function()
 			"assert(vim.g.demo_after == 1, 'after count ' .. tostring(vim.g.demo_after))",
 			"assert(vim.g.demo_config == 1, 'config count ' .. tostring(vim.g.demo_config))",
 			"assert(vim.g.demo_version == 'one')",
+		}, "\n")
+	)
+end)
+
+test("startup: managed start dependencies keep native scan order (documented limitation)", function()
+	local dep =
+		make_plugin_repo("managed-start-dep", "vim.g.managed_start_order = (vim.g.managed_start_order or '') .. 'D'\n")
+	local parent =
+		make_plugin_repo("managed-start-parent", "vim.g.managed_start_order = (vim.g.managed_start_order or '') .. 'P'\n")
+	local pack_dir = vim.fs.joinpath(new_dir("pack-managed-start-order"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{ url = "file://" .. parent, name = "aparent", dependencies = { "zdep" } },
+		{ url = "file://" .. dep, name = "zdep" },
+	}, opts)
+	local report = yap.sync()
+	assert(#report.installed == 2 and #report.failed == 0, vim.inspect(report))
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/aparent")) == 1, "parent not installed in start/")
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/zdep")) == 1, "dep not installed in start/")
+
+	run_child(
+		"managed-start-order",
+		table.concat({
+			"yap.setup({",
+			("  { url = 'file://%s', name = 'aparent', dependencies = { 'zdep' }, config = function() vim.g.managed_start_config = (vim.g.managed_start_config or '') .. 'P' end },"):format(
+				parent
+			),
+			("  { url = 'file://%s', name = 'zdep', config = function() vim.g.managed_start_config = (vim.g.managed_start_config or '') .. 'D' end },"):format(
+				dep
+			),
+			("}, { pack_dir = %q })"):format(pack_dir),
+		}, "\n"),
+		table.concat({
+			"local c = yap.get_compiled()",
+			"assert(c.registry.aparent.pack_kind == 'start' and c.registry.zdep.pack_kind == 'start', 'eager dep lost start/')",
+			-- Documented limitation: managed start packages are sourced by Neovim's native scan in name order, not
+			-- dependency order. yap still runs config hooks dependency-first.
+			"assert(vim.g.managed_start_order == 'PD', 'native scan order ' .. tostring(vim.g.managed_start_order))",
+			"assert(vim.g.managed_start_config == 'DP', 'config order ' .. tostring(vim.g.managed_start_config))",
+		}, "\n")
+	)
+end)
+
+test("startup: disabled managed start package still sourced natively (documented limitation)", function()
+	local cond_repo = make_plugin_repo("managed-disabled-cond", "vim.g.managed_disabled_cond = true\n")
+	local enabled_repo = make_plugin_repo("managed-disabled-enabled", "vim.g.managed_disabled_enabled = true\n")
+	local pack_dir = vim.fs.joinpath(new_dir("pack-disabled-managed-start"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{ url = "file://" .. cond_repo, name = "disabled-cond" },
+		{ url = "file://" .. enabled_repo, name = "disabled-enabled" },
+	}, opts)
+	local report = yap.sync()
+	assert(#report.installed == 2 and #report.failed == 0, vim.inspect(report))
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/disabled-cond")) == 1, "cond package not in start/")
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/disabled-enabled")) == 1, "enabled package not in start/")
+
+	run_child(
+		"disabled-managed-start",
+		table.concat({
+			"yap.setup({",
+			("  { url = 'file://%s', name = 'disabled-cond', cond = false, config = function() vim.g.disabled_cond_config = true end },"):format(
+				cond_repo
+			),
+			("  { url = 'file://%s', name = 'disabled-enabled', enabled = false, config = function() vim.g.disabled_enabled_config = true end },"):format(
+				enabled_repo
+			),
+			("}, { pack_dir = %q })"):format(pack_dir),
+		}, "\n"),
+		table.concat({
+			"local c = yap.get_compiled()",
+			"assert(c.cond_ok['disabled-cond'] == false and c.enabled_ok['disabled-enabled'] == false, 'disabled verdict missing')",
+			"assert(vim.g.disabled_cond_config == nil and vim.g.disabled_enabled_config == nil, 'disabled config ran')",
+			-- Documented limitation: Neovim's native start scan does not consult yap's enabled/cond verdicts, so an
+			-- already-installed package under start/ is still sourced.
+			"assert(vim.g.managed_disabled_cond == true, 'native start scan skipped cond=false package')",
+			"assert(vim.g.managed_disabled_enabled == true, 'native start scan skipped enabled=false package')",
 		}, "\n")
 	)
 end)
