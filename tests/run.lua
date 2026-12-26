@@ -3433,6 +3433,34 @@ test("installer: update relocates start/opt, keeps remote refs fresh offline, an
 	assert(vim.json.decode(read(lock_path)).plugins.adopt.rev == head, "unchanged update did not record lock")
 end)
 
+test("installer: sync build failure is isolated and later installs still persist lock/manifest", function()
+	local repo = make_repo("sync-build-isolation", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-sync-build-isolation"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{
+			url = "file://" .. repo,
+			name = "a-bad",
+			lazy = true,
+			build = function()
+				error("build boom")
+			end,
+		},
+		{ url = "file://" .. repo, name = "b-good", lazy = true },
+	}, opts)
+	local report = yap.sync()
+	assert(#report.failed == 1 and report.failed[1].id == "a-bad", vim.inspect(report))
+	assert(vim.tbl_contains(report.installed, "b-good"), vim.inspect(report))
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "opt/a-bad")) == 0, "failed build installed a-bad")
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "opt/b-good")) == 1, "b-good missing")
+	local lock = vim.json.decode(read(lock_path))
+	assert(not lock.plugins["a-bad"] and lock.plugins["b-good"] and lock.plugins["b-good"].rev, vim.inspect(lock))
+	local manifest = vim.json.decode(read(vim.fs.joinpath(pack_dir, ".yap-manifest.json")))
+	assert(not manifest.plugins["a-bad"] and manifest.plugins["b-good"], vim.inspect(manifest))
+	assert(#vim.fn.glob(vim.fs.joinpath(pack_dir, "opt/*.yap-tmp-*"), false, true) == 0, "failed build left temp")
+end)
+
 test("atomic: lockfile writes ignore fixed temp symlinks and clean unique temps", function()
 	local dir = new_dir("atomic-write")
 	local path = vim.fs.joinpath(dir, "data.json")
