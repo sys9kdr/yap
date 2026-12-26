@@ -5521,6 +5521,323 @@ test("mainmod: get_main drains scandir handle on early match and detects C modul
 	assert(mainmod.get_main(dir, "dmain") == "dmain", "C .dll module not detected")
 end)
 
+test("compile: unsupported-only specs with dependencies drop cleanly without dangling deps", function()
+	local spec_lib = require("yap.spec")
+	local compiled = spec_lib.compile({
+		{ import = "my.plugins", dependencies = { "author/dep" } },
+		{ specs = { { "author/x" } }, name = "ghost", dependencies = { { "author/dep2" } } },
+		{ "author/keep", name = "keep" },
+	})
+	assert(vim.tbl_count(compiled.registry) == 1 and compiled.registry.keep, vim.inspect(compiled.registry))
+	assert(
+		compiled.registry.dep == nil and compiled.registry["dep2"] == nil and compiled.registry.ghost == nil,
+		"dropped spec left dependency or ghost ids: " .. vim.inspect(vim.tbl_keys(compiled.registry))
+	)
+	local count = 0
+	for _, d in ipairs(compiled.diagnostics) do
+		if d.id == "yap-020" then
+			count = count + 1
+		end
+	end
+	assert(count == 2, "expected two yap-020 diagnostics: " .. vim.inspect(compiled.diagnostics))
+
+	-- A source-less import/specs entry used as an inline dependency is skipped the same way.
+	local nested = spec_lib.compile({
+		{
+			"author/parent",
+			name = "parent",
+			dependencies = { { import = "my.plugins" }, "author/real" },
+		},
+		{ "author/real", name = "real" },
+	})
+	assert(nested.registry.parent and nested.registry.real, vim.inspect(nested.registry))
+	assert(vim.deep_equal(nested.registry.parent.after, { "real" }), vim.inspect(nested.registry.parent.after))
+	assert(vim.tbl_count(nested.registry) == 2, "unsupported dependency registered a plugin")
+	assert(#nested.diagnostics == 1 and nested.diagnostics[1].id == "yap-020", vim.inspect(nested.diagnostics))
+end)
+
+test("compile: local paths preserve literal env/glob characters and reject NUL before expansion", function()
+	local spec_lib = require("yap.spec")
+	local weird = "$HOME/$YAP_TEST_VAR#h%p[1]{a}*?x"
+	local compiled = spec_lib.compile({
+		{ src = "./" .. weird, name = "dot-rel" },
+		{ src = "../" .. weird, name = "dotdot-rel" },
+		{ dir = "./" .. weird, name = "dot-dir" },
+		{ "author/devliteral", name = "devliteral", dev = "./" .. weird },
+		{ "author/devpathliteral", name = "devpathliteral", dev_path = "../" .. weird },
+	})
+	for _, name in ipairs({ "dot-rel", "dotdot-rel", "dot-dir", "devliteral", "devpathliteral" }) do
+		local entry = compiled.registry[name]
+		assert(entry and entry.local_plugin == true, name .. " was not local: " .. vim.inspect(entry))
+		assert(entry.dir:sub(-#weird) == weird, name .. " path expanded magic chars: " .. tostring(entry.dir))
+		assert(not entry.dir:find("expanded", 1, true), name .. " expanded $YAP_TEST_VAR: " .. tostring(entry.dir))
+	end
+
+	local home = new_dir("local-path-home")
+	with_env({ HOME = home, YAP_TEST_VAR = "expanded" }, function()
+		local home_compiled = spec_lib.compile({
+			{ src = "~/" .. weird, name = "home-rel" },
+			{ "author/homedev", name = "homedev", dev = "~/" .. weird },
+		})
+		for _, name in ipairs({ "home-rel", "homedev" }) do
+			local entry = home_compiled.registry[name]
+			assert(
+				entry and entry.dir == home .. "/" .. weird,
+				name .. " home path mismatch: " .. tostring(entry and entry.dir)
+			)
+		end
+	end)
+
+	local function fails(spec)
+		local ok, err = pcall(spec_lib.compile, { spec })
+		assert(not ok, "expected NUL path rejection")
+		local msg = tostring(err)
+		assert(msg:find("NUL or control", 1, true), "unexpected diagnostic: " .. msg)
+		assert(not msg:find("E976", 1, true), "raw Vim expansion error: " .. msg)
+	end
+	fails({ "~/foo\0bar", name = "nul-src" })
+	fails({ dir = "~/foo\0bar", name = "nul-dir" })
+	fails({ "author/nuldev", name = "nuldev", dev = "~/foo\0bar" })
+end)
+
+test("semver: prerelease .x identifiers and strict git tag selection", function()
+	local semver = require("yap.internal.semver")
+	local git = require("yap.git")
+	local exact = semver.to_semver_range("1.2.3-alpha.x")
+	assert(exact:has("1.2.3-alpha.x"), "prerelease .x did not match itself")
+	assert(not exact:has("1.2.3-alpha"), "prerelease .x collapsed to alpha")
+	local upper_x = semver.to_semver_range("1.2.3-alpha.X")
+	assert(upper_x:has("1.2.3-alpha.x"), "uppercase bound .X did not match lowercase candidate")
+	assert(not upper_x:has("1.2.3-alpha.X"), "uppercase candidate should not match lowercased bound")
+	assert(semver.to_semver_range("1.2.x"):has("1.2.9"), "numeric wildcard core stopped working")
+
+	local stable = semver.to_semver_range("^1.0.0")
+	assert(
+		git.best_tag({ "1.2.3junk", "01.0.0", "abc123", "release-2.0.0", "v1.0.0rc1", "v1.2.3" }, stable) == "v1.2.3",
+		"strict best_tag did not choose the valid tag"
+	)
+	assert(
+		git.best_tag({ "1.2.3junk", "01.0.0", "abc123", "release-2.0.0", "v1.0.0rc1" }, stable) == nil,
+		"lenient tag accepted by best_tag"
+	)
+	assert(
+		git.best_tag({ "1.2.3-alpha", "1.2.3-alpha.x" }, exact) == "1.2.3-alpha.x",
+		"best_tag prerelease .x selection failed"
+	)
+end)
+
+test("compile: rejects control bytes in trigger fields and setup fails without hanging", function()
+	local spec_lib = require("yap.spec")
+	local function fails(spec, needle)
+		local ok, err = pcall(spec_lib.compile, { spec })
+		assert(not ok, "expected failure for " .. vim.inspect(spec))
+		local msg = tostring(err)
+		assert(msg:find(needle, 1, true), ("%s not in %s"):format(needle, msg))
+	end
+	fails({ "author/a", event = "User Bad\0Ev" }, "NUL")
+	fails({ "author/a", event = { "BufRead", "User Bad\1Ev" } }, "control")
+	fails({ "author/a", event = { { event = "BufRead", pattern = "*.rs\0" } } }, "NUL")
+	fails({ "author/a", event = { { event = "BufRead\0", pattern = "*.rs" } } }, "NUL")
+	fails({ "author/a", event = { { event = { "BufRead", "BufNew\0File" } } } }, "NUL")
+	fails({ "author/a", ft = "lua\0" }, "NUL")
+	fails({ "author/a", ft = { "lua", "python\1" } }, "control")
+	fails({ "author/a", cmd = "Bad\0Cmd" }, "NUL")
+	fails({ "author/a", cmd = { "Good", "Bad\nCmd" } }, "control")
+	fails({ "author/a", keys = "<F5>\0" }, "NUL")
+	fails({ "author/a", keys = { { "<F5>", rhs = "x\0y" } } }, "NUL")
+	fails({ "author/a", keys = { { "<F5>", desc = "bad\0desc" } } }, "NUL")
+	fails({ "author/a", keys = { { "<F5>\0", rhs = "x" } } }, "NUL")
+	fails({ "author/a", keys = { { "<F5>", mode = "n\0" } } }, "NUL")
+	fails({ "author/a", keys = { { "<F5>", mode = { "n", "v\1" } } } }, "control")
+	fails({ "author/a", keys = { { "<F5>", ft = "lua\0" } } }, "NUL")
+	local ok_fn, err_fn = pcall(yap.compile, {
+		{
+			"author/fn",
+			name = "fn",
+			cmd = function()
+				return "Bad\0Cmd"
+			end,
+		},
+	})
+	assert(not ok_fn and tostring(err_fn):find("NUL", 1, true), tostring(err_fn))
+
+	run_child(
+		"control-trigger-timeout",
+		"",
+		table.concat({
+			"local ok, err = pcall(yap.setup, { { 'author/ctrl', name = 'ctrl', event = 'User Bad' .. string.char(0) .. 'Ev', keys = { { '<F5>' .. string.char(0), rhs = 'x' } } } })",
+			"assert(not ok, 'setup accepted control trigger')",
+			"assert(tostring(err):find('NUL', 1, true), tostring(err))",
+		}, "\n"),
+		nil,
+		15000
+	)
+end)
+
+test("compile: dev root slashes, dev='' patterns, pack_dir views, SCP remotes and silent diagnostics", function()
+	local spec_lib = require("yap.spec")
+	local dev_root = new_dir("dev-root-slash")
+	local slashed = spec_lib.compile({ { "author/foo", dev = true } }, { dev_root = dev_root .. "///" })
+	assert(slashed.registry.foo.dir == dev_root .. "/foo", "dev_root trailing slash: " .. slashed.registry.foo.dir)
+	local rooted = spec_lib.compile({ { "author/foo", dev = true } }, { dev_root = "/" })
+	assert(rooted.registry.foo.dir == "/foo", "dev_root root: " .. rooted.registry.foo.dir)
+
+	local pattern_root = new_dir("dev-empty-pattern")
+	local empty_dev = spec_lib.compile(
+		{ { "author/patterned", dev = "" } },
+		{ dev = { path = pattern_root, patterns = { "author/" } } }
+	)
+	local patterned = empty_dev.registry.patterned
+	assert(
+		patterned.local_plugin == true and patterned.dir == pattern_root .. "/patterned",
+		"dev='' blocked pattern match: " .. vim.inspect(patterned)
+	)
+	assert(patterned.dev == nil, "dev='' must normalize entry.dev to nil: " .. vim.inspect(patterned.dev))
+	local absent_dev = spec_lib.compile({ { "author/plain", dev = "" } })
+	assert(
+		absent_dev.registry.plain.local_plugin == false and absent_dev.registry.plain.dev == nil,
+		"dev='' did not behave as absent: " .. vim.inspect(absent_dev.registry.plain)
+	)
+
+	local pack_base = new_dir("packdir-function-trigger")
+	local pack_dir = vim.fs.joinpath(pack_base, "pack", "yap")
+	local seen_setup
+	yap.setup({
+		{
+			"author/demo",
+			name = "demo",
+			lazy = false,
+			event = function(plugin)
+				seen_setup = plugin.dir
+				return "User PackDirSetup"
+			end,
+		},
+	}, { pack_dir = pack_dir .. "///" })
+	assert(seen_setup == pack_dir .. "/start/demo", "setup function view pack_dir: " .. tostring(seen_setup))
+	local seen_compile
+	spec_lib.compile({
+		{
+			"author/demo2",
+			name = "demo2",
+			lazy = true,
+			cmd = function(plugin)
+				seen_compile = plugin.dir
+				return "PackDirCompileCmd"
+			end,
+		},
+	}, { pack_dir = pack_dir .. "/" })
+	assert(seen_compile == pack_dir .. "/opt/demo2", "compile function view pack_dir: " .. tostring(seen_compile))
+	local home = new_dir("packdir-home")
+	with_env({ HOME = home }, function()
+		local seen_home
+		spec_lib.compile({
+			{
+				"author/demo3",
+				name = "demo3",
+				lazy = true,
+				cmd = function(plugin)
+					seen_home = plugin.dir
+					return "PackDirHomeCmd"
+				end,
+			},
+		}, { pack_dir = "~/custom/pack/yap/" })
+		assert(seen_home == home .. "/custom/pack/yap/opt/demo3", "tilde pack_dir: " .. tostring(seen_home))
+	end)
+
+	local scp = spec_lib.compile({
+		{ "git@github.com:author/repo.git", name = "scp-git" },
+		{ "user@example.com:author/repo.git", name = "scp-user" },
+		{ "example.com:author/repo.git", name = "scp-host" },
+		{ "author/repo", name = "github-short" },
+	})
+	assert(scp.registry["scp-git"].src == "git@github.com:author/repo.git", scp.registry["scp-git"].src)
+	assert(scp.registry["scp-user"].src == "user@example.com:author/repo.git", scp.registry["scp-user"].src)
+	assert(scp.registry["scp-host"].src == "example.com:author/repo.git", scp.registry["scp-host"].src)
+	assert(scp.registry["github-short"].src == "https://github.com/author/repo", scp.registry["github-short"].src)
+
+	local quiet = spec_lib.compile({
+		{ "author/quiet", name = "quiet", silent = true, import = "my.plugins" },
+		{ import = "my.plugins2", silent = true },
+		{ "author/quiet2", name = "quiet2", silent = true, optional = true },
+		{ "author/quiet3", name = "quiet3", silent = true, keys = { { "<F5>", desc = "x", foo = 1 } } },
+		{ "author/quiet4", name = "quiet4", silent = true, dir = "/tmp/x", build = "echo hi" },
+		{ "author/quiet5", name = "quiet5", silent = true, after = { "nope" } },
+		{ "author/quiet6", name = "quiet6", silent = true, dev = "" },
+		{
+			"author/quiet7",
+			name = "quiet7",
+			silent = true,
+			cmd = function()
+				error("boom")
+			end,
+		},
+	})
+	assert(#quiet.diagnostics == 0, "silent plugin emitted compile diagnostics: " .. vim.inspect(quiet.diagnostics))
+	local loud = spec_lib.compile({ { "author/loud", name = "loud", optional = true } })
+	assert(#loud.diagnostics == 1 and loud.diagnostics[1].id == "yap-020", vim.inspect(loud.diagnostics))
+	local ok_err, err_msg = pcall(spec_lib.compile, {
+		{ "author/bad", name = "bad", silent = true, cmd = "Bad\0Cmd" },
+	})
+	assert(not ok_err and tostring(err_msg):find("NUL", 1, true), tostring(err_msg))
+end)
+
+test("compile: duplicate key bindings within one plugin use the last declaration", function()
+	local compiled = yap.compile({
+		{
+			"author/dup",
+			name = "dup",
+			keys = {
+				{ "<F5>", rhs = "first", desc = "first" },
+				{ "<F5>", rhs = "second", desc = "second" },
+			},
+		},
+	})
+	local variants = compiled.routes.keys["<F5>"] or {}
+	assert(#variants == 1, "duplicate key left multiple variants: " .. vim.inspect(variants))
+	assert(
+		variants[1].rhs == "second" and variants[1].desc == "second" and vim.deep_equal(variants[1].ids, { "dup" }),
+		"last duplicate declaration did not win: " .. vim.inspect(variants)
+	)
+	assert(#compiled.diagnostics == 0, "same-plugin duplicate warned: " .. vim.inspect(compiled.diagnostics))
+
+	local equiv = yap.compile({
+		{
+			"author/dup2",
+			name = "dup2",
+			keys = {
+				{ "<C-h>", rhs = "first" },
+				{ "<c-H>", rhs = "second" },
+			},
+		},
+	})
+	local found = 0
+	for _, list in pairs(equiv.routes.keys) do
+		for _, variant in ipairs(list) do
+			if vim.tbl_contains(variant.ids, "dup2") then
+				found = found + 1
+				assert(variant.rhs == "second", "equivalent lhs duplicate not last: " .. vim.inspect(variant))
+			end
+		end
+	end
+	assert(found == 1, "equivalent lhs duplicate left " .. found .. " variants")
+
+	local dir = new_dir("dup-key-child")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.dup_key_plugin = true\n")
+	run_child(
+		"dup-key-child",
+		table.concat({
+			"yap.setup({ { dir = " .. ("%q"):format(dir) .. ", name = 'dup-key', keys = {",
+			"  { '<F5>', rhs = 'first', desc = 'first' },",
+			"  { '<F5>', rhs = 'second', desc = 'second' },",
+			"} } })",
+		}, "\n"),
+		table.concat({
+			"local map = vim.fn.maparg('<F5>', 'n', false, true)",
+			"assert(map.desc == 'second', 'plan kept first duplicate mapping: ' .. tostring(map.desc))",
+		}, "\n")
+	)
+end)
+
 --------------------------------------------------------------------------
 -- Runner (sequential, sharded, or cost-balanced parallel workers)
 ---------------------------------------------------------------------------

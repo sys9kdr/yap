@@ -235,15 +235,76 @@ local function spec_identity(name, base_src)
 	return derive_name(base_src)
 end
 
---- Expand a leading "~". Byte test, not `:match("^~")`: LuaJIT patterns run
---- interpreted (~50 ns vs sub-ns on this hot path).
+--- Expand only a leading "~" (or "~user") without letting Vim expand `$VAR`, backticks, or glob metacharacters
+--- elsewhere in the path. A path containing control bytes is returned untouched so validation reports it cleanly.
 ---@param path string
 ---@return string
 local function expand_home(path)
-	if path:byte(1) == 126 then -- "~"
-		return vim.fn.expand(path)
+	if path:byte(1) ~= 126 then -- "~"
+		return path
 	end
-	return path
+	if path:find("%c") then
+		return path
+	end
+	local b2 = path:byte(2)
+	if b2 == nil then
+		return vim.fn.expand("~")
+	end
+	if b2 == 47 then -- "~/"
+		return vim.fn.expand("~") .. path:sub(2)
+	end
+	local slash = path:find("/", 2, true)
+	local head = slash and path:sub(1, slash - 1) or path
+	-- Only "~user" with a plain username may be handed to Vim; "~$VAR"/"~*" stay literal.
+	if not head:match("^~[%w_%.%-]+$") then
+		return path
+	end
+	local expanded = vim.fn.expand(head)
+	if slash then
+		return expanded .. path:sub(slash)
+	end
+	return expanded
+end
+
+--- A spec that only imports/specs other plugins has no yap equivalent and no plugin source.
+---@param spec table
+---@return boolean
+local function is_unsupported_only(spec)
+	return spec[1] == nil
+		and spec.src == nil
+		and spec.dir == nil
+		and spec.url == nil
+		and (spec.import ~= nil or spec.specs ~= nil)
+end
+
+--- Normalize a package root exactly like setup() does: expand a leading "~", collapse separators without expanding
+--- literal environment/glob text, and reject unusable roots. Shared by init and compile so function trigger plugin
+--- views and annotated install paths cannot disagree.
+---@param pack_dir any
+---@param prefix string
+---@return string
+local function normalize_pack_dir(pack_dir, prefix)
+	if type(pack_dir) ~= "string" or pack_dir == "" then
+		error(prefix .. "pack_dir must be a non-empty string", 0)
+	end
+	local expanded = expand_home(pack_dir)
+	local normalized = vim.fs.normalize(expanded, { expand_env = false }):gsub("/+$", "")
+	if normalized == "" then
+		error(prefix .. "pack_dir must be a directory", 0)
+	end
+	return normalized
+end
+
+--- Join a dev root and plugin id without producing `//` for a root or trailing slash.
+---@param root string
+---@param leaf string
+---@return string
+local function join_path(root, leaf)
+	local trimmed = root:gsub("/+$", "")
+	if trimmed == "" then
+		return "/" .. leaf
+	end
+	return trimmed .. "/" .. leaf
 end
 
 --- Git URL/helper syntaxes that must not be treated as a GitHub shorthand.
@@ -253,34 +314,50 @@ local function is_url_src(src)
 	if src:sub(1, 4) == "git@" or src:sub(1, 5) == "ext::" then
 		return true
 	end
-	if not src:find(":", 1, true) then
+	local colon = src:find(":", 1, true)
+	if not colon then
 		return false
 	end
 	local n = #src
-	if n >= 4 then
-		local b = src:byte(1)
-		if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) then
-			local i = 2
-			while i <= n do
-				local c = src:byte(i)
-				if c == 58 then -- ":"
-					return i + 2 <= n and src:byte(i + 1) == 47 and src:byte(i + 2) == 47
-				elseif
-					(c >= 65 and c <= 90)
-					or (c >= 97 and c <= 122)
-					or (c >= 48 and c <= 57)
-					or c == 43
-					or c == 45
-					or c == 46
-				then
-					i = i + 1
-				else
-					return false
+	-- Standard scheme:// syntax.
+	local b = src:byte(1)
+	if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) then
+		local i = 2
+		while i <= n do
+			local c = src:byte(i)
+			if c == 58 then -- ":"
+				if i + 2 <= n and src:byte(i + 1) == 47 and src:byte(i + 2) == 47 then
+					return true
 				end
+				break
+			elseif
+				(c >= 65 and c <= 90)
+				or (c >= 97 and c <= 122)
+				or (c >= 48 and c <= 57)
+				or c == 43
+				or c == 45
+				or c == 46
+			then
+				i = i + 1
+			else
+				break
 			end
 		end
 	end
-	return false
+	-- SCP-style `[user@]host:path` (no slash before the colon).
+	local slash = src:find("[/\\]", 1, true)
+	if slash and slash < colon then
+		return false
+	end
+	if colon == 1 or colon == n then
+		return false
+	end
+	local authority = src:sub(1, colon - 1)
+	local user, host = authority:match("^([^@]+)@(.+)$")
+	if user then
+		return not user:find("[%s@]") and not host:find("[%s@]")
+	end
+	return authority:match("^[%w%.%-_]+$") ~= nil
 end
 
 --- Resolve the remote source fields (`url` wins over `src`). Returns nil when only `dir` is present.
@@ -294,7 +371,7 @@ local function resolve_remote(src, url)
 	if src then
 		local b1, b2, b3 = src:byte(1, 3)
 		if b1 == 126 then -- "~"
-			return vim.fn.expand(src)
+			return expand_home(src)
 		elseif b1 == 47 or b1 == 46 then -- "/" or "."
 			return src
 		elseif b2 == 58 and ((b1 >= 65 and b1 <= 90) or (b1 >= 97 and b1 <= 122)) and (b3 == 47 or b3 == 92) then
@@ -322,11 +399,13 @@ end
 ---@param path string
 ---@return string
 local function normalize_local_dir(path)
+	path = expand_home(path)
 	if path:byte(1) == 47 then -- absolute Unix path
 		local stripped = path:gsub("/+$", "")
 		return stripped == "" and "/" or stripped
 	end
-	local expanded = vim.fn.fnamemodify(vim.fn.expand(path), ":p")
+	-- fnamemodify(':p') makes a relative path absolute without expanding `$VAR`, backticks, or glob characters.
+	local expanded = vim.fn.fnamemodify(path, ":p")
 	local stripped = expanded:gsub("[/\\]+$", "")
 	if stripped == "" and (expanded:byte(1) == 47 or expanded:byte(1) == 92) then
 		return "/"
@@ -525,10 +604,47 @@ local function same_key_options(variant, ke)
 		and variant.unique == ke.unique
 end
 
+--- Remove this plugin's id from every variant for the equivalent key/mode/ft, deleting variants and keys that become
+--- empty. Equivalent spellings such as `<C-h>` / `<c-H>` share lazy.nvim's termcoded handler id.
+---@param route_map table
+---@param lhs string
+---@param mode string
+---@param want string
+---@param plugin_id string
+local function remove_plugin_key_variants(route_map, lhs, mode, want, plugin_id)
+	local canon = canonical_lhs(lhs)
+	local matching = {}
+	for existing_lhs in pairs(route_map) do
+		if existing_lhs == lhs or canonical_lhs(existing_lhs) == canon then
+			matching[#matching + 1] = existing_lhs
+		end
+	end
+	for _, existing_lhs in ipairs(matching) do
+		local variants = route_map[existing_lhs]
+		for k = #variants, 1, -1 do
+			local variant = variants[k]
+			if variant.mode == mode and ft_id(variant.ft) == want then
+				for n = #variant.ids, 1, -1 do
+					if variant.ids[n] == plugin_id then
+						table.remove(variant.ids, n)
+					end
+				end
+				if #variant.ids == 0 then
+					table.remove(variants, k)
+				end
+			end
+		end
+		if #variants == 0 then
+			route_map[existing_lhs] = nil
+		end
+	end
+end
+
 --- One variant per (lhs, mode, ft, options); a `mode` array expands in declaration order. Each variant is an
 --- independent trigger map, so an n-mode press cannot fire a v-only declaration. Options are kept per plugin entry so
 --- a disabled plugin's rhs/desc cannot leak to an active plugin sharing the key; plan.lua unions active entries.
---- `rhs = false` removes this plugin's earlier binding for the equivalent key/mode/ft in declaration order.
+--- Within one plugin, the last declaration for the same effective key/mode/ft wins; `rhs = false` removes this
+--- plugin's earlier binding for the equivalent key/mode/ft in declaration order.
 local function add_to_key_route(route_map, keys, plugin_id, warn)
 	for i = 1, #keys do
 		local ke = keys[i]
@@ -550,38 +666,11 @@ local function add_to_key_route(route_map, keys, plugin_id, warn)
 					ft = copy_array(ft)
 				end
 				local want = ft_id(ft)
-				if ke.rhs == false then
-					-- lazy.nvim resolves a plugin's own keys into an id-keyed map: a later false removes this plugin's
-					-- id (declaration order matters within the list), and a later binding re-adds it. A shared variant
-					-- only loses this plugin's id; other plugins keep the key. Match equivalent spellings such as
-					-- `<C-h>` / `<c-H>` because lazy's handler id is termcoded.
-					local canon = canonical_lhs(lhs)
-					local matching = {}
-					for existing_lhs in pairs(route_map) do
-						if existing_lhs == lhs or canonical_lhs(existing_lhs) == canon then
-							matching[#matching + 1] = existing_lhs
-						end
-					end
-					for _, existing_lhs in ipairs(matching) do
-						local variants = route_map[existing_lhs]
-						for k = #variants, 1, -1 do
-							local variant = variants[k]
-							if variant.mode == mode and ft_id(variant.ft) == want then
-								for n = #variant.ids, 1, -1 do
-									if variant.ids[n] == plugin_id then
-										table.remove(variant.ids, n)
-									end
-								end
-								if #variant.ids == 0 then
-									table.remove(variants, k)
-								end
-							end
-						end
-						if #variants == 0 then
-							route_map[existing_lhs] = nil
-						end
-					end
-				else
+				-- lazy.nvim resolves a plugin's own keys into an id-keyed map: a later declaration (including false)
+				-- replaces/removes this plugin's id, and a later binding re-adds it. A shared variant only loses this
+				-- plugin's id; other plugins keep the key.
+				remove_plugin_key_variants(route_map, lhs, mode, want, plugin_id)
+				if ke.rhs ~= false then
 					local variants = route_map[lhs]
 					if not variants then
 						variants = {}
@@ -743,6 +832,9 @@ end
 -- Probed by name instead of iterating UNSUPPORTED_FIELDS: every spec passes through here and the common case
 -- supports everything, so a pairs iterator over the table is pure cost unless a field actually fires.
 local function warn_unsupported(spec, idx, spec_id, warned, notify)
+	if spec.silent == true then
+		return
+	end
 	if spec.optional ~= nil then
 		report_unsupported("optional", idx, spec_id, warned, notify)
 	end
@@ -864,6 +956,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 	elseif event == "" then
 		-- Would match everything (FileType "") or raise at plan time.
 		bad("event", "must not be empty")
+	elseif type(event) == "string" then
+		local reason = unsafe_text_reason(event)
+		if reason then
+			bad("event", reason)
+		end
 	end
 	if type(ft_value) == "function" then
 		if not allow_functions then
@@ -873,6 +970,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 		bad("ft", "must be a string or array")
 	elseif ft_value == "" then
 		bad("ft", "must not be empty")
+	elseif type(ft_value) == "string" then
+		local reason = unsafe_text_reason(ft_value)
+		if reason then
+			bad("ft", reason)
+		end
 	end
 	if type(cmd_value) == "function" then
 		if not allow_functions then
@@ -882,6 +984,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 		bad("cmd", "must be a string or array")
 	elseif cmd_value == "" then
 		bad("cmd", "must not be empty")
+	elseif type(cmd_value) == "string" then
+		local reason = unsafe_text_reason(cmd_value)
+		if reason then
+			bad("cmd", reason)
+		end
 	end
 	if type(keys_value) == "function" then
 		if not allow_functions then
@@ -891,6 +998,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 		bad("keys", "must be a string or array")
 	elseif keys_value == "" then
 		bad("keys", "must not be empty")
+	elseif type(keys_value) == "string" then
+		local reason = unsafe_text_reason(keys_value)
+		if reason then
+			bad("keys", reason)
+		end
 	end
 
 	if type(event) == "table" then
@@ -899,6 +1011,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 			if type(ev) == "string" then
 				if ev == "" then
 					bad(label, "event must not be empty")
+				else
+					local reason = unsafe_text_reason(ev)
+					if reason then
+						bad(label, "event " .. reason)
+					end
 				end
 			elseif type(ev) == "table" then
 				local n = dense_array_len(ev)
@@ -913,6 +1030,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 							bad(label, "event must be a string or string[]")
 						elseif e == "" then
 							bad(label, "event must not be empty")
+						else
+							local reason = unsafe_text_reason(e)
+							if reason then
+								bad(label, "event " .. reason)
+							end
 						end
 					end
 				end
@@ -924,6 +1046,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 				if type(pattern) == "string" then
 					if pattern == "" then
 						bad(label, "pattern must not be empty")
+					else
+						local reason = unsafe_text_reason(pattern)
+						if reason then
+							bad(label, "pattern " .. reason)
+						end
 					end
 				elseif type(pattern) == "table" then
 					local n = dense_array_len(pattern)
@@ -938,6 +1065,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 								bad(label, "pattern must be a string or string[]")
 							elseif pat == "" then
 								bad(label, "pattern must not be empty")
+							else
+								local reason = unsafe_text_reason(pat)
+								if reason then
+									bad(label, "pattern " .. reason)
+								end
 							end
 						end
 					end
@@ -974,6 +1106,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 										bad(label .. "[" .. j .. "]", "event must be a string")
 									elseif ev == "" then
 										bad(label .. "[" .. j .. "]", "event must not be empty")
+									else
+										local reason = unsafe_text_reason(ev)
+										if reason then
+											bad(label .. "[" .. j .. "]", "event " .. reason)
+										end
 									end
 								end
 							end
@@ -984,6 +1121,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 						bad(label, "must be a string, event list, or { event, pattern } table")
 					elseif item == "" then
 						bad(label, "must not be empty")
+					else
+						local reason = unsafe_text_reason(item)
+						if reason then
+							bad(label, reason)
+						end
 					end
 				end
 			end
@@ -1001,6 +1143,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 					bad("ft[" .. i .. "]", "must be a string")
 				elseif item == "" then
 					bad("ft[" .. i .. "]", "must not be empty")
+				else
+					local reason = unsafe_text_reason(item)
+					if reason then
+						bad("ft[" .. i .. "]", reason)
+					end
 				end
 			end
 		end
@@ -1016,6 +1163,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 					bad("cmd[" .. i .. "]", "must be a string")
 				elseif item == "" then
 					bad("cmd[" .. i .. "]", "must not be empty")
+				else
+					local reason = unsafe_text_reason(item)
+					if reason then
+						bad("cmd[" .. i .. "]", reason)
+					end
 				end
 			end
 		end
@@ -1032,9 +1184,19 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 					local lhs = item.lhs or item[1]
 					if type(lhs) ~= "string" or lhs == "" then
 						bad("keys[" .. i .. "]", "must have a non-empty lhs (string)")
+					else
+						local reason = unsafe_text_reason(lhs)
+						if reason then
+							bad("keys[" .. i .. "].lhs", reason)
+						end
 					end
 					if item.desc ~= nil and type(item.desc) ~= "string" then
 						bad("keys[" .. i .. "].desc", "must be a string")
+					elseif type(item.desc) == "string" then
+						local reason = unsafe_text_reason(item.desc)
+						if reason then
+							bad("keys[" .. i .. "].desc", reason)
+						end
 					end
 					-- rhs is string|fun|false (plus vim.NIL from JSON null). Anything else would fail later inside
 					-- nvim_replace_termcodes; reject it now.
@@ -1045,6 +1207,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 					local is_nil = rhs ~= nil and vim.NIL ~= nil and rhs == vim.NIL
 					if rhs ~= nil and not is_nil and rhs ~= false and type(rhs) ~= "string" and type(rhs) ~= "function" then
 						bad("keys[" .. i .. "].rhs", "must be a string, function, false, or vim.NIL")
+					elseif type(rhs) == "string" then
+						local reason = unsafe_text_reason(rhs)
+						if reason then
+							bad("keys[" .. i .. "].rhs", reason)
+						end
 					end
 					for _, field in ipairs(KEY_BOOLEAN_OPTIONS) do
 						local value = item[field]
@@ -1056,6 +1223,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 						if type(item.ft) == "string" then
 							if item.ft == "" then
 								bad("keys[" .. i .. "].ft", "must not be empty")
+							else
+								local reason = unsafe_text_reason(item.ft)
+								if reason then
+									bad("keys[" .. i .. "].ft", reason)
+								end
 							end
 						elseif type(item.ft) == "table" then
 							local n = dense_array_len(item.ft)
@@ -1070,6 +1242,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 										bad("keys[" .. i .. "].ft", "must be a string or string[]")
 									elseif ft == "" then
 										bad("keys[" .. i .. "].ft", "must not contain empty filetypes")
+									else
+										local reason = unsafe_text_reason(ft)
+										if reason then
+											bad("keys[" .. i .. "].ft", reason)
+										end
 									end
 								end
 							end
@@ -1081,11 +1258,28 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 					-- plugin stays lazy. Match it instead of rejecting.
 					if item.mode ~= nil and type(item.mode) ~= "string" and not is_string_array(item.mode) then
 						bad("keys[" .. i .. "]", "mode must be a string or string[]")
+					elseif type(item.mode) == "string" then
+						local reason = unsafe_text_reason(item.mode)
+						if reason then
+							bad("keys[" .. i .. "].mode", reason)
+						end
+					elseif type(item.mode) == "table" then
+						for j = 1, #item.mode do
+							local reason = unsafe_text_reason(item.mode[j])
+							if reason then
+								bad("keys[" .. i .. "].mode", reason)
+							end
+						end
 					end
 				elseif type(item) ~= "string" then
 					bad("keys[" .. i .. "]", "must be a string or an entry table")
 				elseif item == "" then
 					bad("keys[" .. i .. "]", "must not be empty")
+				else
+					local reason = unsafe_text_reason(item)
+					if reason then
+						bad("keys[" .. i .. "]", reason)
+					end
 				end
 			end
 		end
@@ -1192,7 +1386,7 @@ local function validate_spec(spec, idx, warned, notify, warn)
 
 	warn_unsupported(spec, idx, spec_id, warned, notify)
 
-	if type(spec.keys) == "table" then
+	if type(spec.keys) == "table" and spec.silent ~= true then
 		local dropped = dropped_key_options(spec.keys)
 		if dropped then
 			notify(
@@ -1206,7 +1400,9 @@ local function validate_spec(spec, idx, warned, notify, warn)
 		if type(spec.dev) ~= "boolean" and type(spec.dev) ~= "string" then
 			err("dev must be a boolean or string")
 		elseif spec.dev == "" then
-			warn(("spec [%d] (%s) has dev='' — ignored"):format(idx, spec_id))
+			if spec.silent ~= true then
+				warn(("spec [%d] (%s) has dev='' — ignored"):format(idx, spec_id))
+			end
 		elseif type(spec.dev) == "string" then
 			local reason = unsafe_text_reason(spec.dev)
 			if reason then
@@ -1605,43 +1801,53 @@ local function compile(specs, opts)
 	local cached_src = {}
 	local cached_remote = {}
 	for _, spec in ipairs(specs) do
-		local raw_src = spec[1] or spec.src
-		local base = raw_src or spec.dir or spec.url
-		local name, name_reason
-		if spec.name ~= nil or base then
-			name, name_reason = spec_identity(spec.name, base)
-		end
-		if name then
-			spec_names[name] = true
-			cached_name[spec] = name
-			if name_reason then
-				cached_name_reason[spec] = name_reason
+		if not is_unsupported_only(spec) then
+			local raw_src = spec[1] or spec.src
+			local base = raw_src or spec.dir or spec.url
+			local name, name_reason
+			if spec.name ~= nil or base then
+				name, name_reason = spec_identity(spec.name, base)
 			end
-		end
-		if base then
-			-- Malformed source fields are reported by validate_spec below; do not crash resolving them here.
-			local src_str = type(raw_src) == "string" and raw_src or nil
-			local url_str = type(spec.url) == "string" and spec.url or nil
-			local remote = (src_str or url_str) and resolve_remote(src_str, url_str) or nil
-			local resolved
-			if type(spec.dir) == "string" then
-				resolved = expand_home(spec.dir)
-			else
-				resolved = remote
-			end
-			if resolved then
-				cached_src[spec] = resolved
-				if name then
-					spec_srcs[resolved] = name
+			if name then
+				spec_names[name] = true
+				cached_name[spec] = name
+				if name_reason then
+					cached_name_reason[spec] = name_reason
 				end
 			end
-			if remote then
-				cached_remote[spec] = remote
+			if base then
+				-- Malformed source fields are reported by validate_spec below; do not crash resolving them here.
+				local src_str = type(raw_src) == "string" and raw_src or nil
+				local url_str = type(spec.url) == "string" and spec.url or nil
+				local dir_str = type(spec.dir) == "string" and spec.dir or nil
+				-- Validate control bytes before any path expansion so malformed paths like "~/a\0b" get a diagnostic.
+				local unsafe = (src_str and unsafe_text_reason(src_str))
+					or (url_str and unsafe_text_reason(url_str))
+					or (dir_str and unsafe_text_reason(dir_str))
+				if not unsafe then
+					local remote = (src_str or url_str) and resolve_remote(src_str, url_str) or nil
+					local resolved
+					if dir_str then
+						resolved = expand_home(dir_str)
+					else
+						resolved = remote
+					end
+					if resolved then
+						cached_src[spec] = resolved
+						if name then
+							spec_srcs[resolved] = name
+						end
+					end
+					if remote then
+						cached_remote[spec] = remote
+					end
+				end
 			end
 		end
 	end
 
 	local expanded = {}
+	local expanded_idx = {}
 	local expanded_names = {}
 	local expanded_srcs = {}
 	-- Diagnostics are data: compile never notifies. Known-difference messages are deduped per compile (issue #12); the
@@ -1659,6 +1865,9 @@ local function compile(specs, opts)
 		kd_notified[key] = true
 		diagnostics[#diagnostics + 1] = { id = id, detail = detail }
 	end
+	-- Deduped per field per compile: one message per field, so N specs sharing a field do not produce N diagnostics. The
+	-- first offending spec is named in the message.
+	local warned = {}
 	-- `after` names derived from deps live here, not on user specs: a spec table may be passed to lazy.nvim later.
 	local dep_after = {}
 	-- Inline dependency graph: top-level specs stay active per their own verdict; an expanded inline dep is active
@@ -1667,11 +1876,28 @@ local function compile(specs, opts)
 	local inline_specs
 	local dep_parents_by_id
 
+	-- import/specs-only specs have no yap equivalent and no plugin source: report yap-020 consistently and drop them
+	-- before dependency expansion so their dependencies are neither expanded nor left dangling. Specs that also carry
+	-- a source still register normally after the same diagnostic.
+	local top_specs = {}
+	local top_idx = {}
+	for idx, spec in ipairs(specs) do
+		if is_unsupported_only(spec) then
+			local raw = spec.import ~= nil and spec.import or spec.specs
+			local spec_id = type(raw) == "string" and raw or (spec.import ~= nil and "import" or "specs")
+			warn_unsupported(spec, idx, spec_id, warned, notify_kd)
+		else
+			top_specs[#top_specs + 1] = spec
+			top_idx[#top_idx + 1] = idx
+		end
+	end
+
 	--- Expand one spec's dependencies recursively, deepest first, so `after` always points at a registered id. Top-level
 	--- names are referenced, not re-registered (lazy.nvim's fragment merge is out of scope).
 	---@param spec table
 	---@param label string
-	local function expand_dependencies(spec, label)
+	---@param idx integer
+	local function expand_dependencies(spec, label, idx)
 		-- lazy.nvim skips deps of a plugin disabled at compile time. Function-valued cond/enabled cannot be decided here,
 		-- so expand and let the plan skip the parent.
 		if spec.dependencies == nil or spec.enabled == false or spec.cond == false then
@@ -1692,59 +1918,68 @@ local function compile(specs, opts)
 				error(label .. ": dependencies[" .. i .. "] must be a string or spec table", 0)
 			end
 			local dep_spec = type(dep) == "string" and { dep } or dep
-			-- Same derivation as the compile loop, so dir/url-only inline deps resolve to the id the registry will use.
-			local dep_raw_src = dep_spec[1] or dep_spec.src
-			local dep_base = dep_raw_src or dep_spec.dir or dep_spec.url
-			local dep_name, dep_name_reason = spec_identity(dep_spec.name, dep_base or "")
-			local dep_src
-			if dep_base then
-				local ok, resolved = pcall(resolve_src, dep_raw_src, dep_spec.dir, dep_spec.url)
-				if ok then
-					dep_src = resolved
-				end
-			end
-			-- Prefer a top-level spec by name, then by resolved source (a renamed spec must not be re-registered under its
-			-- repo name), then an already-expanded dep.
-			local existing_top = (spec_names[dep_name] and dep_name) or (dep_src and spec_srcs[dep_src])
-			local existing_expanded = (dep_src and expanded_srcs[dep_src]) or (expanded_names[dep_name] and dep_name)
-			local target = existing_top or existing_expanded or dep_name
-			if parent_id then
-				dep_parents_by_id = dep_parents_by_id or {}
-				local parents = dep_parents_by_id[target]
-				if not parents then
-					parents = {}
-					dep_parents_by_id[target] = parents
-				end
-				if not contains(parents, parent_id) then
-					parents[#parents + 1] = parent_id
-				end
-			end
-			if not contains(dep_names, target) then
-				dep_names[#dep_names + 1] = target
-				if not existing_top and not existing_expanded then
-					-- Mark before recursing so a cycle references the in-flight spec instead of recursing forever.
-					expanded_names[dep_name] = true
-					cached_name[dep_spec] = dep_name
-					if dep_name_reason then
-						cached_name_reason[dep_spec] = dep_name_reason
+			if is_unsupported_only(dep_spec) then
+				local raw = dep_spec.import ~= nil and dep_spec.import or dep_spec.specs
+				local dep_spec_id = type(raw) == "string" and raw or (dep_spec.import ~= nil and "import" or "specs")
+				warn_unsupported(dep_spec, idx, dep_spec_id, warned, notify_kd)
+			else
+				-- Same derivation as the compile loop, so dir/url-only inline deps resolve to the id the registry will use.
+				local dep_raw_src = dep_spec[1] or dep_spec.src
+				local dep_base = dep_raw_src or dep_spec.dir or dep_spec.url
+				local dep_name, dep_name_reason = spec_identity(dep_spec.name, dep_base or "")
+				local dep_src
+				if dep_base then
+					local ok, resolved = pcall(resolve_src, dep_raw_src, dep_spec.dir, dep_spec.url)
+					if ok then
+						dep_src = resolved
 					end
-					if dep_src then
-						expanded_srcs[dep_src] = dep_name
-						cached_src[dep_spec] = dep_src
+				end
+				-- Prefer a top-level spec by name, then by resolved source (a renamed spec must not be re-registered under its
+				-- repo name), then an already-expanded dep.
+				local existing_top = (spec_names[dep_name] and dep_name) or (dep_src and spec_srcs[dep_src])
+				local existing_expanded = (dep_src and expanded_srcs[dep_src]) or (expanded_names[dep_name] and dep_name)
+				local target = existing_top or existing_expanded or dep_name
+				if parent_id then
+					dep_parents_by_id = dep_parents_by_id or {}
+					local parents = dep_parents_by_id[target]
+					if not parents then
+						parents = {}
+						dep_parents_by_id[target] = parents
 					end
-					expand_dependencies(dep_spec, ("dependency %q"):format(dep_name))
-					inline_specs = inline_specs or {}
-					inline_specs[dep_spec] = true
-					expanded[#expanded + 1] = dep_spec
+					if not contains(parents, parent_id) then
+						parents[#parents + 1] = parent_id
+					end
+				end
+				if not contains(dep_names, target) then
+					dep_names[#dep_names + 1] = target
+					if not existing_top and not existing_expanded then
+						-- Mark before recursing so a cycle references the in-flight spec instead of recursing forever.
+						expanded_names[dep_name] = true
+						cached_name[dep_spec] = dep_name
+						if dep_name_reason then
+							cached_name_reason[dep_spec] = dep_name_reason
+						end
+						if dep_src then
+							expanded_srcs[dep_src] = dep_name
+							cached_src[dep_spec] = dep_src
+						end
+						expand_dependencies(dep_spec, ("dependency %q"):format(dep_name), idx)
+						inline_specs = inline_specs or {}
+						inline_specs[dep_spec] = true
+						expanded[#expanded + 1] = dep_spec
+						expanded_idx[#expanded] = idx
+					end
 				end
 			end
 		end
 		dep_after[spec] = dep_names
 	end
 
-	for idx, spec in ipairs(specs) do
-		expand_dependencies(spec, "spec [" .. idx .. "]")
+	for pos, spec in ipairs(top_specs) do
+		local idx = top_idx[pos]
+		expand_dependencies(spec, "spec [" .. idx .. "]", idx)
 		expanded[#expanded + 1] = spec
+		expanded_idx[#expanded] = idx
 	end
 
 	local registry = {}
@@ -1759,25 +1994,6 @@ local function compile(specs, opts)
 		modules = {},
 	}
 
-	-- Deduped per field per compile: one message per field, so N specs sharing a field do not produce N diagnostics. The
-	-- first offending spec is named in the message.
-	local warned = {}
-	-- import/specs-only specs have no yap equivalent and no plugin source: report yap-020 consistently instead of the
-	-- generic "invalid spec" error. Specs that also carry a source still register normally after the same diagnostic.
-	local filtered = {}
-	local filtered_idx = {}
-	for idx, spec in ipairs(expanded) do
-		local src = spec[1] or spec.src
-		if not src and not spec.dir and not spec.url and (spec.import ~= nil or spec.specs ~= nil) then
-			local raw = spec.import ~= nil and spec.import or spec.specs
-			local spec_id = type(raw) == "string" and raw or (spec.import ~= nil and "import" or "specs")
-			warn_unsupported(spec, idx, spec_id, warned, notify_kd)
-		else
-			filtered[#filtered + 1] = spec
-			filtered_idx[#filtered_idx + 1] = idx
-		end
-	end
-	expanded = filtered
 	-- Function triggers are evaluated after entries get their final eager/pack_kind verdicts, so the plugin table they
 	-- receive matches the one hooks see. Nil when no spec uses them (the common startup path allocates nothing).
 	local function_entries
@@ -1786,7 +2002,7 @@ local function compile(specs, opts)
 	local key_ops = {}
 
 	for pos, spec in ipairs(expanded) do
-		local idx = filtered_idx[pos]
+		local idx = expanded_idx[pos]
 		validate_spec(spec, idx, warned, notify_kd, warn)
 
 		local src = spec[1] or spec.src
@@ -1891,20 +2107,28 @@ local function compile(specs, opts)
 		local dev_src
 		local dev_from_root = false
 		local resolved_dev = spec.dev
+		if resolved_dev == "" then
+			-- dev='' behaves like an absent field: patterns still apply and entry.dev stays nil.
+			resolved_dev = nil
+		end
 		if dir == nil then
 			if spec.dev == true then
 				dev_from_root = true
-				dev_src = vim.fn.expand(dev_root .. "/" .. name)
+				dev_src = expand_home(join_path(dev_root, name))
 			elseif type(spec.dev) == "string" and spec.dev ~= "" then
-				-- Per-plugin dev directory: ~ expands, absolute/relative stay verbatim.
+				-- Per-plugin dev directory: leading ~ expands, absolute/relative stay verbatim.
 				dev_src = expand_home(spec.dev)
 			elseif spec.dev_path then
 				dev_src = expand_home(spec.dev_path)
-			elseif dev_may_match and spec.dev == nil and matches_dev_pattern(dev_patterns, resolved_src) then
+			elseif
+				dev_may_match
+				and (spec.dev == nil or spec.dev == "")
+				and matches_dev_pattern(dev_patterns, resolved_src)
+			then
 				-- A URL substring match acts like `dev = true` (`<dev_root>/<name>`) when the spec neither opts in nor out.
 				-- selene: allow(if_same_then_else)
 				dev_from_root = true
-				dev_src = vim.fn.expand(dev_root .. "/" .. name)
+				dev_src = expand_home(join_path(dev_root, name))
 			end
 		end
 		-- `dev.fallback`: a missing root-derived clone falls back to the remote
@@ -1976,13 +2200,14 @@ local function compile(specs, opts)
 			dependencies = dep_after[spec],
 			pkg = (not is_local) and pkg or nil,
 			inline_dep = inline_specs and inline_specs[spec] or nil,
-			dep_parents = inline_specs and inline_specs[spec] and dep_parents_by_id[name] or nil,
+			dep_parents = inline_specs and inline_specs[spec] and dep_parents_by_id and dep_parents_by_id[name] or nil,
 		}
 
 		ids[#ids + 1] = name
 
 		if
-			is_local
+			spec.silent ~= true
+			and is_local
 			and build ~= nil
 			and build ~= false
 			and not (type(build) == "table" and dense_array_len(build) == 0)
@@ -2014,7 +2239,7 @@ local function compile(specs, opts)
 				add_to_route(routes.cmds, norm_cmd, name)
 			end
 			if #norm_keys > 0 and not statically_disabled then
-				key_ops[#key_ops + 1] = { idx = idx, name = name, keys = norm_keys }
+				key_ops[#key_ops + 1] = { idx = idx, name = name, keys = norm_keys, silent = spec.silent == true }
 			end
 		end
 		if modname then
@@ -2024,7 +2249,7 @@ local function compile(specs, opts)
 
 	for id, entry in pairs(registry) do
 		for _, dep_id in ipairs(entry.after or {}) do
-			if not registry[dep_id] then
+			if not registry[dep_id] and not entry.silent then
 				warn("plugin '" .. id .. "' has after dependency on '" .. dep_id .. "' which does not exist")
 			end
 		end
@@ -2067,7 +2292,12 @@ local function compile(specs, opts)
 	end
 
 	if function_entries then
-		local pack_dir = (opts and opts.pack_dir) or vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap")
+		local pack_dir
+		if opts and opts.pack_dir ~= nil then
+			pack_dir = normalize_pack_dir(opts.pack_dir, "compile: opts.")
+		else
+			pack_dir = vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap")
+		end
 		for _, item in ipairs(function_entries) do
 			local spec, entry, name = item.spec, item.entry, item.name
 			local plugin = trigger_plugin_view(name, entry, pack_dir)
@@ -2075,7 +2305,9 @@ local function compile(specs, opts)
 			local function eval_trigger(field, fn)
 				local value, ferr = resolve_trigger_function(fn, plugin)
 				if ferr then
-					warn(("spec [%d] (%s): %s trigger function failed: %s"):format(item.idx, item.spec_id, field, ferr))
+					if spec.silent ~= true then
+						warn(("spec [%d] (%s): %s trigger function failed: %s"):format(item.idx, item.spec_id, field, ferr))
+					end
 					return nil
 				end
 				return value
@@ -2093,7 +2325,7 @@ local function compile(specs, opts)
 				keys_value = eval_trigger("keys", keys_value)
 			end
 			validate_trigger_values(item.idx, item.spec_id, event_value, ft_value, cmd_value, keys_value, false)
-			if keys_value ~= spec.keys then
+			if keys_value ~= spec.keys and spec.silent ~= true then
 				local dropped = dropped_key_options(keys_value)
 				if dropped then
 					notify_kd(
@@ -2120,7 +2352,12 @@ local function compile(specs, opts)
 				add_to_route(routes.cmds, norm_cmd, name)
 			end
 			if #norm_keys > 0 then
-				key_ops[#key_ops + 1] = { idx = item.idx, name = name, keys = norm_keys }
+				key_ops[#key_ops + 1] = {
+					idx = item.idx,
+					name = name,
+					keys = norm_keys,
+					silent = spec.silent == true,
+				}
 			end
 		end
 	end
@@ -2130,8 +2367,9 @@ local function compile(specs, opts)
 			return a.idx < b.idx
 		end)
 	end
+	local function noop_warn() end
 	for _, op in ipairs(key_ops) do
-		add_to_key_route(routes.keys, op.keys, op.name, warn)
+		add_to_key_route(routes.keys, op.keys, op.name, op.silent and noop_warn or warn)
 	end
 
 	-- Dependency cycles are a compile-time error, not something to discover when a trigger happens to fire. The load
@@ -2186,6 +2424,7 @@ return {
 	resolve_src = resolve_src,
 	normalize_keys = normalize_keys,
 	normalize_events = normalize_events,
+	normalize_pack_dir = normalize_pack_dir,
 	CONSUMED_KEYS = CONSUMED_KEYS,
 	UNSUPPORTED_FIELDS = UNSUPPORTED_FIELDS,
 }

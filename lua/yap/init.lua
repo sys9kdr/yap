@@ -42,17 +42,7 @@ local function resolve_pack_dir(opts)
 	if pack_dir == nil then
 		return vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap")
 	end
-	if type(pack_dir) ~= "string" or pack_dir == "" then
-		error("yap.setup: pack_dir must be a non-empty string", 0)
-	end
-	if pack_dir:sub(1, 1) == "~" then
-		pack_dir = vim.fn.expand(pack_dir)
-	end
-	pack_dir = vim.fs.normalize(pack_dir):gsub("/+$", "")
-	if pack_dir == "" then
-		error("yap.setup: pack_dir must be a directory", 0)
-	end
-	return pack_dir
+	return spec_lib.normalize_pack_dir(pack_dir, "yap.setup: ")
 end
 
 --- Installer options are a strict subset: runtime/planner configuration (dev probing, diagnostics) is irrelevant to git.
@@ -207,7 +197,7 @@ function M.setup(specs, opts)
 	local packloadall_ran = added_packpath
 		and vim.v.vim_did_init == 0
 		and vim.o.runtimepath:find("/pack/", 1, true) ~= nil
-	local compiled = M.compile(specs, opts)
+	local compiled = M.compile(specs, vim.tbl_extend("force", opts, { pack_dir = pack_dir }))
 
 	-- Resolve enabled/cond once, before anything can load or install. The plan reuses the verdicts, so a hook is never
 	-- evaluated twice with different filesystem state in one session. Inline dependencies of disabled plugins are

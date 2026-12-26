@@ -244,7 +244,10 @@ local function with_lower_prerelease(spec, range)
 	-- lazy.nvim lowercases the whole bound (`spec:lower()` in lazy/manage/semver.lua), so its prerelease tag is
 	-- case-insensitive: `1.2.3-RC.1` accepts `1.2.3-rc.1` and rejects the uppercase spelling. Keep parity.
 	local version = lower:lower():match("^[%^=<>~]*(.*)$") or ""
-	version = version:gsub("%.[%*x]", "")
+	-- Strip wildcard core components (`1.2.x`, `1.*`) only from the numeric core: `.x` inside a prerelease/build is a
+	-- literal identifier (`1.2.3-alpha.x` must match itself, not collapse to `1.2.3-alpha`).
+	local core, rest = version:match("^([^-+]*)(.*)$")
+	version = core:gsub("%.[%*x]", "") .. rest
 	local ok, parsed = pcall(vim.version.parse, version)
 	local want = ok and parsed and parsed.prerelease or nil
 
@@ -306,4 +309,5 @@ end
 
 return {
 	to_semver_range = to_semver_range,
+	parse_candidate_string = parse_candidate_string,
 }

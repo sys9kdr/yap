@@ -492,7 +492,8 @@ end
 ---@param tag string
 ---@return vim.Version?
 local function parse_version(tag)
-	local ok, v = pcall(vim.version.parse, tag)
+	local semver = require("yap.internal.semver")
+	local ok, v = pcall(semver.parse_candidate_string, tag)
 	return ok and v or nil
 end
 
