@@ -1279,6 +1279,10 @@ local function build_plan(compiled, opts)
 						rhs = entry.rhs,
 						desc = entry.desc,
 						silent = entry.silent,
+						nowait = entry.nowait,
+						noremap = entry.noremap,
+						remap = entry.remap,
+						expr = entry.expr,
 						ft = entry.ft,
 						ids = {},
 					}
@@ -1294,6 +1298,41 @@ local function build_plan(compiled, opts)
 		end
 
 		local key_groups_by_id = {}
+		-- Map options for a group. Trigger maps only honor desc/silent/nowait (lazy.nvim likewise ignores
+		-- noremap/remap/expr on the loader wrapper); declared rhs maps get every spec option.
+		---@param group_entry table
+		---@param buf? integer
+		---@param declared boolean
+		---@return table
+		local function key_map_opts(group_entry, buf, declared)
+			local map_options = {}
+			local desc = declared and group_entry.desc or (group_entry.desc or "yap: load on key")
+			if desc ~= nil then
+				map_options.desc = desc
+			end
+			if group_entry.silent ~= nil then
+				map_options.silent = group_entry.silent
+			end
+			if group_entry.nowait ~= nil then
+				map_options.nowait = group_entry.nowait
+			end
+			if declared then
+				if group_entry.noremap ~= nil then
+					map_options.noremap = group_entry.noremap
+				end
+				if group_entry.remap ~= nil then
+					map_options.remap = group_entry.remap
+				end
+				if group_entry.expr ~= nil then
+					map_options.expr = group_entry.expr
+				end
+			end
+			if buf then
+				map_options.buffer = buf
+			end
+			return map_options
+		end
+
 		-- compile already expands a `mode` array, so a takeover below touches only its own mode.
 		for _, group_entry in ipairs(key_order) do
 			local lhs = group_entry.lhs
@@ -1328,23 +1367,10 @@ local function build_plan(compiled, opts)
 					return true
 				end
 				local function install(buf)
-					local function map_opts(desc)
-						local map_options = {}
-						if desc ~= nil then
-							map_options.desc = desc
-						end
-						if group_entry.silent ~= nil then
-							map_options.silent = group_entry.silent
-						end
-						if buf then
-							map_options.buffer = buf
-						end
-						return map_options
-					end
 					local is_static = type(rhs) == "string" and (rhs == "" or rhs:lower() == "<nop>")
 					if is_static then
 						-- lazy.nvim: an empty rhs / <nop> is a static no-op mapping, not a load trigger.
-						local key_opts = map_opts(group_entry.desc)
+						local key_opts = key_map_opts(group_entry, buf, true)
 						vim.keymap.set(mode, lhs, rhs, key_opts)
 						table.insert(installed_keys, {
 							mode = mode,
@@ -1361,7 +1387,7 @@ local function build_plan(compiled, opts)
 						if rhs == nil then
 							return
 						end
-						vim.keymap.set(mode, lhs, rhs, map_opts(group_entry.desc))
+						vim.keymap.set(mode, lhs, rhs, key_map_opts(group_entry, buf, true))
 						table.insert(installed_keys, {
 							mode = mode,
 							lhs = lhs,
@@ -1370,7 +1396,7 @@ local function build_plan(compiled, opts)
 						})
 						return
 					end
-					local key_opts = map_opts(group_entry.desc or "yap: load on key")
+					local key_opts = key_map_opts(group_entry, buf, false)
 					local record = {
 						mode = mode,
 						lhs = lhs,
@@ -1421,18 +1447,8 @@ local function build_plan(compiled, opts)
 						for _, record in ipairs(group_entry.trigger_maps) do
 							dispatch = dispatch or require("yap.internal.dispatch")
 							if dispatch.clear({ record }) > 0 and record.rhs ~= nil then
-								local map_options = {}
-								if group_entry.desc ~= nil then
-									map_options.desc = group_entry.desc
-								end
-								if group_entry.silent ~= nil then
-									map_options.silent = group_entry.silent
-								end
-								if record.buf then
-									map_options.buffer = record.buf
-								end
 								record.desc = group_entry.desc
-								vim.keymap.set(record.mode, record.lhs, record.rhs, map_options)
+								vim.keymap.set(record.mode, record.lhs, record.rhs, key_map_opts(group_entry, record.buf, true))
 							end
 						end
 					end

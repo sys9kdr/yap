@@ -231,6 +231,10 @@ local function normalize_keys(v)
 					rhs = rhs,
 					desc = item.desc,
 					silent = item.silent,
+					nowait = item.nowait,
+					noremap = item.noremap,
+					remap = item.remap,
+					expr = item.expr,
 					ft = item.ft,
 				})
 			end
@@ -410,9 +414,28 @@ local function add_to_key_route(route_map, keys, plugin_id, warn)
 						end
 					end
 					if not variant then
-						variant = { mode = mode, ids = {}, rhs = ke.rhs, desc = ke.desc, silent = ke.silent, ft = ft }
+						variant = {
+							mode = mode,
+							ids = {},
+							rhs = ke.rhs,
+							desc = ke.desc,
+							silent = ke.silent,
+							nowait = ke.nowait,
+							noremap = ke.noremap,
+							remap = ke.remap,
+							expr = ke.expr,
+							ft = ft,
+						}
 						table.insert(variants, variant)
-					elseif variant.rhs ~= ke.rhs or variant.desc ~= ke.desc or variant.silent ~= ke.silent then
+					elseif
+						variant.rhs ~= ke.rhs
+						or variant.desc ~= ke.desc
+						or variant.silent ~= ke.silent
+						or variant.nowait ~= ke.nowait
+						or variant.noremap ~= ke.noremap
+						or variant.remap ~= ke.remap
+						or variant.expr ~= ke.expr
+					then
 						warn(
 							("keys %q in mode %q is shared by multiple plugins with different rhs/opts — keeping the first"):format(
 								lhs,
@@ -485,8 +508,14 @@ local KEY_OPTION_FIELDS = {
 	mode = true,
 	desc = true,
 	silent = true,
+	nowait = true,
+	noremap = true,
+	remap = true,
+	expr = true,
 	ft = true,
 }
+
+local KEY_BOOLEAN_OPTIONS = { "silent", "nowait", "noremap", "remap", "expr" }
 
 --- Options accepted by a keys entry but dropped by yap. Returns
 --- the sorted option names shared with the route, or nil.
@@ -691,6 +720,12 @@ local function validate_triggers(spec, idx, spec_id)
 				local is_nil = rhs ~= nil and vim.NIL ~= nil and rhs == vim.NIL
 				if rhs ~= nil and not is_nil and rhs ~= false and type(rhs) ~= "string" and type(rhs) ~= "function" then
 					bad("keys[" .. i .. "].rhs", "must be a string, function, false, or vim.NIL")
+				end
+				for _, field in ipairs(KEY_BOOLEAN_OPTIONS) do
+					local value = item[field]
+					if value ~= nil and type(value) ~= "boolean" then
+						bad("keys[" .. i .. "]." .. field, "must be a boolean")
+					end
 				end
 				if item.ft ~= nil then
 					if type(item.ft) == "string" then

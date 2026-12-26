@@ -1204,6 +1204,37 @@ test("startup: loading a plugin removes its command stubs before sourcing", func
 	)
 end)
 
+test("startup: key map options survive trigger cleanup and apply to the declared rhs", function()
+	local dir = new_dir("keys-options")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.key_options_loaded = (vim.g.key_options_loaded or 0) + 1",
+			"vim.api.nvim_create_user_command('YapKeyOptionsLoad', function() vim.g.key_options_cmd = true end, { force = true })",
+		}, "\n")
+	)
+	run_child(
+		"keys-options",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'keys-options', cmd = 'YapKeyOptionsLoad', keys = {"):format(dir),
+			"  { '<F4>', rhs = function() return 'lt' end, expr = true, silent = true, nowait = true, desc = 'decl' },",
+			"} } })",
+		}, "\n"),
+		table.concat({
+			"local before = vim.fn.maparg('<F4>', 'n', false, true)",
+			"assert(before.desc == 'decl', 'trigger desc ' .. tostring(before.desc))",
+			"assert(before.nowait == 1, 'trigger nowait ' .. tostring(before.nowait))",
+			"vim.cmd('YapKeyOptionsLoad')",
+			"assert(vim.g.key_options_loaded == 1, 'plugin not loaded')",
+			"local after = vim.fn.maparg('<F4>', 'n', false, true)",
+			"assert(after.desc == 'decl', 'rhs desc ' .. tostring(after.desc))",
+			"assert(after.nowait == 1, 'rhs nowait ' .. tostring(after.nowait))",
+			"assert(after.silent == 1, 'rhs silent ' .. tostring(after.silent))",
+			"assert(after.expr == 1, 'rhs expr ' .. tostring(after.expr))",
+		}, "\n")
+	)
+end)
+
 local function run_child_args(label, extra_args, pre, body)
 	local init = vim.fs.joinpath(TMP, label .. "-init.lua")
 	write(

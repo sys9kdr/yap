@@ -256,7 +256,8 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
   plugin's `after/plugin` scripts. Once a plugin loads (by any path), its key triggers and
   command stubs are removed before its files are sourced, so they cannot shadow mappings or
   `exists(':Cmd')` checks the plugin itself uses; a declared key `rhs` becomes a regular mapping
-  with the spec's `desc`/`silent` options.
+  with the entry's map options (`desc`, `silent`, `nowait`, `noremap`, `remap`, `expr`). Trigger
+  maps honor `desc`, `silent`, and `nowait`.
 - For a lazy `ft` trigger, yap pre-sources the plugin's `ftdetect/` files during `setup()`
   so filetypes the plugin itself defines can fire the trigger (lazy.nvim does the same).
   Activation sources those files again (`:packadd` for managed packages, yap's local load for
