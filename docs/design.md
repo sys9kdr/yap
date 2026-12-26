@@ -367,9 +367,12 @@ state, loader records and yap-owned `packpath`/`runtimepath` edits are rolled ba
 previously committed plan (if any) remains active (with `get_compiled()` unchanged). Option
 rollback restores only entries yap added or removed, preserving edits made by user hooks.
 Arbitrary hook/plugin side effects (sourced files, commands, globals, `package.loaded`, emitted
-`VeryLazy`) are not reverted; deferred command-proxy stubs created by a failed plan are not
-transactionally removed, and a pending hook partially run during a failed plan may run again at
-finalization.
+`VeryLazy`) are not reverted. Deferred command proxies, their VimEnter autocmds and queued calls
+created by a failed plan are removed, without disturbing proxies or queued calls from the previously
+committed plan. If a failed plan partially runs hooks or early-sources `plugin/` files for a plugin
+that was already pending in the old plan, rollback keeps that old pending record's hook and sourcing
+progress so the old plan's finalizer does not run its `config` or source its files a second time;
+the new plan's own hook side effects still remain.
 
 An event or key trigger that fires during `init.lua` activates the plugin with the startup-safe
 `:packadd!` path and defers its replay (event handlers, declared key rhs, or plugin mapping) until

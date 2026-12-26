@@ -3677,6 +3677,156 @@ test("startup: failed reload restores pending startup load records and runtimepa
 	)
 end)
 
+test("startup: failed reload removes deferred command proxies without disturbing old plan proxies", function()
+	local old_dir = new_dir("rollback-proxy-old")
+	write(
+		vim.fs.joinpath(old_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.rollback_proxy_old_plugin = (vim.g.rollback_proxy_old_plugin or 0) + 1",
+			"vim.api.nvim_create_user_command('YapRollbackProxyOldCmd', function()",
+			"  vim.g.rollback_proxy_old_cmd = (vim.g.rollback_proxy_old_cmd or 0) + 1",
+			"end, { force = true })",
+		}, "\n")
+	)
+	write(vim.fs.joinpath(old_dir, "lua/rollbackproxyoldmod.lua"), "return { value = 'old' }\n")
+	local old_trigger_dir = new_dir("rollback-proxy-old-trigger")
+	write(
+		vim.fs.joinpath(old_trigger_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.rollback_proxy_old_trigger_plugin = (vim.g.rollback_proxy_old_trigger_plugin or 0) + 1",
+			"vim.api.nvim_create_user_command('YapRollbackProxyOldTriggerCmd', function()",
+			"  vim.g.rollback_proxy_old_trigger_cmd = (vim.g.rollback_proxy_old_trigger_cmd or 0) + 1",
+			"end, { force = true })",
+		}, "\n")
+	)
+	write(vim.fs.joinpath(old_trigger_dir, "lua/rollbackproxyoldtriggermod.lua"), "return { value = 'old-trigger' }\n")
+	local new_dir_path = new_dir("rollback-proxy-new")
+	write(
+		vim.fs.joinpath(new_dir_path, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.rollback_proxy_new_plugin = (vim.g.rollback_proxy_new_plugin or 0) + 1",
+			"vim.api.nvim_create_user_command('YapRollbackProxyNewCmd', function() vim.g.rollback_proxy_new_cmd = true end, { force = true })",
+			"vim.api.nvim_create_user_command('YapRollbackProxyNewLoose', function() vim.g.rollback_proxy_new_loose = true end, { force = true })",
+		}, "\n")
+	)
+	write(vim.fs.joinpath(new_dir_path, "lua/rollbackproxynewmod.lua"), "return { value = 'new' }\n")
+	local bad_dir = new_dir("rollback-proxy-bad")
+	write(vim.fs.joinpath(bad_dir, "ftdetect/bad.lua"), "error('proxy rollback boom')\n")
+	local old_pack = vim.fs.joinpath(new_dir("pack-proxy-old"), "pack", "yap")
+	local new_pack = vim.fs.joinpath(new_dir("pack-proxy-new"), "pack", "yap")
+	run_child(
+		"rollback-proxy",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'rollback-proxy-old', cmd = 'YapRollbackProxyOldCmd', module = 'rollbackproxyoldmod', config = function() vim.g.rollback_proxy_old_config = (vim.g.rollback_proxy_old_config or 0) + 1 end }, { dir = %q, name = 'rollback-proxy-old-trigger', event = 'User YapRollbackProxyOldEvent', keys = { '<F5>' }, module = 'rollbackproxyoldtriggermod', config = function() vim.g.rollback_proxy_old_trigger_config = (vim.g.rollback_proxy_old_trigger_config or 0) + 1 end } }, { pack_dir = %q })"):format(
+				old_dir,
+				old_trigger_dir,
+				old_pack
+			),
+			"vim.cmd('YapRollbackProxyOldCmd')",
+			"local old_vimenter_ids = {}",
+			"for _, autocmd in ipairs(vim.api.nvim_get_autocmds({ event = 'VimEnter' })) do old_vimenter_ids[autocmd.id] = true end",
+			"local old_compiled = yap.get_compiled()",
+			"local ok_bad, err_bad = pcall(yap.setup, {",
+			("  { dir = %q, name = 'rollback-proxy-new', cmd = { 'YapRollbackProxyNewCmd', 'YapRollbackProxyNewLoose' }, module = 'rollbackproxynewmod', init = function()"):format(
+				new_dir_path
+			),
+			"    vim.cmd('YapRollbackProxyNewCmd')",
+			"    vim.api.nvim_exec_autocmds('CmdUndefined', { pattern = 'YapRollbackProxyNewLoose' })",
+			"  end },",
+			("  { dir = %q, name = 'rollback-proxy-bad', ft = 'lua' },"):format(bad_dir),
+			("}, { pack_dir = %q })"):format(new_pack),
+			"assert(not ok_bad and tostring(err_bad):find('proxy rollback boom', 1, true), tostring(err_bad))",
+			"assert(yap.get_compiled() == old_compiled, 'failed reload replaced plan')",
+			"assert(vim.fn.exists(':YapRollbackProxyNewCmd') == 0, 'new queued proxy leaked')",
+			"assert(vim.fn.exists(':YapRollbackProxyNewLoose') == 0, 'new loose proxy leaked')",
+			"for _, autocmd in ipairs(vim.api.nvim_get_autocmds({ event = 'VimEnter' })) do",
+			"  assert(old_vimenter_ids[autocmd.id], 'failed reload leaked VimEnter autocmd ' .. tostring(autocmd.id))",
+			"end",
+			"assert(vim.fn.maparg('<F5>', 'n') ~= '', 'old keymap lost')",
+			"assert(package.preload.rollbackproxyoldtriggermod ~= nil, 'old preload lost')",
+			"assert(package.preload.rollbackproxynewmod == nil, 'new preload leaked')",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.rollback_proxy_old_plugin == 1, 'old plugin count: ' .. tostring(vim.g.rollback_proxy_old_plugin))",
+			"assert(vim.g.rollback_proxy_old_cmd == 1, 'old deferred command replay lost: ' .. tostring(vim.g.rollback_proxy_old_cmd))",
+			"assert(vim.g.rollback_proxy_old_config == 1, 'old config count: ' .. tostring(vim.g.rollback_proxy_old_config))",
+			"assert(vim.g.rollback_proxy_new_plugin == nil, 'new plugin leaked: ' .. tostring(vim.g.rollback_proxy_new_plugin))",
+			"assert(vim.g.rollback_proxy_new_cmd == nil and vim.g.rollback_proxy_new_loose == nil, 'new command replayed')",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapRollbackProxyOldEvent' })",
+			"assert(vim.g.rollback_proxy_old_trigger_plugin == 1, 'old event trigger lost: ' .. tostring(vim.g.rollback_proxy_old_trigger_plugin))",
+			"assert(vim.g.rollback_proxy_old_trigger_config == 1, 'old trigger config lost: ' .. tostring(vim.g.rollback_proxy_old_trigger_config))",
+			"vim.cmd('YapRollbackProxyOldTriggerCmd')",
+			"assert(vim.g.rollback_proxy_old_trigger_cmd == 1, 'old trigger command lost')",
+		}, "\n")
+	)
+end)
+
+test("startup: failed reload preserves partial pending hook and early-source progress", function()
+	local old_dir = new_dir("rollback-partial-old")
+	write(
+		vim.fs.joinpath(old_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.rollback_partial_plugin = (vim.g.rollback_partial_plugin or 0) + 1",
+			"local group = vim.api.nvim_create_augroup('YapRollbackPartialFT', { clear = true })",
+			"vim.api.nvim_create_autocmd('FileType', { group = group, pattern = 'lua', callback = function()",
+			"  vim.g.rollback_partial_ft_replay = (vim.g.rollback_partial_ft_replay or 0) + 1",
+			"end })",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(old_dir, "after/plugin/plugin.lua"),
+		"vim.g.rollback_partial_after = (vim.g.rollback_partial_after or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(old_dir, "lua/rollbackpartialmod.lua"), "return { value = 'old' }\n")
+	local bad_ft = new_dir("rollback-partial-bad")
+	write(vim.fs.joinpath(bad_ft, "ftdetect/bad.lua"), "error('partial pending rollback boom')\n")
+	local old_pack = vim.fs.joinpath(new_dir("pack-partial-old"), "pack", "yap")
+	local new_pack = vim.fs.joinpath(new_dir("pack-partial-new"), "pack", "yap")
+	local old_spec = ("  { dir = %q, name = 'rollback-partial-old', ft = 'lua', module = 'rollbackpartialmod', config = function() vim.g.rollback_partial_config = (vim.g.rollback_partial_config or 0) + 1 end },"):format(
+		old_dir
+	)
+	run_child(
+		"rollback-partial-pending",
+		table.concat({
+			"yap.setup({",
+			old_spec,
+			("}, { pack_dir = %q })"):format(old_pack),
+			"vim.bo.filetype = 'lua'",
+			"local before = require('yap.plan').shared_loader()",
+			"assert(before.by_id['rollback-partial-old'] and before.by_id['rollback-partial-old'].pending, 'fixture pending missing')",
+			"assert(not before.by_id['rollback-partial-old'].pending.hooks_ran, 'fixture hooks already ran')",
+			"local old_compiled = yap.get_compiled()",
+			"local ok, err = pcall(yap.setup, {",
+			old_spec,
+			("  { dir = %q, name = 'rollback-partial-bad', ft = 'lua', init = function()"):format(bad_ft),
+			"    vim.g.rollback_partial_new_init = (vim.g.rollback_partial_new_init or 0) + 1",
+			"    assert(require('rollbackpartialmod').value == 'old', 'old module not loaded')",
+			"  end },",
+			("}, { pack_dir = %q })"):format(new_pack),
+			"assert(not ok and tostring(err):find('partial pending rollback boom', 1, true), tostring(err))",
+			"assert(yap.get_compiled() == old_compiled, 'failed reload replaced plan')",
+			"local after = require('yap.plan').shared_loader()",
+			"local rec = after.by_id['rollback-partial-old']",
+			"assert(rec and rec.pending, 'old pending record lost')",
+			"assert(rec.pending.hooks_ran == true, 'partial hook progress lost')",
+			"assert(rec.pending.plugin_sourced == true, 'early plugin source progress lost')",
+			("assert(after.pre_sourced_rtp[%q] == true, 'pre_sourced_rtp flag missing')"):format(old_dir),
+			("assert(not vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'early-sourced pending dir not hidden until finalizer')"):format(
+				old_dir
+			),
+			"assert(vim.g.rollback_partial_new_init == 1, 'new init did not run')",
+			"assert(vim.g.rollback_partial_config == 1, 'partial config count: ' .. tostring(vim.g.rollback_partial_config))",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.rollback_partial_plugin == 1, 'pending plugin sourced twice: ' .. tostring(vim.g.rollback_partial_plugin))",
+			"assert(vim.g.rollback_partial_after == 1, 'pending after count: ' .. tostring(vim.g.rollback_partial_after))",
+			"assert(vim.g.rollback_partial_config == 1, 'pending config ran again at finalization: ' .. tostring(vim.g.rollback_partial_config))",
+			"assert(vim.g.rollback_partial_ft_replay == 1, 'pending ft replay lost: ' .. tostring(vim.g.rollback_partial_ft_replay))",
+			"assert(vim.g.rollback_partial_new_init == 1, 'new init side effect changed')",
+		}, "\n")
+	)
+end)
+
 test("startup: failed reload restores module triggers, submodule searcher and auto-module loader", function()
 	local old_mod = new_dir("rollback-mod-old")
 	write(

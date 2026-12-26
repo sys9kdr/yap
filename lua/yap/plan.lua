@@ -3148,6 +3148,41 @@ local function build_plan(compiled, opts)
 			end
 			ran_inits = old_ran_inits
 			sourced_ftdetect = old_sourced_ftdetect
+			-- A failed plan may have partially run hooks or early-sourced plugin/ files for a plugin that was already
+			-- pending in the old plan (for example an init hook required its module). Keep that progress on the old
+			-- pending record so the old plan's finalizer neither runs config twice nor lets the native plugin phase
+			-- source plugin/ files a second time. New plan hook side effects themselves are still not reverted.
+			for id, old_rec in pairs(old_by_id) do
+				local old_pending = old_rec.pending
+				local live = loader.by_id[id]
+				local live_pending = live and live.pending
+				if old_pending and live_pending then
+					if live_pending.hooks_ran and not old_pending.hooks_ran then
+						old_pending.hooks_ran = true
+						if live.config_failed then
+							old_rec.config_failed = true
+						end
+					end
+					if live_pending.plugin_sourced and not old_pending.plugin_sourced then
+						old_pending.plugin_sourced = true
+						local dir = old_pending.dir
+						if dir then
+							old_pre_sourced[dir] = true
+							-- The old plan now hides this main rtp entry until its finalizer restores it. Keep the hide after
+							-- option rollback restores the pre-setup baseline.
+							local state = option_txn and option_txn.runtimepath
+							if state then
+								local hidden = state.hide_after
+								if not hidden then
+									hidden = {}
+									state.hide_after = hidden
+								end
+								hidden[dir] = true
+							end
+						end
+					end
+				end
+			end
 			loader.by_id = old_by_id
 			loader.pending_order = old_pending_order
 			if old_pending_replays_ref then
@@ -3169,6 +3204,18 @@ local function build_plan(compiled, opts)
 				end
 			elseif next(new_stub_names) then
 				require("yap.internal.dispatch").restore_cmd_stubs({})
+			end
+			if next(startup_cmd_calls) ~= nil then
+				-- Failure path only: never require cmdproxy on a normal startup (it is already loaded when a command
+				-- was deferred). Remove proxies/autocmds and queued calls created by this failed plan.
+				local cmdproxy = package.loaded["yap.internal.cmdproxy"]
+				if cmdproxy then
+					cmdproxy.rollback(startup_cmd_calls)
+				else
+					for cmd in pairs(startup_cmd_calls) do
+						startup_cmd_calls[cmd] = nil
+					end
+				end
 			end
 			for _, id in pairs(new_plan_groups) do
 				if id then
@@ -3300,6 +3347,11 @@ local function rollback_option_txn()
 		return
 	end
 	rollback_option("runtimepath", txn.runtimepath)
+	if txn.runtimepath.hide_after then
+		for path in pairs(txn.runtimepath.hide_after) do
+			remove_rtp(path)
+		end
+	end
 	rollback_option("packpath", txn.packpath)
 end
 

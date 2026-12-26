@@ -9,6 +9,21 @@ local M = {}
 
 local PROXY_DESC = "yap: defer command until VimEnter"
 
+-- Per-plan tracking keyed by the plan's `startup_cmd_calls` table. Weak keys let an abandoned plan's state be
+-- collected without keeping the calls table alive; values only hold autocmd ids and command names, never calls.
+local tracked = setmetatable({}, { __mode = "k" })
+
+---@param calls table<string, string[]>
+---@return { autocmds: integer[], commands: table<string, boolean> }
+local function state_for(calls)
+	local state = tracked[calls]
+	if not state then
+		state = { autocmds = {}, commands = {} }
+		tracked[calls] = state
+	end
+	return state
+end
+
 --- A user command's `desc`. Up to 0.12 `nvim_get_commands` reports it as `definition`; newer nightlies moved it to its
 --- own `desc` field (`definition` becomes ""). Accept both so sentinel detection is version-independent.
 ---@param def table?
@@ -26,6 +41,7 @@ end
 ---@param calls table<string, string[]> per-plan replay queue
 ---@param cmd string
 function M.defer(calls, cmd)
+	local state = state_for(calls)
 	local first = calls[cmd] == nil
 	if first then
 		calls[cmd] = {}
@@ -64,12 +80,14 @@ function M.defer(calls, cmd)
 			bar = true,
 			desc = PROXY_DESC,
 		})
-		if not ok then
+		if ok then
+			state.commands[cmd] = true
+		else
 			require("yap.internal.diag").warn(("command '%s' could not be deferred: %s"):format(cmd, tostring(err)))
 		end
 	end
 	if first then
-		vim.api.nvim_create_autocmd("VimEnter", {
+		local autocmd_id = vim.api.nvim_create_autocmd("VimEnter", {
 			once = true,
 			callback = function()
 				local queued = calls[cmd]
@@ -87,6 +105,32 @@ function M.defer(calls, cmd)
 				end
 			end,
 		})
+		state.autocmds[#state.autocmds + 1] = autocmd_id
+	end
+end
+
+--- Undo deferred resources created by a failed plan's `calls` table: delete its tracked VimEnter autocmds, remove
+--- proxy commands still owned by yap (a plugin/user command that replaced a proxy is preserved), and clear the calls
+--- table. State is per `calls` table, so proxies and queued calls belonging to the previously committed plan stay
+--- untouched.
+---@param calls table<string, string[]>
+function M.rollback(calls)
+	local state = tracked[calls]
+	tracked[calls] = nil
+	if state then
+		for _, id in ipairs(state.autocmds) do
+			pcall(vim.api.nvim_del_autocmd, id)
+		end
+		local commands = vim.api.nvim_get_commands({ builtin = false })
+		for cmd in pairs(state.commands) do
+			local def = commands[cmd]
+			if def and M.command_desc(def) == PROXY_DESC then
+				pcall(vim.api.nvim_del_user_command, cmd)
+			end
+		end
+	end
+	for cmd in pairs(calls) do
+		calls[cmd] = nil
 	end
 end
 
