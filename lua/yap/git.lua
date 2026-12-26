@@ -6,8 +6,8 @@ local uv = vim.uv
 local git_version ---@type vim.Version?
 
 -- Inherited Git variables can redirect object/index/config lookup or point at another worktree. Clear them so an
--- ambient shell cannot make a checkout appear dirty or fetch from the wrong repository. GIT_CONFIG_COUNT/KEY_n/
--- VALUE_n are intentionally preserved: callers (and tests) use them for one-shot config such as protocol.file.allow.
+-- ambient shell cannot make a checkout appear dirty or fetch from the wrong repository. Ambient GIT_CONFIG_* entries
+-- are also cleared; only the transport allowlist below is reconstructed for local/file-protocol tests.
 local DANGEROUS_GIT_ENV = {
 	"GIT_DIR",
 	"GIT_WORK_TREE",
@@ -25,10 +25,46 @@ local DANGEROUS_GIT_ENV = {
 	"GIT_CONFIG_NOSYSTEM",
 }
 
+local SAFE_GIT_CONFIG = {
+	["protocol.file.allow"] = true,
+	["protocol.ext.allow"] = true,
+}
+
 local function env()
-	local e = vim.fn.environ()
+	local raw = vim.fn.environ()
+	local count = tonumber(raw.GIT_CONFIG_COUNT) or 0
+	local safe = {}
+	if count > 0 then
+		for name, value in pairs(raw) do
+			local suffix = name:match("^GIT_CONFIG_KEY_(%d+)$")
+			local index = suffix and tonumber(suffix)
+			if index and index >= 0 and index < count and SAFE_GIT_CONFIG[value:lower()] then
+				safe[#safe + 1] = {
+					index = index,
+					key = value,
+					value = raw["GIT_CONFIG_VALUE_" .. suffix] or "",
+				}
+			end
+		end
+		table.sort(safe, function(a, b)
+			return a.index < b.index
+		end)
+	end
+	local e = {}
+	for name, value in pairs(raw) do
+		if not vim.startswith(name, "GIT_CONFIG_") then
+			e[name] = value
+		end
+	end
 	for _, name in ipairs(DANGEROUS_GIT_ENV) do
 		e[name] = nil
+	end
+	if #safe > 0 then
+		e.GIT_CONFIG_COUNT = tostring(#safe)
+		for i, entry in ipairs(safe) do
+			e["GIT_CONFIG_KEY_" .. (i - 1)] = entry.key
+			e["GIT_CONFIG_VALUE_" .. (i - 1)] = entry.value
+		end
 	end
 	e.GIT_TERMINAL_PROMPT = "0"
 	return e
@@ -85,10 +121,11 @@ function M.run_parallel(tasks, limit)
 	local next_idx = 0
 	local remaining = workers
 	local first_err
+	local cancelled = false
 
 	for _ = 1, workers do
 		local co = coroutine.create(function()
-			while true do
+			while not cancelled do
 				next_idx = next_idx + 1
 				local idx = next_idx
 				if idx > total then
@@ -97,6 +134,9 @@ function M.run_parallel(tasks, limit)
 				local ok, err = pcall(tasks[idx])
 				if not ok and not first_err then
 					first_err = err
+				end
+				if cancelled then
+					break
 				end
 			end
 			remaining = remaining - 1
@@ -112,6 +152,7 @@ function M.run_parallel(tasks, limit)
 			return remaining == 0
 		end, 1)
 		if not completed or remaining > 0 then
+			cancelled = true
 			error(("parallel git tasks timed out with %d worker(s) still running"):format(remaining), 0)
 		end
 	end
@@ -219,49 +260,131 @@ local function git_dirs(cwd)
 	return gitdir, commondir
 end
 
+--- Validate an exact full Git ref name (`refs/...`), rejecting revision expressions and path traversal syntax.
+---@param ref string
+---@return boolean
+local function valid_ref_name(ref)
+	if type(ref) ~= "string" or ref == "" then
+		return false
+	end
+	if ref:sub(1, 5) ~= "refs/" or ref:sub(-1) == "/" or ref:sub(-1) == "." then
+		return false
+	end
+	if ref:find("//", 1, true) or ref:find("..", 1, true) or ref:find("@{", 1, true) then
+		return false
+	end
+	for i = 1, #ref do
+		local b = ref:byte(i)
+		if
+			b <= 32
+			or b == 127
+			or b == 126 -- ~
+			or b == 94 -- ^
+			or b == 58 -- :
+			or b == 63 -- ?
+			or b == 42 -- *
+			or b == 91 -- [
+			or b == 92 -- \
+		then
+			return false
+		end
+	end
+	for part in ref:gmatch("[^/]+") do
+		if part:sub(1, 1) == "." or part:sub(-5) == ".lock" then
+			return false
+		end
+	end
+	return true
+end
+
+---@param value any
+---@return boolean
+local function is_object_id(value)
+	return type(value) == "string" and #value >= 4 and #value <= 64 and value:match("^%x+$") ~= nil
+end
+
+--- Resolve an exact full ref name to its commit SHA. Returns nil when the ref is invalid or missing.
+---@param cwd string
+---@param ref string
+---@return string?
+function M.ref_commit(cwd, ref)
+	if not valid_ref_name(ref) then
+		return nil
+	end
+	local res = M.run({ "rev-list", "-1", "--end-of-options", ref }, { cwd = cwd })
+	if res.code ~= 0 or res.stdout == "" then
+		return nil
+	end
+	return res.stdout
+end
+
 ---@param text string
 ---@return boolean
 local function config_is_partial(text)
 	local section = ""
+	local function check_value(key, raw_value)
+		local value = raw_value:gsub("^%s+", ""):gsub("%s+$", "")
+		value = value:gsub("%s*[#;].*$", "")
+		if value:match('^".*"$') then
+			value = value:sub(2, -2)
+		end
+		value = value:lower()
+		key = key:lower()
+		if section == "remote" then
+			if key == "promisor" then
+				return value == "true" or value == "yes" or value == "on" or value == "1"
+			elseif key == "partialclonefilter" then
+				return value ~= ""
+					and value ~= "none"
+					and value ~= "false"
+					and value ~= "no"
+					and value ~= "off"
+					and value ~= "0"
+			end
+		elseif section == "extensions" and key == "partialclone" then
+			return value ~= "" and value ~= "false" and value ~= "no" and value ~= "off" and value ~= "0"
+		end
+		return false
+	end
 	for line in text:gmatch("[^\n]+") do
 		line = line:gsub("\r$", "")
 		local trimmed = line:match("^%s*(.-)%s*$")
 		if trimmed ~= "" and trimmed:sub(1, 1) ~= "#" and trimmed:sub(1, 1) ~= ";" then
-			if trimmed:sub(1, 1) == "[" then
-				local name = trimmed:match('^%[%s*([^%s%]"]+)')
+			local rest = trimmed
+			while rest:sub(1, 1) == "[" do
+				local close
+				local quote
+				local i = 2
+				while i <= #rest do
+					local c = rest:sub(i, i)
+					if quote then
+						if c == "\\" then
+							i = i + 1
+						elseif c == quote then
+							quote = nil
+						end
+					elseif c == '"' or c == "'" then
+						quote = c
+					elseif c == "]" then
+						close = i
+						break
+					end
+					i = i + 1
+				end
+				if not close then
+					section = ""
+					rest = ""
+					break
+				end
+				local header = rest:sub(2, close - 1)
+				local name = header:match('^%s*([^%s%."]+)')
 				section = name and name:lower() or ""
-			else
-				local key, eq, rest = trimmed:match("^([^%s=]+)%s*(=?)(.*)$")
-				if key then
-					local value = eq == "=" and rest or "true"
-					value = value:gsub("^%s+", ""):gsub("%s+$", "")
-					value = value:gsub("%s*[#;].*$", "")
-					if value:match('^".*"$') then
-						value = value:sub(2, -2)
-					end
-					value = value:lower()
-					if section == "remote" then
-						if key:lower() == "promisor" then
-							if value == "true" or value == "yes" or value == "on" or value == "1" then
-								return true
-							end
-						elseif key:lower() == "partialclonefilter" then
-							if
-								value ~= ""
-								and value ~= "none"
-								and value ~= "false"
-								and value ~= "no"
-								and value ~= "off"
-								and value ~= "0"
-							then
-								return true
-							end
-						end
-					elseif section == "extensions" and key:lower() == "partialclone" then
-						if value ~= "" and value ~= "false" and value ~= "no" and value ~= "off" and value ~= "0" then
-							return true
-						end
-					end
+				rest = rest:sub(close + 1):match("^%s*(.*)$")
+			end
+			if rest ~= "" and rest:sub(1, 1) ~= "#" and rest:sub(1, 1) ~= ";" then
+				local key, eq, value = rest:match("^([^%s=]+)%s*(=?)(.*)$")
+				if key and check_value(key, eq == "=" and value or "true") then
+					return true
 				end
 			end
 		end
@@ -312,7 +435,8 @@ local function has_alternates(cwd)
 	if not commondir then
 		return false
 	end
-	return uv.fs_lstat(commondir .. "/objects/info/alternates") ~= nil
+	local info = commondir .. "/objects/info"
+	return uv.fs_lstat(info .. "/alternates") ~= nil or uv.fs_lstat(info .. "/http-alternates") ~= nil
 end
 
 ---@param src string
@@ -326,14 +450,34 @@ function M.clone(src, dest, opts)
 		-- Local clone with hard-linked objects (Git's default for a same-filesystem source). Unlike `--shared`, the new
 		-- repository keeps its objects after the old checkout is deleted, which the transactional swap requires. The
 		-- origin is retargeted because the temporary directory no longer exists after the swap. A source that relies on
-		-- objects/info/alternates would have that file copied into the clone, leaving it dependent on the old checkout or
-		-- its alternate; use --no-local in that case so reachable objects are copied instead.
+		-- objects/info/alternates or http-alternates would have that file copied into the clone, leaving it dependent on
+		-- the old checkout or its alternate; use --no-local in that case so reachable objects are copied instead.
 		local cmd = { "clone", "--quiet", "--no-checkout" }
 		if has_alternates(opts.existing) then
 			cmd[#cmd + 1] = "--no-local"
 		end
 		vim.list_extend(cmd, { opts.existing, dest })
 		M.ok(cmd)
+		-- `git clone <existing>` only fetches local branches/tags, not refs/remotes/origin/*. With --no-local (and
+		-- alternates) objects reachable only from remote-tracking refs would be missing, breaking copy_remote_refs and
+		-- later updates. Fetch those exact refs from the existing checkout before retargeting origin.
+		local refs = M.run({ "for-each-ref", "--format=%(refname)", "refs/remotes/origin" }, { cwd = opts.existing })
+		if refs.code == 0 and refs.stdout ~= "" then
+			M.ok({
+				"fetch",
+				"--quiet",
+				"--no-tags",
+				"--no-write-fetch-head",
+				"--force",
+				"--",
+				opts.existing,
+				"+refs/remotes/origin/*:refs/remotes/origin/*",
+			}, { cwd = dest })
+		end
+		local head = M.run({ "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD" }, { cwd = opts.existing })
+		if head.code == 0 and valid_ref_name(head.stdout) and vim.startswith(head.stdout, "refs/remotes/origin/") then
+			M.run({ "symbolic-ref", "refs/remotes/origin/HEAD", head.stdout }, { cwd = dest })
+		end
 		M.ok({ "remote", "set-url", "origin", src }, { cwd = dest })
 		return
 	end
@@ -353,7 +497,9 @@ end
 
 ---@param cwd string
 function M.fetch(cwd)
-	local cmd = { "fetch", "--quiet", "--tags", "--force", "--prune", "--prune-tags" }
+	-- Never use --prune-tags: it deletes local-only tags in managed and self checkouts. --tags --force still
+	-- fetches new remote tags and updates moved ones; tags deleted upstream remain stale locally as the tradeoff.
+	local cmd = { "fetch", "--quiet", "--tags", "--force", "--prune" }
 	if uv.fs_stat(cwd .. "/.gitmodules") then
 		cmd[#cmd + 1] = "--recurse-submodules=yes"
 	end
@@ -376,6 +522,16 @@ end
 ---@param ref string
 ---@return string
 function M.rev(cwd, ref)
+	if type(ref) ~= "string" or ref == "" then
+		error("invalid revision", 0)
+	end
+	local ok_ref = ref == "HEAD"
+		or is_object_id(ref)
+		or (ref:sub(1, 5) == "refs/" and valid_ref_name(ref))
+		or (ref:sub(1, 5) ~= "refs/" and valid_ref_name("refs/" .. ref))
+	if not ok_ref then
+		error(("invalid revision %q: revision expressions are not allowed"):format(ref), 0)
+	end
 	return M.ok({ "rev-list", "-1", "--end-of-options", ref }, { cwd = cwd })
 end
 
@@ -383,6 +539,9 @@ end
 ---@param ref string
 ---@return string?
 local function read_ref_sha(dotgit, ref)
+	if not valid_ref_name(ref) then
+		return nil
+	end
 	local loose = read_file(dotgit .. "/" .. ref)
 	if loose then
 		local sha = loose:match("^(%x+)")
@@ -436,7 +595,7 @@ local function read_origin_head(cwd)
 	local sym = read_file(dotgit .. "/refs/remotes/origin/HEAD")
 	if sym then
 		local ref = sym:gsub("%s+$", ""):match("^ref:%s*(.+)$")
-		local branch = ref and ref:match("^refs/remotes/origin/(.+)$")
+		local branch = ref and valid_ref_name(ref) and ref:match("^refs/remotes/origin/(.+)$")
 		if branch then
 			return branch, read_ref_sha(dotgit, ref)
 		end
@@ -453,7 +612,10 @@ function M.default_branch(cwd)
 	end
 	local res = M.run({ "rev-parse", "--abbrev-ref", "origin/HEAD" }, { cwd = cwd })
 	if res.code == 0 and res.stdout ~= "" and res.stdout ~= "origin/HEAD" then
-		return (res.stdout:gsub("^origin/", ""))
+		local name = res.stdout:gsub("^origin/", "")
+		if valid_ref_name("refs/remotes/origin/" .. name) then
+			return name
+		end
 	end
 	for _, b in ipairs({ "main", "master" }) do
 		if
@@ -521,15 +683,37 @@ function M.resolve(entry, cwd, opts)
 	opts = opts or {}
 	if opts.locked_rev then
 		-- Verify it still exists; a force-pushed remote should fail loudly instead of silently checking out another
-		-- commit. `rev-list -1` works for a full hash.
+		-- commit. Only an exact object id is accepted, never a revision expression.
+		if not is_object_id(opts.locked_rev) then
+			error(
+				("plugin %s: invalid locked revision %q (expected an object id)"):format(
+					tostring(entry.id),
+					tostring(opts.locked_rev)
+				),
+				0
+			)
+		end
 		return M.rev(cwd, opts.locked_rev), opts.locked_rev:sub(1, 8)
 	end
 
 	if entry.commit then
+		if not is_object_id(entry.commit) then
+			error(
+				("plugin %s: invalid commit %q (expected an object id, not a revision expression)"):format(
+					tostring(entry.id),
+					tostring(entry.commit)
+				),
+				0
+			)
+		end
 		return M.rev(cwd, entry.commit), entry.commit:sub(1, 8)
 	end
 	if entry.tag then
-		return M.rev(cwd, "refs/tags/" .. entry.tag), entry.tag
+		local sha = M.ref_commit(cwd, "refs/tags/" .. entry.tag)
+		if not sha then
+			error(("plugin %s: tag %q not found or not an exact tag name"):format(tostring(entry.id), tostring(entry.tag)), 0)
+		end
+		return sha, entry.tag
 	end
 	if entry.version then
 		-- Compiled entries carry the raw range, not a parsed object: only resolution (installer/update) needs it.
@@ -547,23 +731,26 @@ function M.resolve(entry, cwd, opts)
 				0
 			)
 		end
-		return M.rev(cwd, "refs/tags/" .. tag), tag
+		local sha = M.ref_commit(cwd, "refs/tags/" .. tag)
+		if not sha then
+			error(("plugin %s: tag %q is missing"):format(tostring(entry.id), tostring(tag)), 0)
+		end
+		return sha, tag
 	end
 	if entry.branch then
-		local ref = "refs/remotes/origin/" .. entry.branch
-		local res = M.run({ "rev-list", "-1", "--end-of-options", ref }, { cwd = cwd })
-		if res.code ~= 0 or res.stdout == "" then
+		local sha = M.ref_commit(cwd, "refs/remotes/origin/" .. entry.branch)
+		if not sha then
 			local branches = M.branches(cwd)
 			error(
-				("plugin %s: branch %q not found; available branches: %s"):format(
+				("plugin %s: branch %q not found or not an exact branch name; available branches: %s"):format(
 					tostring(entry.id),
-					entry.branch,
+					tostring(entry.branch),
 					#branches == 0 and "(none)" or table.concat(branches, ", ")
 				),
 				0
 			)
 		end
-		return res.stdout, entry.branch
+		return sha, entry.branch
 	end
 
 	local fast_branch, fast_sha = read_origin_head(cwd)
@@ -572,9 +759,9 @@ function M.resolve(entry, cwd, opts)
 	end
 	local branch = fast_branch or M.default_branch(cwd)
 	if branch ~= "HEAD" then
-		local res = M.run({ "rev-list", "-1", "--end-of-options", "refs/remotes/origin/" .. branch }, { cwd = cwd })
-		if res.code == 0 and res.stdout ~= "" then
-			return res.stdout, branch
+		local sha = M.ref_commit(cwd, "refs/remotes/origin/" .. branch)
+		if sha then
+			return sha, branch
 		end
 	end
 	-- Detached checkout with no usable remote default (a distributed fixture or a single-branch mirror): the current

@@ -3541,6 +3541,36 @@ test("git: ambient git environment cannot redirect or dirty operations", functio
 		local res = git.run({ "config", "--get", "protocol.file.allow" }, { cwd = repo })
 		assert(res.code == 0 and res.stdout == "always", "GIT_CONFIG_COUNT was cleared: " .. vim.inspect(res))
 	end)
+
+	-- Ambient one-shot config must not inject executable hooks or hide untracked files; only protocol allow entries
+	-- survive, and they still work alongside dropped entries.
+	local sentinel = vim.fs.joinpath(new_dir("git-env-fsmonitor"), "ran")
+	local hook = vim.fs.joinpath(new_dir("git-env-hook"), "fsmonitor")
+	write(hook, "#!/bin/sh\ntouch '" .. sentinel .. "'\nexit 1\n")
+	assert(vim.uv.fs_chmod(hook, 493), "could not make fsmonitor hook executable")
+	write(vim.fs.joinpath(repo, "untracked.txt"), "new\n")
+	with_env(
+		git_config_env({
+			{ "protocol.file.allow", "always" },
+			{ "core.fsmonitor", hook },
+			{ "status.showUntrackedFiles", "no" },
+		}),
+		function()
+			local status = git.run({ "status", "--porcelain" }, { cwd = repo })
+			assert(
+				status.code == 0 and status.stdout:find("untracked.txt", 1, true),
+				"ambient status.showUntrackedFiles leaked: " .. vim.inspect(status)
+			)
+			assert(vim.uv.fs_stat(sentinel) == nil, "ambient core.fsmonitor command was executed")
+			local res = git.run({ "config", "--get", "protocol.file.allow" }, { cwd = repo })
+			assert(res.code == 0 and res.stdout == "always", "safe protocol config was dropped: " .. vim.inspect(res))
+			local fsmonitor = git.run({ "config", "--get", "core.fsmonitor" }, { cwd = repo })
+			assert(
+				fsmonitor.code ~= 0 and fsmonitor.stdout == "",
+				"ambient core.fsmonitor config leaked: " .. vim.inspect(fsmonitor)
+			)
+		end
+	)
 end)
 
 test("git: ref resolution rejects option-like refs and uses tag/remote namespaces", function()
@@ -3552,24 +3582,54 @@ test("git: ref resolution rejects option-like refs and uses tag/remote namespace
 	local tag_rev = git_rev(repo, "refs/tags/v1.0.0")
 	local head_rev = git_rev(repo, "HEAD")
 	sh({ "git", "branch", "v1.0.0", "HEAD" }, repo)
+	sh({ "git", "branch", "feature", "HEAD" }, repo)
 	assert(tag_rev ~= head_rev, "fixture tag and branch unexpectedly point at the same commit")
 	local rev, label = git.resolve({ id = "demo", tag = "v1.0.0" }, repo)
 	assert(rev == tag_rev and label == "v1.0.0", "tag resolution used the wrong namespace: " .. tostring(rev))
+	local commit_rev = git.resolve({ id = "demo", commit = head_rev:sub(1, 8) }, repo)
+	assert(commit_rev == head_rev, "short commit hash did not resolve: " .. tostring(commit_rev))
 	for _, entry in ipairs({
 		{ id = "demo", tag = "--all" },
+		{ id = "demo", tag = "v1.0.0~0" },
+		{ id = "demo", tag = "v1.0.0^{}" },
 		{ id = "demo", commit = "--all" },
+		{ id = "demo", commit = "HEAD~1" },
+		{ id = "demo", commit = "main^{/two}" },
+		{ id = "demo", commit = ".." },
+		{ id = "demo", commit = head_rev .. ".." .. tag_rev },
 		{ id = "demo", branch = "--all" },
+		{ id = "demo", branch = "main~1" },
+		{ id = "demo", branch = "main^{/two}" },
+		{ id = "demo", branch = "main..other" },
+		{ id = "demo", branch = "main@{0}" },
 	}) do
 		local ok, err = pcall(git.resolve, entry, repo)
-		assert(not ok, "option-like ref was accepted: " .. vim.inspect(entry) .. " -> " .. tostring(err))
+		assert(not ok, "invalid ref expression was accepted: " .. vim.inspect(entry) .. " -> " .. tostring(err))
 	end
-	local ok = pcall(git.resolve, { id = "demo" }, repo, { locked_rev = "--all" })
-	assert(not ok, "option-like locked rev was accepted")
+	for _, locked in ipairs({ "--all", "HEAD~1", "main@{0}", "..", head_rev .. ".." .. tag_rev }) do
+		local ok = pcall(git.resolve, { id = "demo" }, repo, { locked_rev = locked })
+		assert(not ok, "invalid locked rev was accepted: " .. locked)
+	end
+	local locked_rev = git.resolve({ id = "demo" }, repo, { locked_rev = head_rev })
+	assert(locked_rev == head_rev, "exact locked rev did not resolve: " .. tostring(locked_rev))
 	local clone = vim.fs.joinpath(new_dir("git-ref-clone-parent"), "clone")
 	sh({ "git", "clone", "-q", repo, clone })
+	local branch_rev, branch_label = git.resolve({ id = "demo", branch = "feature" }, clone)
+	assert(branch_rev == head_rev and branch_label == "feature", "branch resolution failed: " .. tostring(branch_rev))
+
+	-- Local-only tags survive fetch; remote tag additions and moves are still picked up. A tag deleted upstream remains
+	-- stale locally (the tradeoff for not using --prune-tags).
+	sh({ "git", "-C", clone, "tag", "local-only", tag_rev })
+	sh({ "git", "tag", "-f", "v1.0.0", "HEAD" }, repo)
+	sh({ "git", "tag", "v2.0.0", "HEAD" }, repo)
+	git.fetch(clone)
+	assert(vim.tbl_contains(git.tags(clone), "local-only"), "fetch deleted a local-only tag")
+	assert(git_rev(clone, "refs/tags/v1.0.0") == head_rev, "fetch did not update a moved remote tag")
+	assert(git_rev(clone, "refs/tags/v2.0.0") == head_rev, "fetch did not fetch a new remote tag")
 	sh({ "git", "tag", "-d", "v1.0.0" }, repo)
 	git.fetch(clone)
-	assert(not vim.tbl_contains(git.tags(clone), "v1.0.0"), "fetch did not prune a deleted remote tag")
+	assert(vim.tbl_contains(git.tags(clone), "local-only"), "fetch deleted a local-only tag after remote delete")
+	assert(vim.tbl_contains(git.tags(clone), "v1.0.0"), "deleted remote tag unexpectedly pruned")
 	assert(git.remote_url(clone) == repo, "remote_url mismatch: " .. tostring(git.remote_url(clone)))
 	assert(git.remote_url(new_dir("git-ref-no-remote")) == nil, "remote_url returned a URL without origin")
 end)
@@ -3588,6 +3648,12 @@ test("git: is_partial parses config case-insensitively and handles worktree .git
 	check('# [remote "origin"]\n# promisor = true\n', false, "commented promisor treated as partial")
 	check("[alias]\n\tpromisor = true\n", false, "unrelated promisor key treated as partial")
 	check("[extensions]\n\tPartialClone = origin\n", true, "extensions.partialclone not detected")
+	check("[remote.origin]\n\tpromisor = true\n", true, "legacy dotted section not detected")
+	check("[remote.origin] partialclonefilter = blob:none\n", true, "legacy dotted same-line filter not detected")
+	check('[remote "origin"] promisor = true\n', true, "same-line section not detected")
+	check("[alias] promisor = true\n", false, "same-line unrelated key treated as partial")
+	check("[extensions] partialclone = origin\n", true, "same-line extensions.partialclone not detected")
+	check('[remote "origin"] promisor = false\n', false, "same-line false promisor treated as partial")
 
 	local repo = make_repo("is-partial-worktree-src", { { tag = "v1.0.0", value = "one" } })
 	local wt = vim.fs.joinpath(new_dir("is-partial-worktree-parent"), "wt")
@@ -3622,11 +3688,60 @@ test("git: local clone from existing does not inherit objects/info/alternates", 
 		vim.uv.fs_stat(vim.fs.joinpath(dest, ".git/objects/info/alternates")) == nil,
 		"local clone propagated objects/info/alternates"
 	)
+
+	local http_existing = vim.fs.joinpath(new_dir("alternates-http-existing-parent"), "existing")
+	sh({ "git", "clone", "-q", base, http_existing })
+	local http_alt = vim.fs.joinpath(http_existing, ".git/objects/info/http-alternates")
+	write(http_alt, "http://example.invalid/objects\n")
+	local http_dest = vim.fs.joinpath(new_dir("alternates-http-dest-parent"), "dest")
+	git.clone("file://" .. base, http_dest, { existing = http_existing })
+	assert(
+		vim.uv.fs_stat(vim.fs.joinpath(http_dest, ".git/objects/info/http-alternates")) == nil,
+		"local clone propagated objects/info/http-alternates"
+	)
+
 	vim.fn.rename(base, base .. ".gone")
 	vim.fn.rename(existing, existing .. ".gone")
 	local rev = git.rev(dest, "HEAD")
 	git.checkout(dest, rev)
 	assert(read(vim.fs.joinpath(dest, "lua/demo.lua")):find("one", 1, true), "clone lost objects after source removal")
+end)
+
+test("installer: update from an alternates checkout keeps remote-tracking ref objects", function()
+	local git = require("yap.git")
+	local repo = make_repo("alternates-update-src", {
+		{ tag = "v1.0.0", value = "one" },
+		{ tag = "v1.1.0", value = "two" },
+	})
+	local pack_dir = vim.fs.joinpath(new_dir("alternates-update-pack"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local url = "file://" .. repo
+	yap.setup({ { url = url, name = "demo", version = "1.0.0" } }, opts)
+	local first = yap.sync()
+	assert(#first.installed == 1 and #first.failed == 0, vim.inspect(first))
+	local dir = vim.fs.joinpath(pack_dir, "start/demo")
+	vim.fn.delete(dir, "rf")
+	sh({ "git", "clone", "-q", "--shared", "--no-checkout", repo, dir })
+	sh({ "git", "-C", dir, "remote", "set-url", "origin", url })
+	local v10 = git_rev(repo, "refs/tags/v1.0.0")
+	sh({ "git", "-C", dir, "checkout", "-q", v10 })
+	assert(vim.uv.fs_stat(vim.fs.joinpath(dir, ".git/objects/info/alternates")), "fixture lacks alternates")
+
+	write(vim.fs.joinpath(repo, "lua/demo.lua"), 'return { v = "three" }\n')
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "three" }, repo)
+	local tip = git_rev(repo, "HEAD")
+	yap.setup({ { url = url, name = "demo" } }, opts)
+	local report = yap.update(nil, { force = true, self = false })
+	assert(#report.updated == 1 and #report.failed == 0, vim.inspect(report))
+	assert(git_rev(dir, "HEAD") == tip, "update did not advance from alternates checkout")
+	assert(read(vim.fs.joinpath(dir, "lua/demo.lua")):find("three", 1, true), "updated files missing")
+	assert(
+		vim.uv.fs_stat(vim.fs.joinpath(dir, ".git/objects/info/alternates")) == nil,
+		"updated clone kept alternates dependency"
+	)
+	vim.fn.rename(repo, repo .. ".gone")
+	assert(git.rev(dir, "HEAD") == tip, "updated checkout lost remote-tracking object after source removal")
 end)
 
 test("self: apply revalidates branch, clean tree and expected HEAD", function()
@@ -3671,8 +3786,78 @@ test("self: apply revalidates branch, clean tree and expected HEAD", function()
 	assert(git_rev(clone, "HEAD") == moved, "apply moved a checkout whose HEAD changed")
 	sh({ "git", "reset", "-q", "--hard", initial }, clone)
 
-	local old, new = selfmod.apply(clone, "main", initial)
-	assert(old == initial and new == tip and git_rev(clone, "HEAD") == tip, "apply did not fast-forward")
+	ok, err = pcall(selfmod.apply, clone, "main", initial, string.rep("0", 40))
+	assert(not ok and tostring(err):find("expected", 1, true), tostring(err))
+	assert(git_rev(clone, "HEAD") == initial, "apply moved a checkout with wrong expected target")
+
+	-- Remote advances after check: apply must refuse the stale expected_new target.
+	write(vim.fs.joinpath(upstream, "lua/yap/init.lua"), "return { three = true }\n")
+	sh({ "git", "commit", "-qam", "three" }, upstream)
+	local tip2 = git_rev(upstream, "HEAD")
+	sh({ "git", "fetch", "-q", "origin" }, clone)
+	ok, err = pcall(selfmod.apply, clone, "main", initial, tip)
+	assert(not ok and tostring(err):find("changed", 1, true), tostring(err))
+	assert(git_rev(clone, "HEAD") == initial, "apply ignored a moved remote target")
+
+	local old, new = selfmod.apply(clone, "main", initial, tip2)
+	assert(old == initial and new == tip2 and git_rev(clone, "HEAD") == tip2, "apply did not fast-forward")
+end)
+
+test("self: detect ignores vendored yap inside an enclosing parent repository", function()
+	local selfmod = require("yap.internal.self")
+	local upstream = new_dir("self-nested-upstream")
+	sh({ "git", "init", "-q", "-b", "main" }, upstream)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, upstream)
+	sh({ "git", "config", "user.name", "yap tests" }, upstream)
+	local nested_file = vim.fs.joinpath(upstream, "vendor/yap/lua/yap/init.lua")
+	write(nested_file, "return {}\n")
+	sh({ "git", "add", "-A" }, upstream)
+	sh({ "git", "commit", "-qm", "one" }, upstream)
+	local parent = vim.fs.joinpath(new_dir("self-nested-parent"), "parent")
+	sh({ "git", "clone", "-q", upstream, parent })
+	local nested = vim.fs.joinpath(parent, "vendor/yap")
+	local initial = git_rev(parent, "HEAD")
+	write(nested_file, "return { two = true }\n")
+	sh({ "git", "commit", "-qam", "two" }, upstream)
+	assert(git_rev(upstream, "HEAD") ~= initial, "fixture did not advance upstream")
+
+	assert(selfmod.detect({ self_dir = nested }) == nil, "vendored yap bound to enclosing parent repo")
+	local inst = require("yap.installer")
+	local pack = new_dir("self-nested-pack")
+	local compiled = { registry = {}, order = {} }
+	local opts = {
+		pack_dir = pack,
+		lock_path = vim.fs.joinpath(pack, "yap-lock.json"),
+		self_dir = nested,
+		force = true,
+	}
+	assert(inst.status(compiled, opts).self == nil, "status reported self for nested yap")
+	local report = inst.update(compiled, nil, opts)
+	assert(report.self == nil, "update touched nested yap: " .. vim.inspect(report.self))
+	assert(git_rev(parent, "HEAD") == initial, "self-update fast-forwarded enclosing parent repository")
+end)
+
+test("git/self: .git/HEAD symref path traversal is rejected", function()
+	local git = require("yap.git")
+	local selfmod = require("yap.internal.self")
+	local parent = new_dir("head-traversal-parent")
+	local repo = vim.fs.joinpath(parent, "repo")
+	vim.fn.mkdir(repo, "p")
+	sh({ "git", "init", "-q", "-b", "main" }, repo)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, repo)
+	sh({ "git", "config", "user.name", "yap tests" }, repo)
+	write(vim.fs.joinpath(repo, "lua/yap/init.lua"), "return {}\n")
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "one" }, repo)
+	local sentinel = string.rep("a", 40)
+	write(vim.fs.joinpath(parent, "outside"), sentinel .. "\n")
+	write(vim.fs.joinpath(repo, ".git/HEAD"), "ref: refs/heads/../../../../outside\n")
+	local ok, res = pcall(git.head, repo)
+	assert(not ok, "HEAD traversal resolved outside file: " .. tostring(res))
+	local st = selfmod.state(repo)
+	assert(st.state == "error", "self.state did not reject invalid HEAD: " .. vim.inspect(st))
+	local apply_ok, apply_err = pcall(selfmod.apply, repo, "../../../../outside", sentinel)
+	assert(not apply_ok and tostring(apply_err):find("branch", 1, true), tostring(apply_err))
 end)
 
 test("self: state contains git errors instead of throwing", function()
@@ -3694,14 +3879,24 @@ test("git: run_parallel raises when wait times out", function()
 		waited = true
 		return false
 	end
+	local saved_co
+	local ran_later = false
 	local ok, err = pcall(git.run_parallel, {
 		function()
+			saved_co = coroutine.running()
 			coroutine.yield()
+		end,
+		function()
+			ran_later = true
 		end,
 	}, 1)
 	vim.wait = original
 	assert(waited, "run_parallel did not wait")
 	assert(not ok and tostring(err):find("timed out", 1, true), "timeout error missing: " .. tostring(err))
+	assert(saved_co, "timed-out task did not yield")
+	local resumed, resume_err = coroutine.resume(saved_co)
+	assert(resumed, "could not resume timed-out worker: " .. tostring(resume_err))
+	assert(not ran_later, "timed-out worker ran a later task")
 end)
 
 ---------------------------------------------------------------------------
@@ -4285,6 +4480,20 @@ test("compile: validates unsafe names/paths, sparse arrays and cyclic specs", fu
 	fails({ { "author/a", dev_path = {} } }, "dev_path")
 	fails({ { "author/a", dev_path = "" } }, "dev_path")
 	fails({ { "author/a", dev = 42 } }, "dev must be")
+
+	-- Revision expressions are not exact branch/tag names or commit ids.
+	fails({ { "author/a", branch = "main~1" } }, "revision expressions")
+	fails({ { "author/a", branch = "main..other" } }, "revision expressions")
+	fails({ { "author/a", branch = "main@{0}" } }, "revision expressions")
+	fails({ { "author/a", tag = "v1.0.0^{}" } }, "revision expressions")
+	fails({ { "author/a", tag = "v1.0.0~1" } }, "revision expressions")
+	fails({ { "author/a", commit = "HEAD~1" } }, "revision expressions")
+	fails({ { "author/a", commit = "main^{/one}" } }, "revision expressions")
+	fails({ { "author/a", commit = ".." } }, "revision expressions")
+	local valid_refs = spec_lib.compile({
+		{ "author/refs-ok", name = "refs-ok", branch = "feature/x", tag = "v1.2.3", commit = "abcdef123456" },
+	})
+	assert(valid_refs.registry["refs-ok"], "valid exact branch/tag/commit were rejected")
 
 	-- keys entry desc type and empty keys[].ft arrays.
 	fails({ { "author/a", keys = { { "<F5>", desc = 42 } } } }, "desc")

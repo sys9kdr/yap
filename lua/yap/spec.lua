@@ -28,6 +28,50 @@ local function unsafe_text_reason(s)
 	return nil
 end
 
+--- Validate an exact full Git ref name (`refs/...`) without spawning git: rejects revision expressions (`~`, `^`,
+--- `..`, `@{`, `:`) and invalid ref components so spec fields cannot smuggle expressions into rev-list.
+---@param ref string
+---@return boolean
+local function valid_ref_name(ref)
+	if type(ref) ~= "string" or ref == "" then
+		return false
+	end
+	if ref:sub(1, 5) ~= "refs/" or ref:sub(-1) == "/" or ref:sub(-1) == "." then
+		return false
+	end
+	if ref:find("//", 1, true) or ref:find("..", 1, true) or ref:find("@{", 1, true) then
+		return false
+	end
+	for i = 1, #ref do
+		local b = ref:byte(i)
+		if
+			b <= 32
+			or b == 127
+			or b == 126 -- ~
+			or b == 94 -- ^
+			or b == 58 -- :
+			or b == 63 -- ?
+			or b == 42 -- *
+			or b == 91 -- [
+			or b == 92 -- \
+		then
+			return false
+		end
+	end
+	for part in ref:gmatch("[^/]+") do
+		if part:sub(1, 1) == "." or part:sub(-5) == ".lock" then
+			return false
+		end
+	end
+	return true
+end
+
+---@param value string
+---@return boolean
+local function valid_object_id(value)
+	return #value >= 4 and #value <= 64 and value:match("^%x+$") ~= nil
+end
+
 --- Copy so compile neither mutates nor shares input tables.
 local function copy_array(v)
 	local result = {}
@@ -1564,6 +1608,8 @@ local function validate_spec(spec, idx, warned, notify, warn)
 		local reason = unsafe_text_reason(spec.branch)
 		if reason then
 			err("branch " .. reason)
+		elseif not valid_ref_name("refs/remotes/origin/" .. spec.branch) then
+			err("branch must be an exact Git branch name without revision expressions")
 		end
 	end
 	if spec.tag ~= nil and (type(spec.tag) ~= "string" or spec.tag == "") then
@@ -1572,6 +1618,8 @@ local function validate_spec(spec, idx, warned, notify, warn)
 		local reason = unsafe_text_reason(spec.tag)
 		if reason then
 			err("tag " .. reason)
+		elseif not valid_ref_name("refs/tags/" .. spec.tag) then
+			err("tag must be an exact Git tag name without revision expressions")
 		end
 	end
 	if spec.commit ~= nil and (type(spec.commit) ~= "string" or spec.commit == "") then
@@ -1580,6 +1628,8 @@ local function validate_spec(spec, idx, warned, notify, warn)
 		local reason = unsafe_text_reason(spec.commit)
 		if reason then
 			err("commit " .. reason)
+		elseif not valid_object_id(spec.commit) then
+			err("commit must be an exact hex object id without revision expressions")
 		end
 	end
 

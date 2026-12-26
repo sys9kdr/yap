@@ -32,6 +32,20 @@ function M.detect(opts)
 	if not dir or not uv.fs_stat(dir .. "/lua/yap/init.lua") then
 		return nil
 	end
+	-- Require `dir` itself to be the repository root: a vendored yap inside an enclosing parent repo would otherwise
+	-- resolve the parent's origin and let self-update fast-forward the parent checkout.
+	if not git.is_repo(dir) then
+		return nil
+	end
+	local top = git.run({ "rev-parse", "--show-toplevel" }, { cwd = dir })
+	if top.code ~= 0 or top.stdout == "" then
+		return nil
+	end
+	local dir_real = uv.fs_realpath(dir) or vim.fs.normalize(dir)
+	local top_real = uv.fs_realpath(top.stdout) or vim.fs.normalize(top.stdout)
+	if dir_real ~= top_real then
+		return nil
+	end
 	local src = opts.self_src
 	if not src then
 		local ok, res = pcall(git.ok, { "remote", "get-url", "origin" }, { cwd = dir })
@@ -41,6 +55,43 @@ function M.detect(opts)
 		return nil
 	end
 	return { id = "yap", self = true, dir = dir, src = src }
+end
+
+--- Validate a branch name relative to refs/heads (rejects traversal and revision expressions).
+---@param branch string
+---@return boolean
+local function valid_branch_name(branch)
+	if type(branch) ~= "string" or branch == "" then
+		return false
+	end
+	if branch:sub(1, 1) == "/" or branch:sub(-1) == "/" or branch:sub(-1) == "." then
+		return false
+	end
+	if branch:find("//", 1, true) or branch:find("..", 1, true) or branch:find("@{", 1, true) then
+		return false
+	end
+	for i = 1, #branch do
+		local b = branch:byte(i)
+		if
+			b <= 32
+			or b == 127
+			or b == 126 -- ~
+			or b == 94 -- ^
+			or b == 58 -- :
+			or b == 63 -- ?
+			or b == 42 -- *
+			or b == 91 -- [
+			or b == 92 -- \
+		then
+			return false
+		end
+	end
+	for part in branch:gmatch("[^/]+") do
+		if part:sub(1, 1) == "." or part:sub(-5) == ".lock" then
+			return false
+		end
+	end
+	return true
 end
 
 --- Current branch name, or nil for a detached HEAD. Reads `.git/HEAD` like `git.head` and falls back to Git.
@@ -62,13 +113,14 @@ local function current_branch(dir)
 			end
 			uv.fs_close(fd)
 			local ref = data and data:gsub("%s+$", ""):match("^ref:%s*refs/heads/(.+)$")
-			if ref then
+			if ref and valid_branch_name(ref) then
 				return ref
 			end
 		end
 	end
 	local res = git.run({ "symbolic-ref", "--quiet", "--short", "HEAD" }, { cwd = dir })
-	return res.code == 0 and res.stdout ~= "" and res.stdout or nil
+	local branch = res.code == 0 and res.stdout ~= "" and res.stdout or nil
+	return branch and valid_branch_name(branch) and branch or nil
 end
 
 --- Offline inspection for `status()`: no fetch, only local refs and working-tree state.
@@ -147,14 +199,19 @@ function M.check(dir, opts)
 end
 
 --- Move the checkout to the fetched default-branch tip. Assumes `check` reported `update-available`, and
---- revalidates the branch, cleanliness and HEAD before moving so a concurrent edit or branch switch is not clobbered.
+--- revalidates the branch, cleanliness, HEAD and expected new target before moving so a concurrent edit, branch switch
+--- or remote move is not clobbered.
 ---@param dir string
 ---@param branch string
 ---@param expected_old? string
+---@param expected_new? string
 ---@return string old_rev, string new_rev
-function M.apply(dir, branch, expected_old)
+function M.apply(dir, branch, expected_old, expected_new)
 	if type(branch) ~= "string" or branch == "" then
 		error("self-update aborted: missing branch", 0)
+	end
+	if not valid_branch_name(branch) then
+		error(("self-update aborted: invalid branch %q"):format(branch), 0)
 	end
 	local current = current_branch(dir)
 	if current ~= branch then
@@ -171,9 +228,29 @@ function M.apply(dir, branch, expected_old)
 	if expected_old and old ~= expected_old then
 		error(("self-update aborted: HEAD changed from %s to %s"):format(expected_old:sub(1, 8), old:sub(1, 8)), 0)
 	end
-	git.ok({ "merge", "--ff-only", "--quiet", "--end-of-options", "refs/remotes/origin/" .. branch }, { cwd = dir })
+	local target = git.ref_commit(dir, "refs/remotes/origin/" .. branch)
+	if not target then
+		error(("self-update aborted: remote branch %q is missing or invalid"):format(branch), 0)
+	end
+	if expected_new and target ~= expected_new then
+		error(
+			("self-update aborted: remote branch target changed (expected %s, found %s)"):format(
+				tostring(expected_new):sub(1, 8),
+				target:sub(1, 8)
+			),
+			0
+		)
+	end
+	git.ok({ "merge", "--ff-only", "--quiet", "--end-of-options", target }, { cwd = dir })
+	local new = git.head(dir)
+	if expected_new and new ~= expected_new then
+		error(
+			("self-update aborted: HEAD moved to %s, expected %s"):format(new:sub(1, 8), tostring(expected_new):sub(1, 8)),
+			0
+		)
+	end
 	git.helptags(dir)
-	return old, git.head(dir)
+	return old, new
 end
 
 return M

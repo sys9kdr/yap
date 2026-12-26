@@ -1063,7 +1063,8 @@ function M.update(compiled, names, opts)
 	end
 
 	if self_change then
-		local ok, old_or_err, new = pcall(selflib.apply, self_entry.dir, self_change.branch, self_change.old)
+		local ok, old_or_err, new =
+			pcall(selflib.apply, self_entry.dir, self_change.branch, self_change.old, self_change.new)
 		if ok then
 			self_report = { state = "updated", old = old_or_err, new = new }
 			require("yap.internal.diag").info(
