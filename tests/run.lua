@@ -3985,6 +3985,80 @@ test("compile: validates unsafe names/paths, sparse arrays and cyclic specs", fu
 	assert(ok_spec.registry.ok, "valid keys desc was rejected")
 end)
 
+test("compile: reserved temp/backup ids, src alias, map-shaped fields and dev_root", function()
+	local spec_lib = require("yap.spec")
+	local function fails(specs, needle, opts)
+		local ok, err = pcall(spec_lib.compile, specs, opts)
+		assert(not ok, "expected failure containing " .. needle)
+		assert(tostring(err):find(needle, 1, true), ("%s not in %s"):format(needle, tostring(err)))
+	end
+
+	-- Generated temp/backup suffixes are reserved even as substrings; valid dotted/hyphenated/digit ids still work.
+	fails({ { "author/a", name = "foo.yap-tmp-1-2" } }, "reserved")
+	fails({ { "author/a", name = "foo.yap-old-1-2" } }, "reserved")
+	fails({ { "author/a", name = "foo.yap-tmp-extra" } }, "reserved")
+	fails({ { "author/a", name = "foo.yap-old-extra" } }, "reserved")
+	fails({ { "author/foo.yap-tmp-1-2" } }, "reserved")
+	fails({ { dir = "/tmp/foo.yap-old-1-2" } }, "reserved")
+	local valid = spec_lib.compile({
+		{ "author/my.plugin-2.vim", name = "my.plugin-2.vim" },
+		{ "author/dotted.name-9" },
+		{ "author/foo-yap-tmp-1-2" },
+		{ "author/foo.yap-tmp" },
+		{ "author/foo.yap-oldish-1" },
+	})
+	assert(
+		valid.registry["my.plugin-2.vim"] and valid.registry["dotted.name-9"],
+		"valid dotted/hyphenated/digit names rejected"
+	)
+	assert(
+		valid.registry["foo-yap-tmp-1-2"] and valid.registry["foo.yap-tmp"] and valid.registry["foo.yap-oldish-1"],
+		"reserved-marker lookalikes rejected"
+	)
+
+	-- .src is validated even when [1] is present and shadows it.
+	fails({ { "author/a", src = 42 } }, "src must be a non-empty string")
+	fails({ { "author/a", src = "" } }, "src must be a non-empty string")
+	fails({ { "author/a", src = "bad\0src" } }, "src")
+	fails({ { src = 42, name = "a" } }, "src must be a non-empty string")
+
+	-- Map-shaped after/build are rejected instead of silently iterated as empty.
+	fails({ { "author/a", after = { dep = true } } }, "map-shaped")
+	fails({ { "author/a", after = { [1] = "dep", extra = true } } }, "map-shaped")
+	fails({ { "author/a", build = { cmd = "echo hi" } } }, "map-shaped")
+	fails({ { "author/a", build = { [1] = "echo hi", extra = true } } }, "map-shaped")
+
+	-- opts.dev_root must be a usable path string.
+	fails({ { "author/a", dev = true } }, "dev_root", { dev_root = 42 })
+	fails({ { "author/a" } }, "dev_root", { dev_root = "" })
+	fails({ { "author/a" } }, "dev_root", { dev_root = {} })
+	fails({ { "author/a" } }, "NUL", { dev_root = "/tmp/dev\0root" })
+	local dev_root = new_dir("spec-dev-root")
+	local dev_compiled = spec_lib.compile({ { "author/devplugin", dev = true } }, { dev_root = dev_root })
+	assert(
+		dev_compiled.registry.devplugin.local_plugin == true
+			and dev_compiled.registry.devplugin.dir == vim.fs.joinpath(dev_root, "devplugin"),
+		"valid opts.dev_root rejected: " .. vim.inspect(dev_compiled.registry.devplugin)
+	)
+
+	-- Dot-relative sources are local checkouts (never managed or GitHub-prefixed), including hidden directories.
+	local hidden = spec_lib.compile({
+		{ ".hidden/repo", name = "hidden-repo" },
+		{ src = ".hidden/repo2", name = "hidden-repo2" },
+	})
+	local entry = hidden.registry["hidden-repo"]
+	assert(entry and entry.local_plugin == true, "hidden relative source stayed managed: " .. vim.inspect(entry))
+	assert(
+		entry.src == ".hidden/repo" and entry.dir:sub(-#"/.hidden/repo") == "/.hidden/repo",
+		"hidden relative source path: " .. vim.inspect(entry)
+	)
+	local alias = hidden.registry["hidden-repo2"]
+	assert(
+		alias and alias.local_plugin == true and alias.src == ".hidden/repo2",
+		"hidden relative .src stayed managed: " .. vim.inspect(alias)
+	)
+end)
+
 test("compile: local/dev source precedence, root path, url preservation and schemes", function()
 	local dev_root = new_dir("semantics-dev-root")
 	local local_dir = new_dir("semantics-local-dir")

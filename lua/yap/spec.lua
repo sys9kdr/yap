@@ -111,6 +111,21 @@ local CLASS_REASON = {
 	"must not contain NUL or control characters",
 }
 
+--- Plugin ids are also directory names under the package root. yap reserves the suffixes it appends to temporary
+--- checkouts (`<id>.yap-tmp-<pid>-<n>`) and crash backups (`<id>.yap-old-<pid>-<n>`) for its own cleanup and manifest
+--- scans, so a legitimate id containing those markers would be mistaken for a disposable directory.
+---@param name string
+---@return string? reason
+local function reserved_name_reason(name)
+	if not name:find(".yap-", 1, true) then
+		return nil
+	end
+	if name:find(".yap-tmp-", 1, true) or name:find(".yap-old-", 1, true) then
+		return "must not contain reserved '.yap-tmp-' or '.yap-old-' (used for temporary/backup directories)"
+	end
+	return nil
+end
+
 --- yap keeps the repository's full basename as the plugin identity (`.nvim`/`.lua` included). This makes the
 --- identity, the lockfile key, and the package directory identical, so `:packadd` and the lockfile can never disagree.
 --- Users who want a short id set `name = "..."` explicitly.
@@ -153,14 +168,11 @@ local function derive_name(src)
 		end
 		i = i - 1
 	end
-	if e - i <= 1 then -- short enough to be a relative path component
-		local name = src:sub(i, e)
-		if name == "." or name == ".." then
-			return name, "must not be a relative path component"
-		end
-		return name, class and CLASS_REASON[class]
+	local name = src:sub(i, e)
+	if e - i <= 1 and (name == "." or name == "..") then -- short enough to be a relative path component
+		return name, "must not be a relative path component"
 	end
-	return src:sub(i, e), class and CLASS_REASON[class]
+	return name, (class and CLASS_REASON[class]) or reserved_name_reason(name)
 end
 
 --- Installation directory name. One identity per spec, matching `derive_name`.
@@ -179,10 +191,7 @@ local function is_local_src(src)
 		return false
 	end
 	local b1, b2, b3 = src:byte(1, 3)
-	if b1 == 47 or b1 == 126 then -- "/" or "~"
-		return true
-	end
-	if b1 == 46 and (b2 == 47 or (b2 == 46 and b3 == 47)) then -- "./" or "../"
+	if b1 == 47 or b1 == 126 or b1 == 46 then -- "/", "~", or a dot-relative path ("./", "../", ".hidden/repo")
 		return true
 	end
 	-- Windows drive paths (kept for completeness; yap targets Neovim's Unix-like environments).
@@ -210,7 +219,7 @@ local function invalid_pkg_name(name)
 		end
 		i = i + 1
 	end
-	return nil
+	return reserved_name_reason(name)
 end
 
 --- Spec identity: explicit `name` wins over derivation from the source. An explicit name is validated as given;
@@ -1120,18 +1129,33 @@ local function validate_spec(spec, idx, warned, notify, warn)
 	local function spec_at(msg)
 		require("yap.internal.diag").spec_at(idx, msg)
 	end
-	local src = spec[1] or spec.src
-	if not src and not spec.dir and not spec.url then
+	local src1 = spec[1]
+	local src_alias = spec.src
+	if src1 == nil and src_alias == nil and not spec.dir and not spec.url then
 		spec_at("missing source — use [1], .src, .dir, or .url")
 	end
-	if src ~= nil and (type(src) ~= "string" or src == "") then
-		spec_at("[1]/src must be a non-empty string")
-	elseif type(src) == "string" then
-		local reason = unsafe_text_reason(src)
-		if reason then
-			spec_at("[1]/src " .. reason)
+	-- Validate both spellings even when [1] shadows .src; a malformed field is still a configuration error.
+	if src1 ~= nil then
+		if type(src1) ~= "string" or src1 == "" then
+			spec_at("[1] must be a non-empty string")
+		else
+			local reason = unsafe_text_reason(src1)
+			if reason then
+				spec_at("[1] " .. reason)
+			end
 		end
 	end
+	if src_alias ~= nil then
+		if type(src_alias) ~= "string" or src_alias == "" then
+			spec_at("src must be a non-empty string")
+		else
+			local reason = unsafe_text_reason(src_alias)
+			if reason then
+				spec_at("src " .. reason)
+			end
+		end
+	end
+	local src = src1 or src_alias
 	-- Probed by name instead of iterating SOURCE_FIELDS: this runs once per spec and the common case has none of
 	-- them set, so the loop machinery would be paid for on every spec and used on none.
 	if spec.dir ~= nil and (type(spec.dir) ~= "string" or spec.dir == "") then
@@ -1541,6 +1565,15 @@ local function compile(specs, opts)
 	if dev_opts and dev_opts.fallback ~= nil and type(dev_opts.fallback) ~= "boolean" then
 		error("compile: opts.dev.fallback must be a boolean", 0)
 	end
+	if opts and opts.dev_root ~= nil then
+		if type(opts.dev_root) ~= "string" or opts.dev_root == "" then
+			error("compile: opts.dev_root must be a non-empty string", 0)
+		end
+		local reason = unsafe_text_reason(opts.dev_root)
+		if reason then
+			error("compile: opts.dev_root " .. reason, 0)
+		end
+	end
 	local dev_root = (dev_opts and dev_opts.path) or (opts and opts.dev_root) or "~/projects"
 	local dev_fallback = dev_opts and dev_opts.fallback == true
 	-- Plain substrings against the plugin URL (not Lua patterns), applied only when the spec does not set `dev`. Copy so
@@ -1586,8 +1619,16 @@ local function compile(specs, opts)
 			end
 		end
 		if base then
-			local remote = resolve_remote(raw_src, spec.url)
-			local resolved = spec.dir and expand_home(spec.dir) or remote
+			-- Malformed source fields are reported by validate_spec below; do not crash resolving them here.
+			local src_str = type(raw_src) == "string" and raw_src or nil
+			local url_str = type(spec.url) == "string" and spec.url or nil
+			local remote = (src_str or url_str) and resolve_remote(src_str, url_str) or nil
+			local resolved
+			if type(spec.dir) == "string" then
+				resolved = expand_home(spec.dir)
+			else
+				resolved = remote
+			end
 			if resolved then
 				cached_src[spec] = resolved
 				if name then

@@ -192,7 +192,7 @@ package root (`<pack_dir>/yap-lock.json`): installations and lock always sit tog
 
 The first positional value is the repository identifier. A bare `author/repo` becomes
 `https://github.com/author/repo`. Local sources are paths (`dir`, `dev`, or a `[1]` starting with
-`/`, `~`, `./`, `../`).
+`/`, `~`, or `.` such as `./`, `../`, or `.hidden/repo`).
 
 | Field | Purpose |
 |---|---|
@@ -249,7 +249,9 @@ https://github.com/nvim-telescope/telescope.nvim  ->  telescope.nvim
 That name is simultaneously the plugin id, the lockfile key and the directory under
 `pack/yap/{start,opt}/`, so `:packadd` and the lockfile cannot disagree. Set `name` to choose a
 different, stable id. Names must be unique and must not contain path separators, whitespace or
-Vim glob metacharacters (`[]{}*?`), because `:packadd` resolves package names as globs.
+Vim glob metacharacters (`[]{}*?`), because `:packadd` resolves package names as globs. Names also
+must not contain `.yap-tmp-` or `.yap-old-`, which yap reserves for temporary checkouts and crash
+backups under the package root.
 
 ### Loading model
 
