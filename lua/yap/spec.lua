@@ -999,6 +999,10 @@ end
 
 --- Validate one set of trigger values. `allow_functions` is true for the raw spec (function triggers are evaluated
 --- later, once the plugin table exists) and false for the values returned by those functions.
+local function trigger_bad(idx, spec_id, field, msg)
+	require("yap.internal.diag").bad(idx, spec_id, field, msg)
+end
+
 local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value, keys_value, allow_functions)
 	-- A spec with no trigger fields has nothing to validate: every check below is guarded by a non-nil field. Testing the
 	-- four fields directly skips the two iterator loops (six field checks) and the `bad` closure for the trigger-free spec.
@@ -1006,67 +1010,63 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 		return
 	end
 
-	local function bad(field, msg)
-		require("yap.internal.diag").bad(idx, spec_id, field, msg)
-	end
-
 	-- Probed field by field instead of iterating TRIGGER_FIELDS: the iterator machinery is paid per triggered
 	-- spec and used by none of the four checks in the common case.
 	if type(event) == "function" then
 		if not allow_functions then
-			bad("event", "must be a string or array")
+			trigger_bad(idx, spec_id, "event", "must be a string or array")
 		end
 	elseif event ~= nil and type(event) ~= "string" and type(event) ~= "table" then
-		bad("event", "must be a string or array")
+		trigger_bad(idx, spec_id, "event", "must be a string or array")
 	elseif event == "" then
 		-- Would match everything (FileType "") or raise at plan time.
-		bad("event", "must not be empty")
+		trigger_bad(idx, spec_id, "event", "must not be empty")
 	elseif type(event) == "string" then
 		local reason = unsafe_text_reason(event)
 		if reason then
-			bad("event", reason)
+			trigger_bad(idx, spec_id, "event", reason)
 		end
 	end
 	if type(ft_value) == "function" then
 		if not allow_functions then
-			bad("ft", "must be a string or array")
+			trigger_bad(idx, spec_id, "ft", "must be a string or array")
 		end
 	elseif ft_value ~= nil and type(ft_value) ~= "string" and type(ft_value) ~= "table" then
-		bad("ft", "must be a string or array")
+		trigger_bad(idx, spec_id, "ft", "must be a string or array")
 	elseif ft_value == "" then
-		bad("ft", "must not be empty")
+		trigger_bad(idx, spec_id, "ft", "must not be empty")
 	elseif type(ft_value) == "string" then
 		local reason = unsafe_text_reason(ft_value)
 		if reason then
-			bad("ft", reason)
+			trigger_bad(idx, spec_id, "ft", reason)
 		end
 	end
 	if type(cmd_value) == "function" then
 		if not allow_functions then
-			bad("cmd", "must be a string or array")
+			trigger_bad(idx, spec_id, "cmd", "must be a string or array")
 		end
 	elseif cmd_value ~= nil and type(cmd_value) ~= "string" and type(cmd_value) ~= "table" then
-		bad("cmd", "must be a string or array")
+		trigger_bad(idx, spec_id, "cmd", "must be a string or array")
 	elseif cmd_value == "" then
-		bad("cmd", "must not be empty")
+		trigger_bad(idx, spec_id, "cmd", "must not be empty")
 	elseif type(cmd_value) == "string" then
 		local reason = unsafe_text_reason(cmd_value)
 		if reason then
-			bad("cmd", reason)
+			trigger_bad(idx, spec_id, "cmd", reason)
 		end
 	end
 	if type(keys_value) == "function" then
 		if not allow_functions then
-			bad("keys", "must be a string or array")
+			trigger_bad(idx, spec_id, "keys", "must be a string or array")
 		end
 	elseif keys_value ~= nil and type(keys_value) ~= "string" and type(keys_value) ~= "table" then
-		bad("keys", "must be a string or array")
+		trigger_bad(idx, spec_id, "keys", "must be a string or array")
 	elseif keys_value == "" then
-		bad("keys", "must not be empty")
+		trigger_bad(idx, spec_id, "keys", "must not be empty")
 	elseif type(keys_value) == "string" then
 		local reason = unsafe_text_reason(keys_value)
 		if reason then
-			bad("keys", reason)
+			trigger_bad(idx, spec_id, "keys", reason)
 		end
 	end
 
@@ -1075,71 +1075,71 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 			local ev = item.event
 			if type(ev) == "string" then
 				if ev == "" then
-					bad(label, "event must not be empty")
+					trigger_bad(idx, spec_id, label, "event must not be empty")
 				else
 					local reason = unsafe_text_reason(ev)
 					if reason then
-						bad(label, "event " .. reason)
+						trigger_bad(idx, spec_id, label, "event " .. reason)
 					end
 				end
 			elseif type(ev) == "table" then
 				local n = dense_array_len(ev)
 				if n == nil then
-					bad(label, "event must be a string or dense string[]")
+					trigger_bad(idx, spec_id, label, "event must be a string or dense string[]")
 				elseif n == 0 then
-					bad(label, "event must not be empty")
+					trigger_bad(idx, spec_id, label, "event must not be empty")
 				else
 					for j = 1, n do
 						local e = ev[j]
 						if type(e) ~= "string" then
-							bad(label, "event must be a string or string[]")
+							trigger_bad(idx, spec_id, label, "event must be a string or string[]")
 						elseif e == "" then
-							bad(label, "event must not be empty")
+							trigger_bad(idx, spec_id, label, "event must not be empty")
 						else
 							local reason = unsafe_text_reason(e)
 							if reason then
-								bad(label, "event " .. reason)
+								trigger_bad(idx, spec_id, label, "event " .. reason)
 							end
 						end
 					end
 				end
 			else
-				bad(label, "must have event = string | string[]")
+				trigger_bad(idx, spec_id, label, "must have event = string | string[]")
 			end
 			local pattern = item.pattern
 			if pattern ~= nil then
 				if type(pattern) == "string" then
 					if pattern == "" then
-						bad(label, "pattern must not be empty")
+						trigger_bad(idx, spec_id, label, "pattern must not be empty")
 					else
 						local reason = unsafe_text_reason(pattern)
 						if reason then
-							bad(label, "pattern " .. reason)
+							trigger_bad(idx, spec_id, label, "pattern " .. reason)
 						end
 					end
 				elseif type(pattern) == "table" then
 					local n = dense_array_len(pattern)
 					if n == nil then
-						bad(label, "pattern must be a string or dense string[]")
+						trigger_bad(idx, spec_id, label, "pattern must be a string or dense string[]")
 					elseif n == 0 then
-						bad(label, "pattern array must not be empty")
+						trigger_bad(idx, spec_id, label, "pattern array must not be empty")
 					else
 						for j = 1, n do
 							local pat = pattern[j]
 							if type(pat) ~= "string" then
-								bad(label, "pattern must be a string or string[]")
+								trigger_bad(idx, spec_id, label, "pattern must be a string or string[]")
 							elseif pat == "" then
-								bad(label, "pattern must not be empty")
+								trigger_bad(idx, spec_id, label, "pattern must not be empty")
 							else
 								local reason = unsafe_text_reason(pat)
 								if reason then
-									bad(label, "pattern " .. reason)
+									trigger_bad(idx, spec_id, label, "pattern " .. reason)
 								end
 							end
 						end
 					end
 				else
-					bad(label, "pattern must be a string or string[]")
+					trigger_bad(idx, spec_id, label, "pattern must be a string or string[]")
 				end
 			end
 		end
@@ -1147,11 +1147,11 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 		if event.event ~= nil then
 			check_event_spec(event, "event")
 		elseif event.pattern ~= nil then
-			bad("event", "event must be specified when pattern is set")
+			trigger_bad(idx, spec_id, "event", "event must be specified when pattern is set")
 		else
 			local event_count = dense_array_len(event)
 			if event_count == nil then
-				bad("event", "must be a dense array of event specs (must not be sparse or map-shaped)")
+				trigger_bad(idx, spec_id, "event", "must be a dense array of event specs (must not be sparse or map-shaped)")
 			else
 				for i = 1, event_count do
 					local item = event[i]
@@ -1161,20 +1161,20 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 							-- Nested list of event names: `{ { "BufReadPre", "BufNewFile" } }`.
 							local nested = dense_array_len(item)
 							if nested == nil then
-								bad(label, "event list must be a dense array of event names (must not be sparse)")
+								trigger_bad(idx, spec_id, label, "event list must be a dense array of event names (must not be sparse)")
 							elseif nested == 0 then
-								bad(label, "event list must not be empty")
+								trigger_bad(idx, spec_id, label, "event list must not be empty")
 							else
 								for j = 1, nested do
 									local ev = item[j]
 									if type(ev) ~= "string" then
-										bad(label .. "[" .. j .. "]", "event must be a string")
+										trigger_bad(idx, spec_id, label .. "[" .. j .. "]", "event must be a string")
 									elseif ev == "" then
-										bad(label .. "[" .. j .. "]", "event must not be empty")
+										trigger_bad(idx, spec_id, label .. "[" .. j .. "]", "event must not be empty")
 									else
 										local reason = unsafe_text_reason(ev)
 										if reason then
-											bad(label .. "[" .. j .. "]", "event " .. reason)
+											trigger_bad(idx, spec_id, label .. "[" .. j .. "]", "event " .. reason)
 										end
 									end
 								end
@@ -1183,13 +1183,13 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 							check_event_spec(item, label)
 						end
 					elseif type(item) ~= "string" then
-						bad(label, "must be a string, event list, or { event, pattern } table")
+						trigger_bad(idx, spec_id, label, "must be a string, event list, or { event, pattern } table")
 					elseif item == "" then
-						bad(label, "must not be empty")
+						trigger_bad(idx, spec_id, label, "must not be empty")
 					else
 						local reason = unsafe_text_reason(item)
 						if reason then
-							bad(label, reason)
+							trigger_bad(idx, spec_id, label, reason)
 						end
 					end
 				end
@@ -1200,18 +1200,18 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 	if type(ft_value) == "table" then
 		local n = dense_array_len(ft_value)
 		if n == nil then
-			bad("ft", "must be a string or array (must not be sparse or map-shaped)")
+			trigger_bad(idx, spec_id, "ft", "must be a string or array (must not be sparse or map-shaped)")
 		else
 			for i = 1, n do
 				local item = ft_value[i]
 				if type(item) ~= "string" then
-					bad("ft[" .. i .. "]", "must be a string")
+					trigger_bad(idx, spec_id, "ft[" .. i .. "]", "must be a string")
 				elseif item == "" then
-					bad("ft[" .. i .. "]", "must not be empty")
+					trigger_bad(idx, spec_id, "ft[" .. i .. "]", "must not be empty")
 				else
 					local reason = unsafe_text_reason(item)
 					if reason then
-						bad("ft[" .. i .. "]", reason)
+						trigger_bad(idx, spec_id, "ft[" .. i .. "]", reason)
 					end
 				end
 			end
@@ -1220,18 +1220,18 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 	if type(cmd_value) == "table" then
 		local n = dense_array_len(cmd_value)
 		if n == nil then
-			bad("cmd", "must be a string or array (must not be sparse or map-shaped)")
+			trigger_bad(idx, spec_id, "cmd", "must be a string or array (must not be sparse or map-shaped)")
 		else
 			for i = 1, n do
 				local item = cmd_value[i]
 				if type(item) ~= "string" then
-					bad("cmd[" .. i .. "]", "must be a string")
+					trigger_bad(idx, spec_id, "cmd[" .. i .. "]", "must be a string")
 				elseif item == "" then
-					bad("cmd[" .. i .. "]", "must not be empty")
+					trigger_bad(idx, spec_id, "cmd[" .. i .. "]", "must not be empty")
 				else
 					local reason = unsafe_text_reason(item)
 					if reason then
-						bad("cmd[" .. i .. "]", reason)
+						trigger_bad(idx, spec_id, "cmd[" .. i .. "]", reason)
 					end
 				end
 			end
@@ -1241,26 +1241,31 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 	if type(keys_value) == "table" then
 		local key_count = dense_array_len(keys_value)
 		if key_count == nil then
-			bad("keys", "must be a string or dense array of key entries (must not be sparse or map-shaped)")
+			trigger_bad(
+				idx,
+				spec_id,
+				"keys",
+				"must be a string or dense array of key entries (must not be sparse or map-shaped)"
+			)
 		else
 			for i = 1, key_count do
 				local item = keys_value[i]
 				if type(item) == "table" then
 					local lhs = item.lhs or item[1]
 					if type(lhs) ~= "string" or lhs == "" then
-						bad("keys[" .. i .. "]", "must have a non-empty lhs (string)")
+						trigger_bad(idx, spec_id, "keys[" .. i .. "]", "must have a non-empty lhs (string)")
 					else
 						local reason = unsafe_text_reason(lhs)
 						if reason then
-							bad("keys[" .. i .. "].lhs", reason)
+							trigger_bad(idx, spec_id, "keys[" .. i .. "].lhs", reason)
 						end
 					end
 					if item.desc ~= nil and type(item.desc) ~= "string" then
-						bad("keys[" .. i .. "].desc", "must be a string")
+						trigger_bad(idx, spec_id, "keys[" .. i .. "].desc", "must be a string")
 					elseif type(item.desc) == "string" then
 						local reason = unsafe_text_reason(item.desc)
 						if reason then
-							bad("keys[" .. i .. "].desc", reason)
+							trigger_bad(idx, spec_id, "keys[" .. i .. "].desc", reason)
 						end
 					end
 					-- rhs is string|fun|false (plus vim.NIL from JSON null). Anything else would fail later inside
@@ -1271,79 +1276,84 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 					end
 					local is_nil = rhs ~= nil and vim.NIL ~= nil and rhs == vim.NIL
 					if rhs ~= nil and not is_nil and rhs ~= false and type(rhs) ~= "string" and type(rhs) ~= "function" then
-						bad("keys[" .. i .. "].rhs", "must be a string, function, false, or vim.NIL")
+						trigger_bad(idx, spec_id, "keys[" .. i .. "].rhs", "must be a string, function, false, or vim.NIL")
 					elseif type(rhs) == "string" then
 						local reason = unsafe_text_reason(rhs)
 						if reason then
-							bad("keys[" .. i .. "].rhs", reason)
+							trigger_bad(idx, spec_id, "keys[" .. i .. "].rhs", reason)
 						end
 					end
 					for _, field in ipairs(KEY_BOOLEAN_OPTIONS) do
 						local value = item[field]
 						if value ~= nil and type(value) ~= "boolean" then
-							bad("keys[" .. i .. "]." .. field, "must be a boolean")
+							trigger_bad(idx, spec_id, "keys[" .. i .. "]." .. field, "must be a boolean")
 						end
 					end
 					if item.ft ~= nil then
 						if type(item.ft) == "string" then
 							if item.ft == "" then
-								bad("keys[" .. i .. "].ft", "must not be empty")
+								trigger_bad(idx, spec_id, "keys[" .. i .. "].ft", "must not be empty")
 							else
 								local reason = unsafe_text_reason(item.ft)
 								if reason then
-									bad("keys[" .. i .. "].ft", reason)
+									trigger_bad(idx, spec_id, "keys[" .. i .. "].ft", reason)
 								end
 							end
 						elseif type(item.ft) == "table" then
 							local n = dense_array_len(item.ft)
 							if n == nil then
-								bad("keys[" .. i .. "].ft", "must be a string or dense string[] (must not be sparse)")
+								trigger_bad(
+									idx,
+									spec_id,
+									"keys[" .. i .. "].ft",
+									"must be a string or dense string[] (must not be sparse)"
+								)
 							elseif n == 0 then
-								bad("keys[" .. i .. "].ft", "must not be an empty array")
+								trigger_bad(idx, spec_id, "keys[" .. i .. "].ft", "must not be an empty array")
 							else
 								for j = 1, n do
 									local ft = item.ft[j]
 									if type(ft) ~= "string" then
-										bad("keys[" .. i .. "].ft", "must be a string or string[]")
+										trigger_bad(idx, spec_id, "keys[" .. i .. "].ft", "must be a string or string[]")
 									elseif ft == "" then
-										bad("keys[" .. i .. "].ft", "must not contain empty filetypes")
+										trigger_bad(idx, spec_id, "keys[" .. i .. "].ft", "must not contain empty filetypes")
 									else
 										local reason = unsafe_text_reason(ft)
 										if reason then
-											bad("keys[" .. i .. "].ft", reason)
+											trigger_bad(idx, spec_id, "keys[" .. i .. "].ft", reason)
 										end
 									end
 								end
 							end
 						else
-							bad("keys[" .. i .. "].ft", "must be a string or string[]")
+							trigger_bad(idx, spec_id, "keys[" .. i .. "].ft", "must be a string or string[]")
 						end
 					end
 					-- lazy.nvim does not validate mode contents: "" makes a multi-mode mapping and {} yields no handler while the
 					-- plugin stays lazy. Match it instead of rejecting.
 					if item.mode ~= nil and type(item.mode) ~= "string" and not is_string_array(item.mode) then
-						bad("keys[" .. i .. "]", "mode must be a string or string[]")
+						trigger_bad(idx, spec_id, "keys[" .. i .. "]", "mode must be a string or string[]")
 					elseif type(item.mode) == "string" then
 						local reason = unsafe_text_reason(item.mode)
 						if reason then
-							bad("keys[" .. i .. "].mode", reason)
+							trigger_bad(idx, spec_id, "keys[" .. i .. "].mode", reason)
 						end
 					elseif type(item.mode) == "table" then
 						for j = 1, #item.mode do
 							local reason = unsafe_text_reason(item.mode[j])
 							if reason then
-								bad("keys[" .. i .. "].mode", reason)
+								trigger_bad(idx, spec_id, "keys[" .. i .. "].mode", reason)
 							end
 						end
 					end
 				elseif type(item) ~= "string" then
-					bad("keys[" .. i .. "]", "must be a string or an entry table")
+					trigger_bad(idx, spec_id, "keys[" .. i .. "]", "must be a string or an entry table")
 				elseif item == "" then
-					bad("keys[" .. i .. "]", "must not be empty")
+					trigger_bad(idx, spec_id, "keys[" .. i .. "]", "must not be empty")
 				else
 					local reason = unsafe_text_reason(item)
 					if reason then
-						bad("keys[" .. i .. "]", reason)
+						trigger_bad(idx, spec_id, "keys[" .. i .. "]", reason)
 					end
 				end
 			end
@@ -1384,33 +1394,38 @@ end
 ---@param notify fun(id: string, detail: string)
 ---@param warn fun(message: string)
 ---@return vim.VersionRange|nil
+local function spec_at_diag(idx, msg)
+	require("yap.internal.diag").spec_at(idx, msg)
+end
+
+local function spec_err(idx, spec_id, msg)
+	require("yap.internal.diag").spec(idx, spec_id, msg)
+end
+
 local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
-	local function spec_at(msg)
-		require("yap.internal.diag").spec_at(idx, msg)
-	end
 	local src1 = spec[1]
 	local src_alias = spec.src
 	if src1 == nil and src_alias == nil and not spec.dir and not spec.url then
-		spec_at("missing source — use [1], .src, .dir, or .url")
+		spec_at_diag(idx, "missing source — use [1], .src, .dir, or .url")
 	end
 	-- Validate both spellings even when [1] shadows .src; a malformed field is still a configuration error.
 	if src1 ~= nil then
 		if type(src1) ~= "string" or src1 == "" then
-			spec_at("[1] must be a non-empty string")
+			spec_at_diag(idx, "[1] must be a non-empty string")
 		else
 			local reason = unsafe_text_reason(src1)
 			if reason then
-				spec_at("[1] " .. reason)
+				spec_at_diag(idx, "[1] " .. reason)
 			end
 		end
 	end
 	if src_alias ~= nil then
 		if type(src_alias) ~= "string" or src_alias == "" then
-			spec_at("src must be a non-empty string")
+			spec_at_diag(idx, "src must be a non-empty string")
 		else
 			local reason = unsafe_text_reason(src_alias)
 			if reason then
-				spec_at("src " .. reason)
+				spec_at_diag(idx, "src " .. reason)
 			end
 		end
 	end
@@ -1418,36 +1433,31 @@ local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
 	-- Probed by name instead of iterating SOURCE_FIELDS: this runs once per spec and the common case has none of
 	-- them set, so the loop machinery would be paid for on every spec and used on none.
 	if spec.dir ~= nil and (type(spec.dir) ~= "string" or spec.dir == "") then
-		spec_at("dir must be a non-empty string")
+		spec_at_diag(idx, "dir must be a non-empty string")
 	elseif type(spec.dir) == "string" then
 		local reason = unsafe_text_reason(spec.dir)
 		if reason then
-			spec_at("dir " .. reason)
+			spec_at_diag(idx, "dir " .. reason)
 		end
 	end
 	if spec.url ~= nil and (type(spec.url) ~= "string" or spec.url == "") then
-		spec_at("url must be a non-empty string")
+		spec_at_diag(idx, "url must be a non-empty string")
 	elseif type(spec.url) == "string" then
 		local reason = unsafe_text_reason(spec.url)
 		if reason then
-			spec_at("url " .. reason)
+			spec_at_diag(idx, "url " .. reason)
 		end
 	end
 	if spec.name ~= nil and (type(spec.name) ~= "string" or spec.name == "") then
-		spec_at("name must be a non-empty string")
+		spec_at_diag(idx, "name must be a non-empty string")
 	elseif type(spec.name) == "string" then
 		local reason = unsafe_text_reason(spec.name)
 		if reason then
-			spec_at("name " .. reason)
+			spec_at_diag(idx, "name " .. reason)
 		end
 	end
 
 	local spec_id = tostring(src or spec.dir or spec.url)
-
-	-- One short call per check; the diagnostic module is required inline so it is parsed only when a message fires.
-	local function err(msg)
-		require("yap.internal.diag").spec(idx, spec_id, msg)
-	end
 
 	warn_unsupported(spec, idx, spec_id, warned, notify)
 
@@ -1463,7 +1473,7 @@ local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
 
 	if spec.dev ~= nil then
 		if type(spec.dev) ~= "boolean" and type(spec.dev) ~= "string" then
-			err("dev must be a boolean or string")
+			spec_err(idx, spec_id, "dev must be a boolean or string")
 		elseif spec.dev == "" then
 			if spec.silent ~= true then
 				warn(("spec [%d] (%s) has dev='' — ignored"):format(idx, spec_id))
@@ -1471,75 +1481,77 @@ local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
 		elseif type(spec.dev) == "string" then
 			local reason = unsafe_text_reason(spec.dev)
 			if reason then
-				err("dev " .. reason)
+				spec_err(idx, spec_id, "dev " .. reason)
 			end
 		end
 	end
 	if spec.dev_path ~= nil then
 		if type(spec.dev_path) ~= "string" or spec.dev_path == "" then
-			err("dev_path must be a non-empty string")
+			spec_err(idx, spec_id, "dev_path must be a non-empty string")
 		else
 			local reason = unsafe_text_reason(spec.dev_path)
 			if reason then
-				err("dev_path " .. reason)
+				spec_err(idx, spec_id, "dev_path " .. reason)
 			end
 		end
 	end
 
 	if spec.init ~= nil and type(spec.init) ~= "function" then
-		err("init must be a function")
+		spec_err(idx, spec_id, "init must be a function")
 	end
 	if spec.config ~= nil and type(spec.config) ~= "function" and spec.config ~= true then
 		-- The table form is lazy.nvim's removed opts alias, so name the
 		-- replacements instead of giving the generic type error.
 		if type(spec.config) == "table" then
-			err(
+			spec_err(
+				idx,
+				spec_id,
 				'config = { ... } (lazy.nvim\'s deprecated opts alias) is not supported — use main = "..." with opts = {...}, or config = function() ... end'
 			)
 		else
-			err("config must be a function or true")
+			spec_err(idx, spec_id, "config must be a function or true")
 		end
 	end
 	if spec.opts ~= nil and type(spec.opts) ~= "table" and type(spec.opts) ~= "function" then
-		err("opts must be a table or function")
+		spec_err(idx, spec_id, "opts must be a table or function")
 	end
 	if spec.main ~= nil and (type(spec.main) ~= "string" or spec.main == "") then
-		err("main must be a non-empty string")
+		spec_err(idx, spec_id, "main must be a non-empty string")
 	elseif type(spec.main) == "string" then
 		local reason = unsafe_text_reason(spec.main)
 		if reason then
-			err("main " .. reason)
+			spec_err(idx, spec_id, "main " .. reason)
 		end
 	end
 	-- lazy.nvim accepts boolean or function for both cond and enabled; lazy and submodules are boolean-only.
 	if spec.cond ~= nil and type(spec.cond) ~= "function" and type(spec.cond) ~= "boolean" then
-		err("cond must be a function or boolean")
+		spec_err(idx, spec_id, "cond must be a function or boolean")
 	end
 	if spec.enabled ~= nil and type(spec.enabled) ~= "function" and type(spec.enabled) ~= "boolean" then
-		err("enabled must be a function or boolean")
+		spec_err(idx, spec_id, "enabled must be a function or boolean")
 	end
 	if spec.lazy ~= nil and type(spec.lazy) ~= "boolean" then
-		err("lazy must be a boolean")
+		spec_err(idx, spec_id, "lazy must be a boolean")
 	end
 	if spec.submodules ~= nil and type(spec.submodules) ~= "boolean" then
-		err("submodules must be a boolean")
+		spec_err(idx, spec_id, "submodules must be a boolean")
 	end
 	if spec.after ~= nil then
 		if type(spec.after) ~= "table" then
-			err("after must be an array of plugin ids")
+			spec_err(idx, spec_id, "after must be an array of plugin ids")
 		else
 			local n = dense_array_len(spec.after)
 			if n == nil then
-				err("after must be a dense array of plugin ids (must not be sparse or map-shaped)")
+				spec_err(idx, spec_id, "after must be a dense array of plugin ids (must not be sparse or map-shaped)")
 			else
 				for i = 1, n do
 					local dep_id = spec.after[i]
 					if type(dep_id) ~= "string" or dep_id == "" then
-						err("after[" .. i .. "] must be a non-empty plugin id string")
+						spec_err(idx, spec_id, "after[" .. i .. "] must be a non-empty plugin id string")
 					else
 						local reason = unsafe_text_reason(dep_id)
 						if reason then
-							err("after[" .. i .. "] " .. reason)
+							spec_err(idx, spec_id, "after[" .. i .. "] " .. reason)
 						end
 					end
 				end
@@ -1553,14 +1565,14 @@ local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
 			local derr
 			items, derr = dependency_items(dependencies)
 			if not items then
-				err(derr)
+				spec_err(idx, spec_id, derr)
 			end
 		end
 		if items then
 			for i = 1, #items do
 				local dep = items[i]
 				if type(dep) ~= "string" and type(dep) ~= "table" then
-					err("dependencies[" .. i .. "] must be a string or spec table")
+					spec_err(idx, spec_id, "dependencies[" .. i .. "] must be a string or spec table")
 				end
 			end
 		end
@@ -1570,58 +1582,58 @@ local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
 		if type(build) == "table" then
 			local n = dense_array_len(build)
 			if n == nil then
-				err("build must be a dense list of strings/functions (must not be sparse or map-shaped)")
+				spec_err(idx, spec_id, "build must be a dense list of strings/functions (must not be sparse or map-shaped)")
 			else
 				for i = 1, n do
 					local item = build[i]
 					if type(item) ~= "string" and type(item) ~= "function" then
-						err("build[" .. i .. "] must be a string or function")
+						spec_err(idx, spec_id, "build[" .. i .. "] must be a string or function")
 					end
 				end
 			end
 		else
-			err("build must be a string, function, false, or a list of strings/functions")
+			spec_err(idx, spec_id, "build must be a string, function, false, or a list of strings/functions")
 		end
 	end
 	local module = spec.module
 	if module ~= nil and type(module) ~= "string" and type(module) ~= "table" and module ~= false then
-		err("module must be a string, array, or false")
+		spec_err(idx, spec_id, "module must be a string, array, or false")
 	elseif type(module) == "string" then
 		if module == "" then
-			err("module must be a non-empty string")
+			spec_err(idx, spec_id, "module must be a non-empty string")
 		else
 			local reason = unsafe_text_reason(module)
 			if reason then
-				err("module " .. reason)
+				spec_err(idx, spec_id, "module " .. reason)
 			end
 		end
 	elseif type(module) == "table" then
 		local n = dense_array_len(module)
 		if n == nil then
-			err("module must be a dense array of module names (must not be sparse or map-shaped)")
+			spec_err(idx, spec_id, "module must be a dense array of module names (must not be sparse or map-shaped)")
 		elseif n == 0 then
-			err("module must not be an empty array — use false or omit it")
+			spec_err(idx, spec_id, "module must not be an empty array — use false or omit it")
 		else
 			for i = 1, n do
 				local mod = module[i]
 				if type(mod) ~= "string" or mod == "" then
-					err("module[" .. i .. "] must be a non-empty string")
+					spec_err(idx, spec_id, "module[" .. i .. "] must be a non-empty string")
 				else
 					local reason = unsafe_text_reason(mod)
 					if reason then
-						err("module[" .. i .. "] " .. reason)
+						spec_err(idx, spec_id, "module[" .. i .. "] " .. reason)
 					end
 				end
 			end
 		end
 	end
 	if spec.priority ~= nil and type(spec.priority) ~= "number" then
-		err("priority must be a number")
+		spec_err(idx, spec_id, "priority must be a number")
 	end
 	local version = spec.version
 	if version ~= nil and version ~= false then
 		if type(version) ~= "string" then
-			err("version must be a string (semver range) or false")
+			spec_err(idx, spec_id, "version must be a string (semver range) or false")
 		end
 		-- Validate the range for every spec, including `dir`/dev local checkouts: local checkouts never lower or apply
 		-- `version`, but a malformed range is still a configuration error at startup (matching the documented contract
@@ -1629,33 +1641,33 @@ local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
 		require("yap.internal.semver").to_semver_range(version, idx, spec_id)
 	end
 	if spec.branch ~= nil and (type(spec.branch) ~= "string" or spec.branch == "") then
-		err("branch must be a non-empty string")
+		spec_err(idx, spec_id, "branch must be a non-empty string")
 	elseif type(spec.branch) == "string" then
 		local reason = unsafe_text_reason(spec.branch)
 		if reason then
-			err("branch " .. reason)
+			spec_err(idx, spec_id, "branch " .. reason)
 		elseif not valid_ref_name("refs/remotes/origin/" .. spec.branch) then
-			err("branch must be an exact Git branch name without revision expressions")
+			spec_err(idx, spec_id, "branch must be an exact Git branch name without revision expressions")
 		end
 	end
 	if spec.tag ~= nil and (type(spec.tag) ~= "string" or spec.tag == "") then
-		err("tag must be a non-empty string")
+		spec_err(idx, spec_id, "tag must be a non-empty string")
 	elseif type(spec.tag) == "string" then
 		local reason = unsafe_text_reason(spec.tag)
 		if reason then
-			err("tag " .. reason)
+			spec_err(idx, spec_id, "tag " .. reason)
 		elseif not valid_ref_name("refs/tags/" .. spec.tag) then
-			err("tag must be an exact Git tag name without revision expressions")
+			spec_err(idx, spec_id, "tag must be an exact Git tag name without revision expressions")
 		end
 	end
 	if spec.commit ~= nil and (type(spec.commit) ~= "string" or spec.commit == "") then
-		err("commit must be a non-empty string")
+		spec_err(idx, spec_id, "commit must be a non-empty string")
 	elseif type(spec.commit) == "string" then
 		local reason = unsafe_text_reason(spec.commit)
 		if reason then
-			err("commit " .. reason)
+			spec_err(idx, spec_id, "commit " .. reason)
 		elseif not valid_object_id(spec.commit) then
-			err("commit must be an exact hex object id without revision expressions")
+			spec_err(idx, spec_id, "commit must be an exact hex object id without revision expressions")
 		end
 	end
 
