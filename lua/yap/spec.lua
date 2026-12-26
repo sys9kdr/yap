@@ -1429,16 +1429,12 @@ local function compile(specs, opts)
 
 	-- Dependencies of lazy plugins stay `opt` and load on trigger; dependencies of eager (`start`) plugins are
 	-- themselves eager (`start`) unless they opted into lazy loading (`lazy = true` or a trigger route), so Neovim's
-	-- native `packloadall` loads the entire eager tree without `:packadd!` at startup.
-	local is_dep = {}
-	for _, entry in pairs(registry) do
-		for _, dep_id in ipairs(entry.after or {}) do
-			is_dep[dep_id] = true
-		end
-	end
+	-- native `packloadall` loads the entire eager tree without `:packadd!` at startup. Only an inline-only dependency
+	-- defaults to lazy: a separately declared top-level plugin stays eager even when another lazy spec names it in
+	-- `dependencies`/`after` (lazy.nvim's top-level fragment keeps `lazy = false`).
 	local eager_queue = {}
 	for id, entry in pairs(registry) do
-		entry.is_dep = is_dep[id] == true
+		entry.is_dep = entry.inline_dep == true
 		-- lazy.nvim's `lazy` override:
 		--   false -> eager even with triggers / dep status
 		--   true  -> never eager

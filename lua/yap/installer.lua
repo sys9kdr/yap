@@ -830,6 +830,9 @@ function M.status(compiled, opts)
 			plugins[#plugins + 1] = info
 		elseif entry then
 			local installed = exists(entry.dir)
+			if not installed then
+				missing[#missing + 1] = id
+			end
 			plugins[#plugins + 1] = {
 				id = id,
 				src = entry.src,

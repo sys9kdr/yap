@@ -763,6 +763,111 @@ test("startup: init can require an eager local plugin's module", function()
 	)
 end)
 
+test("startup: disabled plugin installs no trigger handlers or maps", function()
+	local dir = new_dir("disabled-routes")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.disabled_routes_loaded = true\n")
+	write(vim.fs.joinpath(dir, "lua/disabledmod.lua"), "return { value = 'bad' }\n")
+	run_child(
+		"disabled-routes",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'disabled-routes', cond = function() return false end,"):format(dir),
+			"  event = 'User DisabledRoute', cmd = 'DisabledRouteCmd', ft = 'disabledrouteft', keys = { '<F7>' }, module = 'disabledmod' } })",
+		}, "\n"),
+		table.concat({
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'DisabledRoute' })",
+			"vim.api.nvim_exec_autocmds('CmdlineEnter', {})",
+			"assert(vim.fn.exists(':DisabledRouteCmd') == 0, 'disabled command stub installed')",
+			"assert(vim.fn.maparg('<F7>', 'n') == '', 'disabled key map installed')",
+			"vim.bo.filetype = 'disabledrouteft'",
+			"assert(not pcall(require, 'disabledmod'), 'disabled module trigger fired')",
+			"assert(vim.g.disabled_routes_loaded == nil, 'disabled plugin loaded')",
+		}, "\n")
+	)
+end)
+
+test("startup: shared after dependency is configured before an eager dependent", function()
+	local dep = new_dir("shared-after-dep")
+	local parent = new_dir("shared-after-parent")
+	write(vim.fs.joinpath(dep, "plugin/plugin.lua"), "vim.g.shared_after_plugin = (vim.g.shared_after_plugin or 0) + 1\n")
+	write(
+		vim.fs.joinpath(parent, "plugin/plugin.lua"),
+		"vim.g.shared_after_parent = (vim.g.shared_after_parent or 0) + 1\n"
+	)
+	run_child(
+		"shared-after-order",
+		table.concat({
+			"vim.cmd('enew | setfiletype sharedafterft')",
+			"yap.setup({",
+			("  { dir = %q, name = 'shared-after-dep', ft = 'sharedafterft', config = function() vim.g.shared_after_order = 'D' end },"):format(
+				dep
+			),
+			("  { dir = %q, name = 'shared-after-parent', after = { 'shared-after-dep' }, config = function() vim.g.shared_after_order = (vim.g.shared_after_order or '') .. 'P' end },"):format(
+				parent
+			),
+			"})",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.shared_after_plugin == 1, 'ft dep plugin count ' .. tostring(vim.g.shared_after_plugin))",
+			"assert(vim.g.shared_after_parent == 1, 'eager parent plugin count ' .. tostring(vim.g.shared_after_parent))",
+			"assert(vim.g.shared_after_order == 'DP', 'config order ' .. tostring(vim.g.shared_after_order))",
+		}, "\n")
+	)
+end)
+
+test("startup: event replay skips pre-existing groups and reaches new ones once", function()
+	local dir = new_dir("event-replay-groups")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.event_replay_loaded = (vim.g.event_replay_loaded or 0) + 1",
+			"local g = vim.api.nvim_create_augroup('YapNewReplayGroup', { clear = true })",
+			"vim.api.nvim_create_autocmd('User', { group = g, pattern = 'YapReplayEvent', callback = function(ev)",
+			"  vim.g.event_replay_new = (vim.g.event_replay_new or 0) + 1",
+			"  vim.g.event_replay_data = ev.data",
+			"end })",
+		}, "\n")
+	)
+	run_child(
+		"event-replay-groups",
+		table.concat({
+			"local eg = vim.api.nvim_create_augroup('YapExistingReplayGroup', { clear = true })",
+			"vim.api.nvim_create_autocmd('User', { group = eg, pattern = 'YapReplayEvent', callback = function()",
+			"  vim.g.event_replay_existing = (vim.g.event_replay_existing or 0) + 1",
+			"end })",
+			("yap.setup({ { dir = %q, name = 'event-replay-groups', event = 'User YapReplayEvent' } })"):format(dir),
+		}, "\n"),
+		table.concat({
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapReplayEvent', data = { x = 7 } })",
+			"assert(vim.g.event_replay_loaded == 1, 'plugin count ' .. tostring(vim.g.event_replay_loaded))",
+			"assert(vim.g.event_replay_existing == 1, 'pre-existing handler count ' .. tostring(vim.g.event_replay_existing))",
+			"assert(vim.g.event_replay_new == 1, 'new handler count ' .. tostring(vim.g.event_replay_new))",
+			"assert(vim.g.event_replay_data and vim.g.event_replay_data.x == 7, 'event data lost')",
+		}, "\n")
+	)
+end)
+
+test("startup: top-level dependency of a lazy plugin loads at startup", function()
+	local parent = new_dir("topdep-parent")
+	local dep = new_dir("topdep-dep")
+	write(vim.fs.joinpath(parent, "plugin/parent.lua"), "vim.g.topdep_parent = true\n")
+	write(vim.fs.joinpath(dep, "plugin/dep.lua"), "vim.g.topdep_dep = true\n")
+	run_child(
+		"topdep-startup",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'topdep-parent', event = 'User Topdep', dependencies = { 'topdep-dep' } },"):format(
+				parent
+			),
+			("  { dir = %q, name = 'topdep-dep' },"):format(dep),
+			"})",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.topdep_parent == nil, 'lazy parent loaded early')",
+			"assert(vim.g.topdep_dep == true, 'top-level dependency did not load at startup')",
+		}, "\n")
+	)
+end)
+
 test("startup: local eager dependencies source before their dependent", function()
 	local dep = new_dir("local-dep")
 	local parent = new_dir("local-parent")
@@ -1687,6 +1792,425 @@ test("update: self-update fast-forwards a clean default-branch clone only", func
 	advance_upstream("four")
 	report = run({ self_dir = clone, self_src = upstream }, { "yap" })
 	assert(report.self.state == "updated", "named self update failed: " .. report.self.state)
+end)
+
+---------------------------------------------------------------------------
+-- Additional regression coverage
+---------------------------------------------------------------------------
+
+test("compile: nested spec lists flatten and malformed triggers are rejected", function()
+	local compiled = yap.compile({
+		"author/one",
+		{ "author/two", cmd = "TwoCmd" },
+		{ { { "author/three", name = "three" } } },
+	})
+	assert(compiled.registry.one and compiled.registry.two and compiled.registry.three, "nested specs did not flatten")
+	assert(compiled.registry.two.eager == false, "cmd trigger must stay lazy")
+	assert(vim.tbl_contains(compiled.routes.cmds.TwoCmd, "two"), "cmd route missing")
+	local ok, err = pcall(yap.compile, { { "author/bad", keys = { { lhs = "" } } } })
+	assert(not ok and tostring(err):find("non%-empty lhs"), tostring(err))
+	local ok2, err2 = pcall(yap.compile, { { "author/badver", version = "^1.0.0 || ^2.0.0" } })
+	assert(not ok2 and tostring(err2):find("semver range"), tostring(err2))
+end)
+
+test("compile: top-level plugin stays eager when named by a lazy dependency", function()
+	local compiled = yap.compile({
+		{ "author/lazy-parent", name = "lazy-parent", event = "User LazyParent", dependencies = { "top-dep" } },
+		{ "author/top-dep", name = "top-dep" },
+	})
+	assert(compiled.registry["lazy-parent"].pack_kind == "opt", "lazy parent must stay opt")
+	assert(compiled.registry["top-dep"].pack_kind == "start", "top-level dependency was demoted to opt")
+end)
+
+test("compile: dependencies merge with explicit after and missing after warns", function()
+	local compiled = yap.compile({
+		{ "author/parent", name = "parent", dependencies = { "dep" }, after = { "other" } },
+		{ "author/dep", name = "dep" },
+		{ "author/other", name = "other" },
+	})
+	local parent = compiled.registry.parent
+	assert(vim.deep_equal(parent.after, { "other", "dep" }), "merged after: " .. vim.inspect(parent.after))
+	assert(vim.deep_equal(parent.dependencies, { "dep" }), "dependencies: " .. vim.inspect(parent.dependencies))
+	local missing = yap.compile({ { "author/p", name = "p", after = { "nope" } } })
+	local msg = table.concat(
+		vim.tbl_map(function(d)
+			return d.message or d.detail or ""
+		end, missing.diagnostics),
+		"\n"
+	)
+	assert(msg:find("after dependency on 'nope'"), "missing after warning: " .. msg)
+end)
+
+test("compile: dev paths, patterns and fallback select local or managed sources", function()
+	local dev_root = new_dir("dev-root")
+	local dev_plugin = vim.fs.joinpath(dev_root, "devplugin")
+	vim.fn.mkdir(dev_plugin, "p")
+	vim.fn.mkdir(vim.fs.joinpath(dev_root, "patterned"), "p")
+	local explicit = new_dir("dev-explicit")
+	local compiled = yap.compile({
+		{ "author/devplugin", dev = true },
+		{ "author/other", dev_path = explicit },
+		{ "author/patterned" },
+		{ "author/missingdev", dev = true },
+	}, {
+		dev = { path = dev_root, patterns = { "author/patterned" }, fallback = true },
+	})
+	local dev = compiled.registry.devplugin
+	assert(dev.local_plugin == true and dev.dir == dev_plugin, "dev root: " .. vim.inspect(dev.dir))
+	assert(dev.pkg == nil, "dev checkout must not be managed")
+	local other = compiled.registry.other
+	assert(other.local_plugin == true and other.dir == explicit, "dev_path: " .. vim.inspect(other.dir))
+	local patterned = compiled.registry.patterned
+	assert(
+		patterned.local_plugin == true and patterned.dir == vim.fs.joinpath(dev_root, "patterned"),
+		"dev pattern: " .. vim.inspect(patterned.dir)
+	)
+	local missing = compiled.registry.missingdev
+	assert(missing.local_plugin == false, "missing dev with fallback must stay managed")
+	assert(missing.src == "https://github.com/author/missingdev", "fallback src: " .. tostring(missing.src))
+end)
+
+test("installer: disabled verdicts skip sync/update and cond receives the plugin", function()
+	local repo = make_repo("disabled-verdict", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-disabled-verdict"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{
+			url = "file://" .. repo,
+			name = "disabled-demo",
+			opts = { x = 3 },
+			enabled = function()
+				return false
+			end,
+		},
+	}, opts)
+	local report = yap.sync()
+	assert(#report.installed == 0 and #report.failed == 0, vim.inspect(report))
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "opt/disabled-demo")) == 0, "disabled plugin was installed")
+
+	local seen
+	yap.setup({
+		{
+			url = "file://" .. repo,
+			name = "disabled-demo",
+			lazy = true,
+			opts = { x = 4 },
+			cond = function(plugin)
+				seen = plugin
+				return false
+			end,
+		},
+	}, opts)
+	report = yap.update(nil, { force = true, self = false })
+	assert(#report.updated == 0 and #report.installed == 0, vim.inspect(report))
+	assert(seen and seen.name == "disabled-demo" and seen.opts.x == 4, "cond plugin view: " .. vim.inspect(seen))
+
+	yap.setup({ { url = "file://" .. repo, name = "disabled-demo", lazy = true } }, opts)
+	assert(yap.sync().installed[1] == "disabled-demo", "enabled plugin was not installed")
+end)
+
+test("installer: version ranges choose matching tags, pin blocks updates and tag wins", function()
+	local repo = make_repo("semver-range", {
+		{ tag = "v1.0.0", value = "one" },
+		{ tag = "v1.1.0", value = "two" },
+		{ tag = "v2.0.0", value = "three" },
+	})
+	local pack_dir = vim.fs.joinpath(new_dir("pack-semver-range"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local dir = vim.fs.joinpath(pack_dir, "start/semver-demo")
+	yap.setup({ { url = "file://" .. repo, name = "semver-demo", version = "^1.0.0", pin = true } }, opts)
+	assert(yap.sync().installed[1] == "semver-demo", "semver install failed")
+	assert(read(vim.fs.joinpath(dir, "lua/demo.lua")):find("two"), "range did not pick v1.1.0")
+
+	write(vim.fs.joinpath(repo, "lua/demo.lua"), "return { v = 'four' }\n")
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "v1.2.0" }, repo)
+	sh({ "git", "tag", "v1.2.0" }, repo)
+
+	yap.setup({ { url = "file://" .. repo, name = "semver-demo", version = "^1.0.0", pin = true } }, opts)
+	local pinned = yap.update(nil, { force = true, self = false })
+	assert(vim.tbl_contains(pinned.unchanged, "semver-demo"), "pin was not reported unchanged: " .. vim.inspect(pinned))
+	assert(read(vim.fs.joinpath(dir, "lua/demo.lua")):find("two"), "pinned plugin moved")
+	local forced = yap.update(nil, { force = true, force_pin = true, self = false })
+	assert(#forced.updated == 1, "force_pin did not update: " .. vim.inspect(forced))
+	assert(read(vim.fs.joinpath(dir, "lua/demo.lua")):find("four"), "range did not pick v1.2.0")
+
+	yap.setup({
+		{ url = "file://" .. repo, name = "semver-demo", tag = "v1.0.0", version = "^1.0.0" },
+	}, opts)
+	local tagged = yap.update(nil, { force = true, self = false })
+	assert(#tagged.updated == 1, "tag override did not update: " .. vim.inspect(tagged))
+	assert(read(vim.fs.joinpath(dir, "lua/demo.lua")):find("one"), "tag did not win over version")
+
+	local ok, err = pcall(yap.update, { "not-declared" }, { force = true, self = false })
+	assert(not ok and tostring(err):find("unknown plugin"), tostring(err))
+end)
+
+test("installer: build list runs shell steps and functions in order in the checkout", function()
+	local repo = make_repo("build-list", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-build-list"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{
+			url = "file://" .. repo,
+			name = "build-list",
+			lazy = true,
+			build = {
+				"echo one > first.txt",
+				function(plugin)
+					vim.g.build_list_plugin = { name = plugin.name, dir = plugin.dir }
+					vim.fn.writefile({ "two" }, plugin.dir .. "/second.txt")
+				end,
+				"cat first.txt second.txt > combined.txt",
+			},
+		},
+	}, opts)
+	local report = yap.sync()
+	assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+	local dir = vim.fs.joinpath(pack_dir, "opt/build-list")
+	assert(read(vim.fs.joinpath(dir, "combined.txt")) == "one\ntwo", "build step order/output mismatch")
+	assert(vim.g.build_list_plugin and vim.g.build_list_plugin.name == "build-list", vim.inspect(vim.g.build_list_plugin))
+end)
+
+test("status: reports managed and local states and counts missing locals", function()
+	local repo = make_repo("status-demo", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-status"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local opts = setup_opts(pack_dir)
+	yap.setup({ { url = "file://" .. repo, name = "status-demo", lazy = true } }, opts)
+	yap.sync()
+	local dir = vim.fs.joinpath(pack_dir, "opt/status-demo")
+
+	local function plugin_state(id)
+		for _, plugin in ipairs(yap.status().plugins) do
+			if plugin.id == id then
+				return plugin
+			end
+		end
+	end
+	assert(plugin_state("status-demo").state == "ok", "fresh status not ok")
+
+	local lock = vim.json.decode(read(lock_path))
+	lock.plugins["status-demo"].rev = string.rep("0", 40)
+	write(lock_path, vim.json.encode(lock))
+	local status = yap.status()
+	assert(plugin_state("status-demo").state == "mismatch", "mismatch state missing")
+	assert(vim.tbl_contains(status.mismatch, "status-demo"), "mismatch list missing id")
+
+	write(lock_path, vim.json.encode({ version = 1, plugins = {} }))
+	status = yap.status()
+	assert(plugin_state("status-demo").state == "unmanaged", "unmanaged state missing")
+	assert(vim.tbl_contains(status.unmanaged, "status-demo"), "unmanaged list missing id")
+
+	vim.fn.delete(vim.fs.joinpath(dir, ".git"), "rf")
+	status = yap.status()
+	assert(plugin_state("status-demo").state == "error", "error state missing")
+	assert(vim.tbl_contains(status.errors, "status-demo"), "errors list missing id")
+
+	vim.fn.delete(dir, "rf")
+	status = yap.status()
+	assert(plugin_state("status-demo").state == "missing", "missing state missing")
+	assert(vim.tbl_contains(status.missing, "status-demo"), "missing list missing id")
+
+	local local_dir = new_dir("status-local")
+	local missing_local = vim.fs.joinpath(TMP, "status-local-missing")
+	yap.setup({
+		{ dir = local_dir, name = "status-local" },
+		{ dir = missing_local, name = "status-local-missing" },
+	}, opts)
+	status = yap.status()
+	assert(plugin_state("status-local").state == "local", "local state missing")
+	assert(plugin_state("status-local-missing").state == "missing", "missing local state missing")
+	assert(vim.tbl_contains(status.missing, "status-local-missing"), "missing local not counted")
+	assert(status.summary.missing == #status.missing, "summary missing mismatch")
+end)
+
+test("startup: opts function feeds config=true with auto-detected main", function()
+	local dir = new_dir("config-true-auto")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.cfg_true_loaded = (vim.g.cfg_true_loaded or 0) + 1\n")
+	write(
+		vim.fs.joinpath(dir, "lua/cfgtrue.lua"),
+		"return { setup = function(opts) vim.g.cfg_true_setup = { x = opts.x, plugin = vim.g.cfg_true_loaded } end }\n"
+	)
+	run_child(
+		"config-true-auto",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'cfg-true.nvim', opts = function(plugin, base) assert(plugin.name == 'cfg-true.nvim', 'opts plugin name'); base.x = 13; return base end },"):format(
+				dir
+			),
+			"})",
+		}, "\n"),
+		table.concat({
+			"local v = vim.g.cfg_true_setup or {}",
+			"assert(v.x == 13, 'opts x ' .. tostring(v.x))",
+			"assert(v.plugin == 1, 'setup ran before plugin files: ' .. tostring(v.plugin))",
+		}, "\n")
+	)
+end)
+
+test("startup: explicit module trigger loads root and submodule", function()
+	local dir = new_dir("explicit-module")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		"vim.g.explicit_module_loaded = (vim.g.explicit_module_loaded or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(dir, "lua/explicitmod/init.lua"), "return { value = 'root' }\n")
+	write(vim.fs.joinpath(dir, "lua/explicitmod/sub.lua"), "return { value = 'sub' }\n")
+	run_child(
+		"explicit-module",
+		("yap.setup({ { dir = %q, name = 'explicit-module', module = 'explicitmod' } })"):format(dir),
+		table.concat({
+			"local sub = require('explicitmod.sub')",
+			"assert(sub.value == 'sub', 'submodule value ' .. tostring(sub.value))",
+			"assert(vim.g.explicit_module_loaded == 1, 'plugin count ' .. tostring(vim.g.explicit_module_loaded))",
+			"local root = require('explicitmod')",
+			"assert(root.value == 'root', 'root value ' .. tostring(root.value))",
+			"assert(vim.g.explicit_module_loaded == 1, 'plugin reloaded')",
+		}, "\n")
+	)
+end)
+
+test("startup: static nop and false key entries do not load the plugin", function()
+	local dir = new_dir("keys-static")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.keys_static_loaded = (vim.g.keys_static_loaded or 0) + 1\n")
+	run_child(
+		"keys-static",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'keys-static', keys = {"):format(dir),
+			"  { '<F7>', '' },",
+			"  { '<F8>', false },",
+			"} } })",
+		}, "\n"),
+		table.concat({
+			"assert(vim.fn.maparg('<F7>', 'n') ~= '', 'static nop mapping missing')",
+			"assert(vim.fn.maparg('<F8>', 'n') == '', 'false key entry installed a map')",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F7>', true, false, true), 'mx', false)",
+			"assert(vim.g.keys_static_loaded == nil, 'static nop loaded the plugin')",
+		}, "\n")
+	)
+end)
+
+test("startup: shared key triggers load all plugins once and mode variants detach", function()
+	local a = new_dir("keys-shared-a")
+	local b = new_dir("keys-shared-b")
+	write(vim.fs.joinpath(a, "plugin/plugin.lua"), "vim.g.keys_shared_a = (vim.g.keys_shared_a or 0) + 1\n")
+	write(vim.fs.joinpath(b, "plugin/plugin.lua"), "vim.g.keys_shared_b = (vim.g.keys_shared_b or 0) + 1\n")
+	run_child(
+		"keys-shared",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'keys-shared-a', keys = { '<F5>', { '<F6>', mode = { 'n', 'v' } } } },"):format(
+				a
+			),
+			("  { dir = %q, name = 'keys-shared-b', keys = { '<F5>' } } })"):format(b),
+		}, "\n"),
+		table.concat({
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F5>', true, false, true), 'mx', false)",
+			"assert(vim.g.keys_shared_a == 1 and vim.g.keys_shared_b == 1, 'shared key did not load both')",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F5>', true, false, true), 'mx', false)",
+			"assert(vim.g.keys_shared_a == 1 and vim.g.keys_shared_b == 1, 'shared key reloaded plugins')",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F6>', true, false, true), 'mx', false)",
+			"assert(vim.g.keys_shared_a == 1, 'mode key reloaded plugin')",
+			"assert(vim.fn.maparg('<F6>', 'n') == '' and vim.fn.maparg('<F6>', 'v') == '', 'mode variants stayed mapped')",
+		}, "\n")
+	)
+end)
+
+test("startup: command stub completion loads and replays args, bang and range", function()
+	local dir = new_dir("cmd-replay")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.cmd_replay_loaded = (vim.g.cmd_replay_loaded or 0) + 1",
+			"vim.api.nvim_create_user_command('YapReplayArgs', function(c)",
+			"  vim.g.cmd_replay_args = { args = c.args, bang = c.bang, range = c.range, line1 = c.line1, line2 = c.line2, mods = c.mods }",
+			"end, { nargs = '*', bang = true, range = true, force = true })",
+			"vim.api.nvim_create_user_command('YapReplayComplete', function() end, {",
+			"  nargs = '*',",
+			"  force = true,",
+			"  complete = function() return { 'alpha', 'beta' } end,",
+			"})",
+		}, "\n")
+	)
+	run_child(
+		"cmd-replay",
+		("yap.setup({ { dir = %q, name = 'cmd-replay', cmd = { 'YapReplayArgs', 'YapReplayComplete' } } })"):format(dir),
+		table.concat({
+			"vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'one', 'two', 'three' })",
+			"vim.api.nvim_exec_autocmds('CmdlineEnter', {})",
+			"assert(vim.fn.exists(':YapReplayArgs') == 2, 'command stub missing')",
+			'vim.cmd([[silent 1,2YapReplayArgs! foo "bar baz"]])',
+			"assert(vim.g.cmd_replay_loaded == 1, 'command did not load plugin')",
+			"local a = vim.g.cmd_replay_args or {}",
+			"assert(a.args == 'foo \"bar baz\"', 'args: ' .. vim.inspect(a.args))",
+			"assert(a.bang == true and a.range == 2 and a.line1 == 1 and a.line2 == 2, 'range/bang: ' .. vim.inspect(a))",
+			"assert(a.mods == 'silent', 'mods: ' .. tostring(a.mods))",
+		}, "\n")
+	)
+	run_child(
+		"cmd-complete",
+		("yap.setup({ { dir = %q, name = 'cmd-complete', cmd = 'YapReplayComplete' } })"):format(dir),
+		table.concat({
+			"vim.api.nvim_exec_autocmds('CmdlineEnter', {})",
+			"local comp = vim.fn.getcompletion('YapReplayComplete al', 'cmdline')",
+			"assert(vim.g.cmd_replay_loaded == 1, 'completion did not load plugin')",
+			"assert(vim.tbl_contains(comp, 'alpha'), 'completion missing alpha: ' .. vim.inspect(comp))",
+		}, "\n")
+	)
+end)
+
+test("startup: reload replaces triggers and keeps loaded plugins loaded", function()
+	local dir = new_dir("reload-triggers")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.reload_trigger_loaded = (vim.g.reload_trigger_loaded or 0) + 1",
+			"vim.api.nvim_create_user_command('YapReloadNew', function() vim.g.reload_trigger_ran = true end, { force = true })",
+		}, "\n")
+	)
+	run_child(
+		"reload-triggers",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'reload-triggers', cmd = 'YapReloadOld', keys = { '<F5>' } } })"):format(dir),
+			("yap.reload({ { dir = %q, name = 'reload-triggers', cmd = 'YapReloadNew', keys = { '<F6>' } } })"):format(dir),
+		}, "\n"),
+		table.concat({
+			"assert(vim.fn.maparg('<F5>', 'n') == '', 'old key trigger survived reload')",
+			"assert(vim.fn.maparg('<F6>', 'n') ~= '', 'new key trigger missing after reload')",
+			"assert(not pcall(vim.cmd, 'YapReloadOld'), 'old command route survived reload')",
+			"assert(vim.g.reload_trigger_loaded == nil, 'old command loaded plugin')",
+			"vim.cmd('YapReloadNew')",
+			"assert(vim.g.reload_trigger_loaded == 1, 'new command did not load plugin')",
+			"assert(vim.g.reload_trigger_ran == true, 'new command did not run')",
+		}, "\n")
+	)
+end)
+
+test("startup: init and config failures warn but do not abort other plugins", function()
+	local bad = new_dir("failing-hooks")
+	local good = new_dir("good-hooks")
+	write(vim.fs.joinpath(bad, "plugin/plugin.lua"), "vim.g.failing_hooks_plugin = true\n")
+	write(vim.fs.joinpath(good, "plugin/plugin.lua"), "vim.g.good_hooks_plugin = true\n")
+	run_child(
+		"failing-hooks",
+		table.concat({
+			"vim.g.failing_hook_notes = ''",
+			"vim.notify = function(msg) vim.g.failing_hook_notes = vim.g.failing_hook_notes .. tostring(msg) .. '\\n' end",
+			"yap.setup({",
+			("  { dir = %q, name = 'failing-hooks', init = function() error('init boom') end, config = function() error('config boom') end },"):format(
+				bad
+			),
+			("  { dir = %q, name = 'good-hooks', config = function() vim.g.good_hooks_config = true end },"):format(good),
+			"})",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.failing_hooks_plugin == true, 'plugin files did not load after init failure')",
+			"assert(vim.g.good_hooks_plugin == true and vim.g.good_hooks_config == true, 'other plugin aborted')",
+			"local notes = vim.g.failing_hook_notes or ''",
+			"assert(notes:find('init failed for failing%-hooks'), 'init warning missing: ' .. notes)",
+			"assert(notes:find('config failed for failing%-hooks'), 'config warning missing: ' .. notes)",
+		}, "\n")
+	)
 end)
 
 ---------------------------------------------------------------------------
