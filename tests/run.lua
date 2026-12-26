@@ -1140,6 +1140,39 @@ test("startup: lazy ft trigger sources the installed plugin's own ftdetect", fun
 	)
 end)
 
+test("startup: key triggers detach when another path loads the plugin", function()
+	local dir = new_dir("keys-detach")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.key_detach_plugin = (vim.g.key_detach_plugin or 0) + 1",
+			"vim.api.nvim_create_user_command('YapKeyDetach', function() vim.g.key_detach_cmd = true end, { force = true })",
+		}, "\n")
+	)
+	run_child(
+		"keys-detach",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'keys-detach', cmd = 'YapKeyDetach', keys = {"):format(dir),
+			"  '<F7>',",
+			"  { '<F8>', rhs = function() vim.g.key_detach_rhs = (vim.g.key_detach_rhs or 0) + 1 end, desc = 'detach rhs' },",
+			"} } })",
+		}, "\n"),
+		table.concat({
+			"assert(vim.fn.maparg('<F7>', 'n') ~= '', 'trigger missing before load')",
+			"assert(vim.fn.maparg('<F8>', 'n') ~= '', 'rhs trigger missing before load')",
+			"vim.cmd('YapKeyDetach')",
+			"assert(vim.g.key_detach_plugin == 1, 'plugin not loaded')",
+			"assert(vim.fn.maparg('<F7>', 'n') == '', 'no-rhs key trigger remained installed')",
+			"assert(vim.fn.maparg('<F8>', 'n') ~= '', 'declared rhs mapping disappeared')",
+			"local map = vim.fn.maparg('<F8>', 'n', false, true)",
+			"assert(map.desc == 'detach rhs', 'rhs desc ' .. tostring(map.desc))",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F8>', true, false, true), 'mx', false)",
+			"assert(vim.g.key_detach_rhs == 1, 'rhs count ' .. tostring(vim.g.key_detach_rhs))",
+			"assert(vim.g.key_detach_plugin == 1, 'rhs press reloaded plugin')",
+		}, "\n")
+	)
+end)
+
 local function run_child_args(label, extra_args, pre, body)
 	local init = vim.fs.joinpath(TMP, label .. "-init.lua")
 	write(

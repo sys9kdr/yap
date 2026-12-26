@@ -279,8 +279,10 @@ end
 
 -- Keymaps have no group to clear. Only maps still carrying the trigger desc go: a plugin map that took over the lhs,
 -- or a user map sharing it, must survive a rebuild.
----@param installed { mode: string, lhs: string, desc: string, buf?: integer }[]
+---@param installed { mode: string, lhs: string, desc: string?, buf?: integer }[]
+---@return integer removed
 function M.clear(installed)
+	local removed = 0
 	for _, k in ipairs(installed) do
 		-- get_keymap reports the notation form (`<C-H>`, `<lt>`) for special keys, so compare termcoded bytes, not
 		-- spellings; otherwise a trigger on `<C-h>` survives a rebuild and keeps loading the old plan's plugin.
@@ -296,10 +298,12 @@ function M.clear(installed)
 		for _, km in ipairs(maps) do
 			if vim.api.nvim_replace_termcodes(km.lhs, true, true, true) == want and km.desc == k.desc then
 				del_map(k.mode, k.lhs, k.buf)
+				removed = removed + 1
 				break
 			end
 		end
 	end
+	return removed
 end
 
 return M

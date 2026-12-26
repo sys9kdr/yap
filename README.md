@@ -253,7 +253,9 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
   native sourcing entirely; the VimEnter finalizer still runs `config` once, without those
   files ever being sourced.
 - Lazy triggers activate dependencies first, then `:packadd` the plugin, then handle that
-  plugin's `after/plugin` scripts.
+  plugin's `after/plugin` scripts. Once a plugin loads (by any path), its key triggers are
+  removed so they cannot shadow mappings the plugin defines; a declared `rhs` becomes a regular
+  mapping with the spec's `desc`/`silent` options.
 - For a lazy `ft` trigger, yap pre-sources the plugin's `ftdetect/` files during `setup()`
   so filetypes the plugin itself defines can fire the trigger (lazy.nvim does the same).
   Activation sources those files again (`:packadd` for managed packages, yap's local load for
