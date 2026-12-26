@@ -100,13 +100,15 @@ end
 
 local function with_env(vars, fn)
 	local saved = {}
+	local keys = {}
 	for k, v in pairs(vars) do
+		keys[#keys + 1] = k
 		saved[k] = vim.env[k]
 		vim.env[k] = v
 	end
 	local ok, err = pcall(fn)
-	for k, v in pairs(saved) do
-		vim.env[k] = v
+	for _, k in ipairs(keys) do
+		vim.env[k] = saved[k]
 	end
 	if not ok then
 		error(err, 0)
