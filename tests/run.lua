@@ -3438,6 +3438,378 @@ test("startup: successful reload clears old command stubs and installs new ones"
 	)
 end)
 
+test("startup: failed plan rolls back command stubs replaced during init", function()
+	local old_dir = new_dir("rollback-stub-old")
+	write(
+		vim.fs.joinpath(old_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.rollback_stub_old_loaded = (vim.g.rollback_stub_old_loaded or 0) + 1",
+			"vim.api.nvim_create_user_command('YapRollbackStubOld', function() vim.g.rollback_stub_old_cmd = true end, { force = true })",
+		}, "\n")
+	)
+	local new_dir_path = new_dir("rollback-stub-new")
+	write(
+		vim.fs.joinpath(new_dir_path, "plugin/plugin.lua"),
+		"vim.g.rollback_stub_new_loaded = (vim.g.rollback_stub_new_loaded or 0) + 1\n"
+	)
+	local bad_dir = new_dir("rollback-stub-bad")
+	write(vim.fs.joinpath(bad_dir, "plugin/plugin.lua"), "error('stub reload boom')\n")
+	run_child(
+		"rollback-stub-reload",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'rollback-stub-old', cmd = 'YapRollbackStubOld' } })"):format(old_dir),
+			"vim.api.nvim_exec_autocmds('CmdlineEnter', {})",
+			"assert(vim.fn.exists(':YapRollbackStubOld') == 2, 'old stub missing before reload')",
+		}, "\n"),
+		table.concat({
+			"vim.bo.filetype = 'lua'",
+			"local ok, err = pcall(yap.setup, {",
+			("  { dir = %q, name = 'rollback-stub-new', cmd = { 'YapRollbackStubOld', 'YapRollbackStubNew' }, init = function() vim.api.nvim_exec_autocmds('CmdlineEnter', {}) end },"):format(
+				new_dir_path
+			),
+			("  { dir = %q, name = 'rollback-stub-bad', ft = 'lua' },"):format(bad_dir),
+			"})",
+			"assert(not ok and tostring(err):find('stub reload boom', 1, true), tostring(err))",
+			"assert(vim.fn.exists(':YapRollbackStubOld') == 2, 'old stub lost after failed reload')",
+			"assert(vim.fn.exists(':YapRollbackStubNew') == 0, 'new stub leaked after failed reload')",
+			"vim.cmd('YapRollbackStubOld')",
+			"assert(vim.g.rollback_stub_old_loaded == 1, 'old stub callback lost: ' .. tostring(vim.g.rollback_stub_old_loaded))",
+			"assert(vim.g.rollback_stub_old_cmd == true, 'old command did not replay after rollback')",
+			"assert(vim.g.rollback_stub_new_loaded == nil, 'new stub callback leaked: ' .. tostring(vim.g.rollback_stub_new_loaded))",
+		}, "\n")
+	)
+
+	local init_new = new_dir("rollback-stub-init-new")
+	local bad_ft = new_dir("rollback-stub-init-bad")
+	write(vim.fs.joinpath(bad_ft, "ftdetect/bad.lua"), "error('stub init boom')\n")
+	run_child(
+		"rollback-stub-initial",
+		"",
+		table.concat({
+			"vim.bo.filetype = 'lua'",
+			"local ok, err = pcall(yap.setup, {",
+			("  { dir = %q, name = 'rollback-stub-init-new', cmd = 'YapRollbackStubInitNew', init = function() vim.api.nvim_exec_autocmds('CmdlineEnter', {}) end },"):format(
+				init_new
+			),
+			("  { dir = %q, name = 'rollback-stub-init-bad', ft = 'lua' },"):format(bad_ft),
+			"})",
+			"assert(not ok and tostring(err):find('stub init boom', 1, true), tostring(err))",
+			"assert(vim.fn.exists(':YapRollbackStubInitNew') == 0, 'failed initial setup leaked new stub')",
+			"assert(yap.get_compiled() == nil, 'failed initial setup installed plan')",
+		}, "\n")
+	)
+end)
+
+test("startup: failed setup rollback preserves user runtimepath and packpath edits", function()
+	local initial_pack = vim.fs.joinpath(new_dir("pack-opt-initial"), "pack", "yap")
+	local user_rtp = new_dir("opt-user-rtp-initial")
+	local user_pack = new_dir("opt-user-pack-initial")
+	local hook_dir = new_dir("opt-init-hook")
+	local bad_ft = new_dir("opt-bad-ft")
+	write(vim.fs.joinpath(bad_ft, "ftdetect/bad.lua"), "error('option rollback boom')\n")
+	run_child(
+		"rollback-option-initial",
+		table.concat({
+			"local old_rtp = vim.o.runtimepath",
+			"local old_pack = vim.o.packpath",
+			("local user_rtp = %q"):format(user_rtp),
+			("local user_pack = %q"):format(user_pack),
+			"local ok, err = pcall(yap.setup, {",
+			("  { dir = %q, name = 'opt-init-hook', init = function() vim.o.runtimepath = user_rtp .. ',' .. vim.o.runtimepath; vim.o.packpath = user_pack .. ',' .. vim.o.packpath end, ft = 'lua' },"):format(
+				hook_dir
+			),
+			("  { dir = %q, name = 'opt-bad-ft', ft = 'lua' },"):format(bad_ft),
+			("}, { pack_dir = %q })"):format(initial_pack),
+			"assert(not ok and tostring(err):find('option rollback boom', 1, true), tostring(err))",
+			"assert(vim.o.runtimepath == user_rtp .. ',' .. old_rtp, 'rtp rollback erased user edit: ' .. vim.o.runtimepath)",
+			"assert(vim.o.packpath == user_pack .. ',' .. old_pack, 'packpath rollback erased user edit: ' .. vim.o.packpath)",
+			"assert(yap.get_compiled() == nil, 'failed initial setup installed plan')",
+		}, "\n"),
+		"assert(yap.get_compiled() == nil, 'failed initial setup installed plan after startup')"
+	)
+
+	local old_dir = new_dir("opt-old")
+	write(vim.fs.joinpath(old_dir, "plugin/plugin.lua"), "vim.g.opt_old_plugin = (vim.g.opt_old_plugin or 0) + 1\n")
+	local old_pack = vim.fs.joinpath(new_dir("pack-opt-old"), "pack", "yap")
+	local new_pack = vim.fs.joinpath(new_dir("pack-opt-new"), "pack", "yap")
+	local user_rtp_reload = new_dir("opt-user-rtp-reload")
+	local user_pack_reload = new_dir("opt-user-pack-reload")
+	local hook_reload = new_dir("opt-hook-reload")
+	local new_bad = new_dir("opt-reload-bad")
+	write(vim.fs.joinpath(new_bad, "plugin/plugin.lua"), "error('option reload boom')\n")
+	run_child(
+		"rollback-option-reload",
+		("yap.setup({ { dir = %q, name = 'opt-old' } }, { pack_dir = %q })"):format(old_dir, old_pack),
+		table.concat({
+			"local old_rtp = vim.o.runtimepath",
+			"local old_pack = vim.o.packpath",
+			("assert(old_rtp:find(%q, 1, true), 'old plugin dir missing from rtp: ' .. old_rtp)"):format(old_dir),
+			("local user_rtp = %q"):format(user_rtp_reload),
+			("local user_pack = %q"):format(user_pack_reload),
+			"vim.bo.filetype = 'lua'",
+			"local ok, err = pcall(yap.setup, {",
+			("  { dir = %q, name = 'opt-hook-reload', init = function() vim.o.runtimepath = user_rtp .. ',' .. vim.o.runtimepath; vim.o.packpath = user_pack .. ',' .. vim.o.packpath end },"):format(
+				hook_reload
+			),
+			("  { dir = %q, name = 'opt-new-bad', ft = 'lua' },"):format(new_bad),
+			("}, { pack_dir = %q })"):format(new_pack),
+			"assert(not ok and tostring(err):find('option reload boom', 1, true), tostring(err))",
+			"assert(vim.o.runtimepath == user_rtp .. ',' .. old_rtp, 'reload rtp rollback wrong: ' .. vim.o.runtimepath)",
+			"assert(vim.o.packpath == user_pack .. ',' .. old_pack, 'reload packpath rollback wrong: ' .. vim.o.packpath)",
+			("assert(not vim.o.runtimepath:find(%q, 1, true), 'new bad dir leaked on rtp')"):format(new_bad),
+		}, "\n")
+	)
+end)
+
+test("startup: failed reload preserves loaded plugins and failed/missing loader state", function()
+	local loaded_dir = new_dir("rollback-loader-loaded")
+	write(
+		vim.fs.joinpath(loaded_dir, "plugin/plugin.lua"),
+		"vim.g.rollback_loaded_plugin = (vim.g.rollback_loaded_plugin or 0) + 1\n"
+	)
+	local failed_dir = new_dir("rollback-loader-failed")
+	write(
+		vim.fs.joinpath(failed_dir, "plugin/plugin.lua"),
+		"vim.g.rollback_failed_attempts = (vim.g.rollback_failed_attempts or 0) + 1\n"
+	)
+	local missing_dir = vim.fs.joinpath(new_dir("rollback-loader-missing"), "gone")
+	local bad_ft = new_dir("rollback-loader-bad")
+	write(vim.fs.joinpath(bad_ft, "plugin/plugin.lua"), "error('loader reload boom')\n")
+	local old_pack = vim.fs.joinpath(new_dir("pack-loader-old"), "pack", "yap")
+	local new_pack = vim.fs.joinpath(new_dir("pack-loader-new"), "pack", "yap")
+	run_child(
+		"rollback-loader",
+		table.concat({
+			"vim.notify = function() end",
+			"yap.setup({",
+			("  { dir = %q, name = 'rollback-loaded', config = function() vim.g.rollback_loaded_config = (vim.g.rollback_loaded_config or 0) + 1 end },"):format(
+				loaded_dir
+			),
+			("  { dir = %q, name = 'rollback-failed', event = 'User YapRollbackFailed', module = 'missing_rollback_module' },"):format(
+				failed_dir
+			),
+			("  { dir = %q, name = 'rollback-missing', event = 'User YapRollbackMissing' },"):format(missing_dir),
+			("}, { pack_dir = %q })"):format(old_pack),
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.rollback_loaded_plugin == 1, 'old loaded plugin count: ' .. tostring(vim.g.rollback_loaded_plugin))",
+			"assert(vim.g.rollback_loaded_config == 1, 'old loaded config count: ' .. tostring(vim.g.rollback_loaded_config))",
+			"pcall(vim.api.nvim_exec_autocmds, 'User', { pattern = 'YapRollbackFailed' })",
+			"pcall(vim.api.nvim_exec_autocmds, 'User', { pattern = 'YapRollbackMissing' })",
+			"local loader = require('yap.plan').shared_loader()",
+			"assert(loader.by_id['rollback-failed'].failed == true, 'failed fixture missing')",
+			"assert(loader.by_id['rollback-missing'].failed == true, 'missing fixture missing')",
+			"assert(vim.g.rollback_failed_attempts == 1, 'failed fixture attempt count: ' .. tostring(vim.g.rollback_failed_attempts))",
+			"vim.bo.filetype = 'lua'",
+			"local ok, err = pcall(yap.setup, {",
+			("  { dir = %q, name = 'rollback-loaded', config = function() vim.g.rollback_loaded_config = (vim.g.rollback_loaded_config or 0) + 1 end },"):format(
+				loaded_dir
+			),
+			("  { dir = %q, name = 'rollback-failed', event = 'User YapRollbackFailed', module = 'missing_rollback_module' },"):format(
+				failed_dir
+			),
+			("  { dir = %q, name = 'rollback-missing', event = 'User YapRollbackMissing' },"):format(missing_dir),
+			("  { dir = %q, name = 'rollback-bad', ft = 'lua' },"):format(bad_ft),
+			("}, { pack_dir = %q })"):format(new_pack),
+			"assert(not ok and tostring(err):find('loader reload boom', 1, true), tostring(err))",
+			"assert(vim.g.rollback_loaded_plugin == 1, 'failed reload re-sourced loaded plugin: ' .. tostring(vim.g.rollback_loaded_plugin))",
+			"assert(vim.g.rollback_loaded_config == 1, 'failed reload reconfigured loaded plugin: ' .. tostring(vim.g.rollback_loaded_config))",
+			"assert(vim.g.rollback_failed_attempts == 1, 'failed reload retried failed plugin: ' .. tostring(vim.g.rollback_failed_attempts))",
+			"local after = require('yap.plan').shared_loader()",
+			"assert(after.by_id['rollback-failed'].failed == true and after.by_id['rollback-failed'].processed == true, 'failed recovery state lost')",
+			"assert(after.by_id['rollback-missing'].failed == true and after.by_id['rollback-missing'].processed == true, 'missing recovery state lost')",
+		}, "\n")
+	)
+end)
+
+test("startup: failed reload restores pending startup load records and runtimepath", function()
+	local old_dir = new_dir("rollback-pending-old")
+	write(
+		vim.fs.joinpath(old_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.rollback_pending_plugin = (vim.g.rollback_pending_plugin or 0) + 1",
+			"local group = vim.api.nvim_create_augroup('YapRollbackPendingFT', { clear = true })",
+			"vim.api.nvim_create_autocmd('FileType', { group = group, pattern = 'lua', callback = function()",
+			"  vim.g.rollback_pending_ft_replay = (vim.g.rollback_pending_ft_replay or 0) + 1",
+			"end })",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(old_dir, "after/plugin/plugin.lua"),
+		"vim.g.rollback_pending_after = (vim.g.rollback_pending_after or 0) + 1\n"
+	)
+	local bad_ft = new_dir("rollback-pending-bad")
+	write(vim.fs.joinpath(bad_ft, "ftdetect/bad.lua"), "error('pending rollback boom')\n")
+	local old_pack = vim.fs.joinpath(new_dir("pack-pending-old"), "pack", "yap")
+	local new_pack = vim.fs.joinpath(new_dir("pack-pending-new"), "pack", "yap")
+	run_child(
+		"rollback-pending",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'rollback-pending', ft = 'lua', config = function() vim.g.rollback_pending_config = (vim.g.rollback_pending_config or 0) + 1 end },"):format(
+				old_dir
+			),
+			("}, { pack_dir = %q })"):format(old_pack),
+			"vim.bo.filetype = 'lua'",
+			"local before = require('yap.plan').shared_loader()",
+			"assert(before.by_id['rollback-pending'] and before.by_id['rollback-pending'].pending, 'fixture pending record missing')",
+			"assert(not before.by_id['rollback-pending'].pending.hooks_ran, 'fixture pending hooks already ran')",
+			("assert(vim.o.runtimepath:find(%q, 1, true), 'fixture old rtp missing')"):format(old_dir),
+			"local ok, err = pcall(yap.setup, {",
+			("  { dir = %q, name = 'rollback-pending-bad', ft = 'lua' },"):format(bad_ft),
+			("}, { pack_dir = %q })"):format(new_pack),
+			"assert(not ok and tostring(err):find('pending rollback boom', 1, true), tostring(err))",
+			"local after = require('yap.plan').shared_loader()",
+			"assert(after.by_id['rollback-pending'] and after.by_id['rollback-pending'].pending, 'failed reload lost pending record')",
+			"assert(not after.by_id['rollback-pending'].pending.hooks_ran, 'failed reload ran pending hooks')",
+			"local in_order = false",
+			"for _, id in ipairs(after.pending_order) do if id == 'rollback-pending' then in_order = true end end",
+			"assert(in_order, 'failed reload lost pending_order entry')",
+			("assert(vim.o.runtimepath:find(%q, 1, true), 'failed reload removed old pending rtp')"):format(old_dir),
+			"assert(yap.get_compiled() ~= nil, 'failed reload lost compiled plan')",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.rollback_pending_plugin == 1, 'pending plugin count: ' .. tostring(vim.g.rollback_pending_plugin))",
+			"assert(vim.g.rollback_pending_after == 1, 'pending after count: ' .. tostring(vim.g.rollback_pending_after))",
+			"assert(vim.g.rollback_pending_config == 1, 'pending config count: ' .. tostring(vim.g.rollback_pending_config))",
+			"assert(vim.g.rollback_pending_ft_replay == 1, 'pending replay lost: ' .. tostring(vim.g.rollback_pending_ft_replay))",
+		}, "\n")
+	)
+end)
+
+test("startup: failed reload restores module triggers, submodule searcher and auto-module loader", function()
+	local old_mod = new_dir("rollback-mod-old")
+	write(
+		vim.fs.joinpath(old_mod, "plugin/plugin.lua"),
+		"vim.g.rollback_oldmod_plugin = (vim.g.rollback_oldmod_plugin or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(old_mod, "lua/rollbackoldmod/init.lua"), "return { value = 'old-root' }\n")
+	write(vim.fs.joinpath(old_mod, "lua/rollbackoldmod/sub.lua"), "return { value = 'old-sub' }\n")
+	local old_pre = new_dir("rollback-mod-old-pre")
+	write(
+		vim.fs.joinpath(old_pre, "plugin/plugin.lua"),
+		"vim.g.rollback_oldpre_plugin = (vim.g.rollback_oldpre_plugin or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(old_pre, "lua/rollbackoldpre.lua"), "return { value = 'old-pre' }\n")
+	local old_auto = new_dir("rollback-auto-old")
+	write(
+		vim.fs.joinpath(old_auto, "plugin/plugin.lua"),
+		"vim.g.rollback_oldauto_plugin = (vim.g.rollback_oldauto_plugin or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(old_auto, "lua/rollbackoldauto.lua"), "return { value = 'old-auto' }\n")
+	local new_shared = new_dir("rollback-mod-new-shared")
+	write(
+		vim.fs.joinpath(new_shared, "plugin/plugin.lua"),
+		"vim.g.rollback_newshared_plugin = (vim.g.rollback_newshared_plugin or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(new_shared, "lua/rollbackoldpre.lua"), "return { value = 'new-pre' }\n")
+	local new_only = new_dir("rollback-mod-new-only")
+	write(
+		vim.fs.joinpath(new_only, "plugin/plugin.lua"),
+		"vim.g.rollback_newonly_plugin = (vim.g.rollback_newonly_plugin or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(new_only, "lua/rollbacknewonlymod.lua"), "return { value = 'new-only' }\n")
+	local new_auto = new_dir("rollback-auto-new")
+	write(
+		vim.fs.joinpath(new_auto, "plugin/plugin.lua"),
+		"vim.g.rollback_newauto_plugin = (vim.g.rollback_newauto_plugin or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(new_auto, "lua/rollbacknewauto.lua"), "return { value = 'new-auto' }\n")
+	local bad_ft = new_dir("rollback-mod-bad")
+	write(vim.fs.joinpath(bad_ft, "plugin/plugin.lua"), "error('module reload boom')\n")
+	local old_pack = vim.fs.joinpath(new_dir("pack-mod-old"), "pack", "yap")
+	local new_pack = vim.fs.joinpath(new_dir("pack-mod-new"), "pack", "yap")
+	run_child(
+		"rollback-modules-reload",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'rollback-oldmod', module = 'rollbackoldmod' },"):format(old_mod),
+			("  { dir = %q, name = 'rollback-oldpre', module = 'rollbackoldpre' },"):format(old_pre),
+			("  { dir = %q, name = 'rollback-oldauto', lazy = true },"):format(old_auto),
+			("}, { pack_dir = %q })"):format(old_pack),
+		}, "\n"),
+		table.concat({
+			"local loader_count = #package.loaders",
+			"vim.bo.filetype = 'lua'",
+			"local ok, err = pcall(yap.setup, {",
+			("  { dir = %q, name = 'rollback-newshared', module = 'rollbackoldpre' },"):format(new_shared),
+			("  { dir = %q, name = 'rollback-newonly', module = 'rollbacknewonlymod' },"):format(new_only),
+			("  { dir = %q, name = 'rollback-newauto', lazy = true },"):format(new_auto),
+			("  { dir = %q, name = 'rollback-mod-bad', ft = 'lua' },"):format(bad_ft),
+			("}, { pack_dir = %q })"):format(new_pack),
+			"assert(not ok and tostring(err):find('module reload boom', 1, true), tostring(err))",
+			"assert(#package.loaders == loader_count, 'searcher count changed: ' .. #package.loaders .. ' vs ' .. loader_count)",
+			"assert(package.preload.rollbackoldmod ~= nil, 'old preload lost after failed reload')",
+			"assert(package.preload.rollbackoldpre ~= nil, 'old same-name preload lost after failed reload')",
+			"assert(package.preload.rollbacknewonlymod == nil, 'new preload leaked after failed reload')",
+			"local pre = require('rollbackoldpre')",
+			"assert(pre.value == 'old-pre', 'old preload callback wrong: ' .. tostring(pre.value))",
+			"assert(vim.g.rollback_oldpre_plugin == 1, 'old preload plugin count: ' .. tostring(vim.g.rollback_oldpre_plugin))",
+			"assert(vim.g.rollback_newshared_plugin == nil, 'new shared preload plugin leaked')",
+			"local sub = require('rollbackoldmod.sub')",
+			"assert(sub.value == 'old-sub', 'submodule trigger wrong: ' .. tostring(sub.value))",
+			"assert(vim.g.rollback_oldmod_plugin == 1, 'old module plugin count: ' .. tostring(vim.g.rollback_oldmod_plugin))",
+			"assert(vim.g.rollback_newshared_plugin == nil, 'new shared preload plugin leaked')",
+			"local auto = require('rollbackoldauto')",
+			"assert(auto.value == 'old-auto', 'old auto module wrong: ' .. tostring(auto.value))",
+			"assert(vim.g.rollback_oldauto_plugin == 1, 'old auto plugin count: ' .. tostring(vim.g.rollback_oldauto_plugin))",
+			"assert(not pcall(require, 'rollbacknewonlymod'), 'new only module still loadable')",
+			"assert(vim.g.rollback_newonly_plugin == nil, 'new only plugin leaked')",
+			"assert(not pcall(require, 'rollbacknewauto'), 'new auto module still loadable')",
+			"assert(vim.g.rollback_newauto_plugin == nil, 'new auto plugin leaked')",
+		}, "\n")
+	)
+end)
+
+test("startup: failed initial setup restores module preloads, searcher and auto-module loader", function()
+	local new_shared = new_dir("rollback-init-shared")
+	write(
+		vim.fs.joinpath(new_shared, "plugin/plugin.lua"),
+		"vim.g.rollback_init_shared_plugin = (vim.g.rollback_init_shared_plugin or 0) + 1\n"
+	)
+	local new_only = new_dir("rollback-init-only")
+	write(
+		vim.fs.joinpath(new_only, "plugin/plugin.lua"),
+		"vim.g.rollback_init_only_plugin = (vim.g.rollback_init_only_plugin or 0) + 1\n"
+	)
+	local new_auto = new_dir("rollback-init-auto")
+	write(
+		vim.fs.joinpath(new_auto, "plugin/plugin.lua"),
+		"vim.g.rollback_init_auto_plugin = (vim.g.rollback_init_auto_plugin or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(new_auto, "lua/rollbackinitauto.lua"), "return { value = 'auto' }\n")
+	local bad_ft = new_dir("rollback-init-bad")
+	write(vim.fs.joinpath(bad_ft, "plugin/plugin.lua"), "error('module init boom')\n")
+	local pack = vim.fs.joinpath(new_dir("pack-mod-init"), "pack", "yap")
+	run_child(
+		"rollback-modules-initial",
+		"",
+		table.concat({
+			"package.preload.rollbackshared = function() return { user = 'keep' } end",
+			"local loader_count = #package.loaders",
+			"vim.bo.filetype = 'lua'",
+			"local ok, err = pcall(yap.setup, {",
+			("  { dir = %q, name = 'rollback-init-shared', module = 'rollbackshared' },"):format(new_shared),
+			("  { dir = %q, name = 'rollback-init-only', module = 'rollbackinitonly' },"):format(new_only),
+			("  { dir = %q, name = 'rollback-init-auto', lazy = true },"):format(new_auto),
+			("  { dir = %q, name = 'rollback-init-bad', ft = 'lua' },"):format(bad_ft),
+			("}, { pack_dir = %q })"):format(pack),
+			"assert(not ok and tostring(err):find('module init boom', 1, true), tostring(err))",
+			"assert(#package.loaders == loader_count, 'initial rollback leaked searcher')",
+			"assert(package.preload.rollbackshared ~= nil, 'user preload lost')",
+			"assert(package.preload.rollbackinitonly == nil, 'new preload leaked')",
+			"local shared = require('rollbackshared')",
+			"assert(shared.user == 'keep', 'user preload overwritten: ' .. vim.inspect(shared))",
+			"assert(vim.g.rollback_init_shared_plugin == nil, 'new shared plugin loaded through leaked preload')",
+			"assert(not pcall(require, 'rollbackinitonly'), 'new only module still loadable')",
+			"assert(vim.g.rollback_init_only_plugin == nil, 'new only plugin leaked')",
+			"assert(not pcall(require, 'rollbackinitauto'), 'new auto module still loadable')",
+			"assert(vim.g.rollback_init_auto_plugin == nil, 'new auto plugin leaked')",
+			("assert(not vim.o.runtimepath:find(%q, 1, true), 'failed initial setup leaked bad dir rtp')"):format(bad_ft),
+		}, "\n")
+	)
+end)
+
 test("startup: init and config failures warn but do not abort other plugins", function()
 	local bad = new_dir("failing-hooks")
 	local good = new_dir("good-hooks")

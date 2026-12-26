@@ -230,6 +230,77 @@ local function replay_line(cmd, command)
 	return modifiers .. range .. cmd .. (command.bang and "!" or "") .. args
 end
 
+-- Metadata for every yap command stub currently installed in this process. Used to recreate old stubs after a failed
+-- plan application that already replaced them (for example when CmdlineEnter fires from an init hook).
+local active_cmd_stubs = {}
+
+---@param ids string[]
+---@return string[]
+local function copy_ids(ids)
+	local out = {}
+	for i = 1, #ids do
+		out[i] = ids[i]
+	end
+	return out
+end
+
+---@param cmd string
+---@param ids string[]
+---@param startup_cmd_calls table<string, string[]>
+---@param load fun(id: string): boolean
+---@param silent boolean
+---@return boolean ok
+---@return any err
+---@return table? meta
+local function create_cmd_stub(cmd, ids, startup_cmd_calls, load, silent)
+	local stub_ids = copy_ids(ids)
+	local ok, err = pcall(vim.api.nvim_create_user_command, cmd, function(command)
+		-- Delete first: after the load this would remove the plugin's own command instead of the stub.
+		pcall(vim.api.nvim_del_user_command, cmd)
+		for _, id in ipairs(stub_ids) do
+			load(id)
+		end
+		local line = replay_line(cmd, command)
+		if vim.fn.exists(":" .. cmd) == 0 then
+			if vim.v.vim_did_enter == 0 then
+				-- A cmdline opened before load_plugins() ran: plugin/ is not sourced yet, so replay at VimEnter.
+				require("yap.internal.cmdproxy").defer(startup_cmd_calls, cmd)
+				vim.cmd(line)
+				return
+			end
+			if not silent then
+				require("yap.internal.diag").warn(("command '%s' is not defined by the plugin(s) it loads"):format(cmd))
+			end
+			return
+		end
+		vim.cmd(line)
+	end, {
+		nargs = "*",
+		bang = true,
+		range = true,
+		desc = STUB_DESC,
+		complete = function(_, line)
+			pcall(vim.api.nvim_del_user_command, cmd)
+			for _, id in ipairs(stub_ids) do
+				load(id)
+			end
+			return vim.fn.getcompletion(line, "cmdline")
+		end,
+	})
+	if not ok then
+		return false, err
+	end
+	return true,
+		nil,
+		{
+			cmd = cmd,
+			ids = stub_ids,
+			startup_cmd_calls = startup_cmd_calls,
+			load = load,
+			silent = silent,
+		}
+end
+
 --- Install user command stubs for Tab completion and command dispatch: the names complete, and argument completion
 --- loads the plugin and defers to its own `complete` (Neovim never fires `CmdUndefined` while completing).
 --- Called on the first CmdlineEnter, so a session that never opens the cmdline registers nothing.
@@ -254,52 +325,83 @@ function M.install_cmd_stubs(cmds, startup_cmd_calls, load, is_silent, installed
 	local existing_cmds = vim.api.nvim_get_commands({ builtin = false })
 	for cmd, ids in pairs(cmds) do
 		local existing = existing_cmds[cmd]
+		local old_meta
 		if existing and command_desc(existing) == STUB_DESC then
 			-- Replace a stub left by a previous plan so a reloaded route dispatches through the new plan.
+			old_meta = active_cmd_stubs[cmd]
 			pcall(vim.api.nvim_del_user_command, cmd)
 			existing = nil
 		end
 		if not existing then
 			-- A name Neovim will not accept (lowercase, `-`, `_`) can never be a command either; one bad spec must not
 			-- break every other stub, so register them one by one.
-			local ok, err = pcall(vim.api.nvim_create_user_command, cmd, function(command)
-				-- Delete first: after the load this would remove the plugin's own command instead of the stub.
-				pcall(vim.api.nvim_del_user_command, cmd)
-				for _, id in ipairs(ids) do
-					load(id)
+			local silent = all_silent(ids)
+			local ok, err, meta = create_cmd_stub(cmd, ids, startup_cmd_calls, load, silent)
+			if ok then
+				active_cmd_stubs[cmd] = meta
+				if installed then
+					installed[cmd] = true
 				end
-				local line = replay_line(cmd, command)
-				if vim.fn.exists(":" .. cmd) == 0 then
-					if vim.v.vim_did_enter == 0 then
-						-- A cmdline opened before load_plugins() ran: plugin/ is not sourced yet, so replay at VimEnter.
-						require("yap.internal.cmdproxy").defer(startup_cmd_calls, cmd)
-						vim.cmd(line)
-						return
+			else
+				active_cmd_stubs[cmd] = nil
+				if old_meta then
+					local restored =
+						create_cmd_stub(old_meta.cmd, old_meta.ids, old_meta.startup_cmd_calls, old_meta.load, old_meta.silent)
+					if restored then
+						active_cmd_stubs[cmd] = old_meta
 					end
-					if not all_silent(ids) then
-						require("yap.internal.diag").warn(("command '%s' is not defined by the plugin(s) it loads"):format(cmd))
-					end
-					return
 				end
-				vim.cmd(line)
-			end, {
-				nargs = "*",
-				bang = true,
-				range = true,
-				desc = STUB_DESC,
-				complete = function(_, line)
-					pcall(vim.api.nvim_del_user_command, cmd)
-					for _, id in ipairs(ids) do
-						load(id)
-					end
-					return vim.fn.getcompletion(line, "cmdline")
-				end,
-			})
-			if ok and installed then
-				installed[cmd] = true
-			elseif not ok and not all_silent(ids) then
-				require("yap.internal.diag").warn(("command '%s' was not registered: %s"):format(cmd, tostring(err)))
+				if not silent then
+					require("yap.internal.diag").warn(("command '%s' was not registered: %s"):format(cmd, tostring(err)))
+				end
 			end
+		end
+	end
+end
+
+--- Snapshot currently installed yap command stubs so a failed plan can restore their callbacks.
+---@return table<string, table>
+function M.snapshot_cmd_stubs()
+	local snapshot = {}
+	local command_desc = require("yap.internal.cmdproxy").command_desc
+	for name, def in pairs(vim.api.nvim_get_commands({ builtin = false })) do
+		if command_desc(def) == STUB_DESC then
+			local meta = active_cmd_stubs[name]
+			if meta then
+				snapshot[name] = meta
+			end
+		end
+	end
+	return snapshot
+end
+
+--- Restore command stubs to a snapshot: remove stubs installed after it and recreate replaced old callbacks. A
+--- plugin/user command that took over a name is left alone.
+---@param snapshot table<string, table>
+function M.restore_cmd_stubs(snapshot)
+	local command_desc = require("yap.internal.cmdproxy").command_desc
+	local commands = vim.api.nvim_get_commands({ builtin = false })
+	for name, def in pairs(commands) do
+		if command_desc(def) == STUB_DESC and not snapshot[name] then
+			pcall(vim.api.nvim_del_user_command, name)
+			active_cmd_stubs[name] = nil
+		end
+	end
+	for name, meta in pairs(snapshot) do
+		local def = commands[name]
+		if not def or command_desc(def) == STUB_DESC then
+			if def then
+				pcall(vim.api.nvim_del_user_command, name)
+			end
+			local ok = create_cmd_stub(meta.cmd, meta.ids, meta.startup_cmd_calls, meta.load, meta.silent)
+			if ok then
+				active_cmd_stubs[name] = meta
+			else
+				active_cmd_stubs[name] = nil
+			end
+		else
+			-- A plugin or user command replaced the old stub; do not overwrite it.
+			active_cmd_stubs[name] = nil
 		end
 	end
 end
@@ -311,6 +413,7 @@ function M.remove_cmd_stub(cmd)
 	if def and require("yap.internal.cmdproxy").command_desc(def) == STUB_DESC then
 		pcall(vim.api.nvim_del_user_command, cmd)
 	end
+	active_cmd_stubs[cmd] = nil
 end
 
 --- Clear command stubs on rebuild, optionally keeping names installed by the new plan.
@@ -321,6 +424,13 @@ function M.clear_cmd_stubs(keep)
 	for name, def in pairs(commands) do
 		if command_desc(def) == STUB_DESC and not (keep and keep[name]) then
 			pcall(vim.api.nvim_del_user_command, name)
+			active_cmd_stubs[name] = nil
+		end
+	end
+	for name in pairs(active_cmd_stubs) do
+		local def = commands[name]
+		if not def or command_desc(def) ~= STUB_DESC then
+			active_cmd_stubs[name] = nil
 		end
 	end
 end

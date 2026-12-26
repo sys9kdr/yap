@@ -137,6 +137,41 @@ local function rtp_unescape(raw)
 	return table.concat(out)
 end
 
+-- Option rollback transaction for setup(): yap records only the option entries it adds or removes, so a failed
+-- setup/reload can undo its own changes without erasing 'runtimepath'/'packpath' edits made by user init/config hooks
+-- during the failed attempt. Kept nil outside setup() so normal runtime option mutations stay zero-overhead.
+local option_txn
+
+---@param option "runtimepath"|"packpath"
+---@param path string
+local function record_option_add(option, path)
+	local state = option_txn and option_txn[option]
+	if state then
+		local added = state.added
+		if not added then
+			added = {}
+			state.added = added
+		end
+		added[path] = true
+	end
+end
+
+---@param option "runtimepath"|"packpath"
+---@param path string
+---@param raw string
+---@param index integer
+local function record_option_remove(option, path, raw, index)
+	local state = option_txn and option_txn[option]
+	if state then
+		local removed = state.removed
+		if not removed then
+			removed = {}
+			state.removed = removed
+		end
+		removed[path] = { raw = raw, index = index }
+	end
+end
+
 --- Prepend `path` to 'runtimepath' without materializing the option through `vim.opt.rtp` when it is not present yet
 --- (the startup case); a cold `vim.opt` get/prepend costs tens of microseconds. Escapes commas, `$` and wildcard
 --- metacharacters because Neovim expands them in option values, and leaves an already-present entry in place.
@@ -145,6 +180,7 @@ local function prepend_rtp(path)
 	local rtp = vim.o.runtimepath
 	if rtp == "" then
 		vim.o.runtimepath = rtp_escape(path)
+		record_option_add("runtimepath", path)
 		return true
 	end
 	for _, raw in ipairs(rtp_split(rtp)) do
@@ -153,6 +189,7 @@ local function prepend_rtp(path)
 		end
 	end
 	vim.o.runtimepath = rtp_escape(path) .. "," .. rtp
+	record_option_add("runtimepath", path)
 	return true
 end
 
@@ -161,12 +198,20 @@ end
 local function remove_rtp(path)
 	local rtp = vim.o.runtimepath
 	local out = {}
+	local removed = false
+	local index = 0
 	for _, raw in ipairs(rtp_split(rtp)) do
+		index = index + 1
 		if rtp_unescape(raw) ~= path then
 			out[#out + 1] = raw
+		else
+			removed = true
+			record_option_remove("runtimepath", path, raw, index)
 		end
 	end
-	vim.o.runtimepath = table.concat(out, ",")
+	if removed then
+		vim.o.runtimepath = table.concat(out, ",")
+	end
 end
 
 --- Add a package directory and its existing `after/` sibling to 'runtimepath' in native `:packadd` order (main
@@ -226,6 +271,7 @@ local function prepend_plugin_rtp_batch(dirs)
 	vim.o.runtimepath = rtp == "" and prefix or (prefix .. "," .. rtp)
 	for _, dir in ipairs(added) do
 		added_set[dir] = true
+		record_option_add("runtimepath", dir)
 	end
 	return added_set
 end
@@ -1456,9 +1502,11 @@ local function build_plan(compiled, opts)
 		exec_packadd(pkg, bang)
 		if not had_main and in_rtp(plugin_dir) then
 			record_rtp_added(r, plugin_dir)
+			record_option_add("runtimepath", plugin_dir)
 		end
 		if not had_after and in_rtp(after_dir) then
 			record_rtp_added(r, after_dir)
+			record_option_add("runtimepath", after_dir)
 		end
 	end
 
@@ -2923,6 +2971,8 @@ local function build_plan(compiled, opts)
 		local old_pre_sourced = copy_map(old_pre_sourced_ref or {})
 		local old_finalizer_installed = loader.finalizer_installed
 		local old_groups = active_plan_groups
+		local loaded_dispatch = package.loaded["yap.internal.dispatch"]
+		local old_cmd_stubs = loaded_dispatch and loaded_dispatch.snapshot_cmd_stubs()
 		local key_txn = { seen = {}, entries = {} }
 		active_key_txn = key_txn
 		for _, rec in ipairs(old_installed_keys) do
@@ -2969,11 +3019,12 @@ local function build_plan(compiled, opts)
 				loader.pre_sourced_rtp = nil
 			end
 			loader.finalizer_installed = old_finalizer_installed
-			if next(new_stub_names) then
-				local dispatch = require("yap.internal.dispatch")
-				for name in pairs(new_stub_names) do
-					dispatch.remove_cmd_stub(name)
+			if old_cmd_stubs then
+				if next(old_cmd_stubs) or next(new_stub_names) then
+					require("yap.internal.dispatch").restore_cmd_stubs(old_cmd_stubs)
 				end
+			elseif next(new_stub_names) then
+				require("yap.internal.dispatch").restore_cmd_stubs({})
 			end
 			for _, id in pairs(new_plan_groups) do
 				if id then
@@ -2999,6 +3050,115 @@ local function build_plan(compiled, opts)
 	end
 end
 
+--- Begin tracking yap-owned 'runtimepath'/'packpath' mutations for setup() rollback.
+local function begin_option_txn()
+	option_txn = {
+		runtimepath = { baseline = vim.o.runtimepath },
+		packpath = { baseline = vim.o.packpath },
+	}
+end
+
+--- Commit the current setup() option transaction; subsequent mutations are permanent.
+local function commit_option_txn()
+	option_txn = nil
+end
+
+--- Restore a single option by undoing yap-owned additions/removals on top of the current value, preserving entries
+--- added or removed by user hooks during the failed setup.
+---@param option "runtimepath"|"packpath"
+---@param state table
+local function rollback_option(option, state)
+	local current_raw = rtp_split(vim.o[option])
+	local baseline_raw = rtp_split(state.baseline)
+	local added = state.added or {}
+	local removed = state.removed or {}
+	local baseline_paths = {}
+	for _, raw in ipairs(baseline_raw) do
+		baseline_paths[rtp_unescape(raw)] = true
+	end
+	-- Drop entries yap added. User entries and untouched baseline entries keep their current order.
+	local result = {}
+	local present = {}
+	for _, raw in ipairs(current_raw) do
+		local path = rtp_unescape(raw)
+		if not added[path] then
+			result[#result + 1] = raw
+			present[path] = true
+		end
+	end
+	-- Restore entries yap removed (baseline entries, or user entries added after baseline and then removed by yap),
+	-- skipping entries that were only yap's temporary additions.
+	local function restore(raw, index)
+		local path = rtp_unescape(raw)
+		if present[path] or added[path] then
+			return
+		end
+		table.insert(result, math.min(index, #result + 1), raw)
+		present[path] = true
+	end
+	for i, raw in ipairs(baseline_raw) do
+		local path = rtp_unescape(raw)
+		if removed[path] and not present[path] then
+			-- Insert relative to the nearest surviving baseline neighbor so an untouched option round-trips exactly.
+			local inserted = false
+			for j = i - 1, 1, -1 do
+				local prev = rtp_unescape(baseline_raw[j])
+				for k = #result, 1, -1 do
+					if rtp_unescape(result[k]) == prev then
+						table.insert(result, k + 1, raw)
+						present[path] = true
+						inserted = true
+						break
+					end
+				end
+				if inserted then
+					break
+				end
+			end
+			if not inserted then
+				for j = i + 1, #baseline_raw do
+					local nxt = rtp_unescape(baseline_raw[j])
+					for k = 1, #result do
+						if rtp_unescape(result[k]) == nxt then
+							table.insert(result, k, raw)
+							present[path] = true
+							inserted = true
+							break
+						end
+					end
+					if inserted then
+						break
+					end
+				end
+			end
+			if not inserted then
+				table.insert(result, 1, raw)
+				present[path] = true
+			end
+		end
+	end
+	for path, info in pairs(removed) do
+		if not baseline_paths[path] and not added[path] then
+			restore(info.raw, info.index)
+		end
+	end
+	local value = table.concat(result, ",")
+	if value ~= vim.o[option] then
+		vim.o[option] = value
+	end
+end
+
+--- Roll back yap-owned option changes made since begin_option_txn(), preserving user hook changes.
+local function rollback_option_txn()
+	local txn = option_txn
+	option_txn = nil
+	if not txn then
+		return
+	end
+	rollback_option("runtimepath", txn.runtimepath)
+	rollback_option("packpath", txn.packpath)
+end
+
 local M = {
 	build_plan = build_plan,
 	resolve_verdicts = resolve_verdicts,
@@ -3006,6 +3166,10 @@ local M = {
 	rtp_escape = rtp_escape,
 	rtp_split = rtp_split,
 	rtp_unescape = rtp_unescape,
+	begin_option_txn = begin_option_txn,
+	commit_option_txn = commit_option_txn,
+	rollback_option_txn = rollback_option_txn,
+	record_option_add = record_option_add,
 }
 
 --- Run the plan's deferred startup hooks from Neovim's after/plugin round (called by `after/plugin/yap.lua`).

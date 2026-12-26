@@ -113,6 +113,7 @@ local function ensure_packpath(pack_dir)
 	if not option_has(packpath, site) then
 		local escaped = plan_lib.rtp_escape(site)
 		vim.o.packpath = packpath == "" and escaped or (escaped .. "," .. packpath)
+		plan_lib.record_option_add("packpath", site)
 		return true
 	end
 	return false
@@ -139,6 +140,7 @@ local function ensure_after_plugin_hook()
 		if not option_has(rtp, after) then
 			local escaped = plan_lib.rtp_escape(after)
 			vim.o.runtimepath = rtp == "" and escaped or (rtp .. "," .. escaped)
+			plan_lib.record_option_add("runtimepath", after)
 		end
 	end
 end
@@ -202,8 +204,7 @@ function M.setup(specs, opts)
 	-- One location for everything yap owns: the lockfile sits in the pack root (Neovim only reads `<root>/start` and
 	-- `<root>/opt` there), so a custom pack_dir moves installations and lock together and no option can desync them.
 	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
-	local packpath_before = vim.o.packpath
-	local runtimepath_before = vim.o.runtimepath
+	plan_lib.begin_option_txn()
 	local ok, result = pcall(function()
 		local added_packpath = ensure_packpath(pack_dir)
 		if vim.v.vim_did_enter == 0 then
@@ -240,10 +241,10 @@ function M.setup(specs, opts)
 		return compiled
 	end)
 	if not ok then
-		vim.o.packpath = packpath_before
-		vim.o.runtimepath = runtimepath_before
+		plan_lib.rollback_option_txn()
 		error(result, 0)
 	end
+	plan_lib.commit_option_txn()
 	local compiled = result
 
 	local stored_opts = opts
