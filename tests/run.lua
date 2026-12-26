@@ -1434,7 +1434,7 @@ test("startup: key map options survive trigger cleanup and apply to the declared
 		"keys-options",
 		table.concat({
 			("yap.setup({ { dir = %q, name = 'keys-options', cmd = 'YapKeyOptionsLoad', keys = {"):format(dir),
-			"  { '<F4>', rhs = function() return 'lt' end, expr = true, silent = true, nowait = true, desc = 'decl' },",
+			"  { '<F4>', rhs = function() return 'lt' end, expr = true, silent = true, nowait = true, script = true, replace_keycodes = false, unique = true, desc = 'decl' },",
 			"} } })",
 		}, "\n"),
 		table.concat({
@@ -1448,6 +1448,8 @@ test("startup: key map options survive trigger cleanup and apply to the declared
 			"assert(after.nowait == 1, 'rhs nowait ' .. tostring(after.nowait))",
 			"assert(after.silent == 1, 'rhs silent ' .. tostring(after.silent))",
 			"assert(after.expr == 1, 'rhs expr ' .. tostring(after.expr))",
+			"assert(after.script == 1, 'rhs script ' .. tostring(after.script))",
+			"assert(after.replace_keycodes == 0, 'rhs replace_keycodes ' .. tostring(after.replace_keycodes))",
 		}, "\n")
 	)
 end)

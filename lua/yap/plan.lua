@@ -1430,6 +1430,9 @@ local function build_plan(compiled, opts)
 						noremap = entry.noremap,
 						remap = entry.remap,
 						expr = entry.expr,
+						script = entry.script,
+						replace_keycodes = entry.replace_keycodes,
+						unique = entry.unique,
 						ft = entry.ft,
 						ids = {},
 					}
@@ -1466,6 +1469,11 @@ local function build_plan(compiled, opts)
 			if group_entry.nowait ~= nil then
 				map_options.nowait = group_entry.nowait
 			end
+			if not declared then
+				-- lazy.nvim's loader wrapper is an expr mapping (it returns nothing) so operator-pending mappings
+				-- still work; the replay itself is queued with feedkeys.
+				map_options.expr = true
+			end
 			if declared then
 				if group_entry.noremap ~= nil then
 					map_options.noremap = group_entry.noremap
@@ -1475,6 +1483,15 @@ local function build_plan(compiled, opts)
 				end
 				if group_entry.expr ~= nil then
 					map_options.expr = group_entry.expr
+				end
+				if group_entry.script ~= nil then
+					map_options.script = group_entry.script
+				end
+				if group_entry.replace_keycodes ~= nil then
+					map_options.replace_keycodes = group_entry.replace_keycodes
+				end
+				if group_entry.unique ~= nil then
+					map_options.unique = group_entry.unique
 				end
 			end
 			if buf then

@@ -235,6 +235,9 @@ local function normalize_keys(v)
 					noremap = item.noremap,
 					remap = item.remap,
 					expr = item.expr,
+					script = item.script,
+					replace_keycodes = item.replace_keycodes,
+					unique = item.unique,
 					ft = item.ft,
 				})
 			end
@@ -424,6 +427,9 @@ local function add_to_key_route(route_map, keys, plugin_id, warn)
 							noremap = ke.noremap,
 							remap = ke.remap,
 							expr = ke.expr,
+							script = ke.script,
+							replace_keycodes = ke.replace_keycodes,
+							unique = ke.unique,
 							ft = ft,
 						}
 						table.insert(variants, variant)
@@ -435,6 +441,9 @@ local function add_to_key_route(route_map, keys, plugin_id, warn)
 						or variant.noremap ~= ke.noremap
 						or variant.remap ~= ke.remap
 						or variant.expr ~= ke.expr
+						or variant.script ~= ke.script
+						or variant.replace_keycodes ~= ke.replace_keycodes
+						or variant.unique ~= ke.unique
 					then
 						warn(
 							("keys %q in mode %q is shared by multiple plugins with different rhs/opts — keeping the first"):format(
@@ -512,10 +521,13 @@ local KEY_OPTION_FIELDS = {
 	noremap = true,
 	remap = true,
 	expr = true,
+	script = true,
+	replace_keycodes = true,
+	unique = true,
 	ft = true,
 }
 
-local KEY_BOOLEAN_OPTIONS = { "silent", "nowait", "noremap", "remap", "expr" }
+local KEY_BOOLEAN_OPTIONS = { "silent", "nowait", "noremap", "remap", "expr", "script", "replace_keycodes", "unique" }
 
 --- Options accepted by a keys entry but dropped by yap. Returns
 --- the sorted option names shared with the route, or nil.
