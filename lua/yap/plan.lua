@@ -1655,11 +1655,13 @@ local function build_plan(compiled, opts)
 			if entry.dir or entry.pack_kind ~= "start" then
 				return true
 			end
-			local ready = native_start_set()
-			if not ready or not ready[entry.pkg] then
+			-- Hooks/measurement callbacks force a runtime load regardless of the native scan result, so answer before
+			-- scanning pack_dir/start (the common eager start plugin has config = true from opts/config).
+			if entry.config ~= nil or entry.module ~= nil or on_load ~= nil then
 				return true
 			end
-			if entry.config ~= nil or entry.module ~= nil or on_load ~= nil then
+			local ready = native_start_set()
+			if not ready or not ready[entry.pkg] then
 				return true
 			end
 			local after = entry.after

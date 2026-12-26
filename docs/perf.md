@@ -434,3 +434,24 @@ An interleaved fresh-process A/B against `8dff158` with the real bench config
 (`vim.loader` warm, `NVIM STARTED`, n=31) measured 8.11ms median / 7.54ms min
 before and 8.17ms median / 7.25ms min after: +0.06ms median, inside this host's
 run-to-run noise (minimum improved). No startup win is claimed for this batch.
+
+## Measured win: avoid the native start scan for eager plugins with hooks (2026-12-26)
+
+`needs_runtime_load()` probed `pack_dir/start` with `uv.fs_scandir` before checking
+whether an eager plugin already forces a runtime load because it has `config`,
+`module`, or an `on_load` callback. The common `config = true` / `opts = {...}`
+eager start plugin therefore paid a directory scan whose result could not change
+the answer. Moving the hook check ahead of `native_start_set()` skips the scan
+whenever any eager entry needs hooks; eager packages without hooks still use the
+native fast path and scan as before.
+
+A/B — interleaved fresh-process runs of the real bench config (`vim.loader` warm,
+`NVIM STARTED`, n=31; baseline `2e53551`):
+
+| metric | baseline (med / min) | hook check first (med / min) | paired median Δ |
+|--------|----------------------|------------------------------|-----------------|
+| `NVIM STARTED` | 10.27ms / 9.80ms | 10.13ms / 9.57ms | **-0.14ms (-1.4%)** |
+
+Phase attribution (`prof-setup-phases.lua`, interleaved n=21, medians): `run_plan`
+370.1µs → 343.9µs (**-26.2µs, -7.1%**); compile was unchanged within noise. The
+hook/eager ordering semantics and existing startup tests are unchanged.
