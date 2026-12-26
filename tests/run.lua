@@ -8721,6 +8721,8 @@ test("compile: early event validation accepts aliases, User patterns and VeryLaz
 	end
 	fails({ "author/a", event = "NotAnEvent" })
 	fails({ "author/a", event = "NotAnEvent *.rs" })
+	fails({ "author/a", event = "bufreadpost" })
+	fails({ "author/a", event = "Bufreadpost" })
 	fails({ "author/a", event = { "BufReadPost", "NotAnEvent" } })
 	fails({ "author/a", event = { { event = "NotAnEvent", pattern = "*.rs" } } })
 	fails({ "author/a", event = { { event = { "BufReadPost", "NotAnEvent" } } } })

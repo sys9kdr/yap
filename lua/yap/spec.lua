@@ -260,6 +260,11 @@ local function invalid_pkg_name(name)
 	if name == "." or name == ".." then
 		return "must not be a relative path component"
 	end
+	-- Fast path for the common plain id: one C pattern scan replaces the per-byte Lua loop. Names containing any
+	-- classified byte fall through to the exact-reason loop below.
+	if not name:find("[\\/%*%?%[%]{}%c%s]") then
+		return reserved_name_reason(name)
+	end
 	local i, n = 1, #name
 	while i <= n do
 		local class = BYTE_CLASS[name:byte(i)]
@@ -1108,50 +1113,71 @@ local VALID_KEY_MODES = {
 	[""] = true,
 }
 
--- Cached Neovim event-name set, populated lazily on the first event trigger. `nil` = not loaded yet, `false` = no
--- event API in this environment (plain-Lua tests): validation is skipped rather than rejecting custom names.
+-- Canonical Neovim event names known to yap, stored as one constant string so the common path validates events with
+-- a plain substring scan (sub-microsecond each) instead of materializing `getcompletion("", "event")` (~40-60µs per
+-- fresh process on Neovim builds without `nvim_get_events`). An event absent here falls back to the running Neovim's
+-- event list, so newer Neovim events still validate and case mismatches are rejected as before. `false` = no event
+-- API (plain-Lua tests): validation is skipped rather than rejecting custom names.
+local KNOWN_EVENTS = [[
+|BufAdd|BufCreate|BufDelete|BufEnter|BufFilePost|BufFilePre|BufHidden|BufLeave|BufNew|BufNewFile|BufRead|BufReadCmd|
+|BufReadPost|BufReadPre|BufUnload|BufWinEnter|BufWinLeave|BufWipeout|BufWrite|BufWriteCmd|BufWritePost|BufWritePre|ChanClose|ChanInfo|
+|ChanOpen|CmdAtom|CmdUndefined|CmdlineChanged|CmdlineEnter|CmdlineLeave|CmdlineLeavePre|CmdwinEnter|CmdwinLeave|ColorScheme|ColorSchemePre|CompleteChanged|
+|CompleteDone|CompleteDonePre|CursorHold|CursorHoldI|CursorMoved|CursorMovedC|CursorMovedI|DiagnosticChanged|DiffUpdated|DirChanged|DirChangedPre|EncodingChanged|
+|ExitPre|FileAppendCmd|FileAppendPost|FileAppendPre|FileChangedRO|FileChangedShell|FileChangedShellPost|FileEncoding|FileReadCmd|FileReadPost|FileReadPre|FileType|
+|FileWriteCmd|FileWritePost|FileWritePre|FilterReadPost|FilterReadPre|FilterWritePost|FilterWritePre|FocusGained|FocusLost|FuncUndefined|GUIEnter|GUIFailed|
+|InsertChange|InsertCharPre|InsertEnter|InsertLeave|InsertLeavePre|LspAttach|LspDetach|LspNotify|LspProgress|LspRequest|LspTokenUpdate|MarkSet|
+|MenuPopup|ModeChanged|OptionSet|PackChanged|PackChangedPre|Progress|QuickFixCmdPost|QuickFixCmdPre|QuitPre|RecordingEnter|RecordingLeave|RemoteReply|
+|SafeState|SearchWrapped|SessionLoadPost|SessionLoadPre|SessionWritePost|SessionWritePre|ShellCmdPost|ShellFilterPost|Signal|SourceCmd|SourcePost|SourcePre|
+|SpellFileMissing|StdinReadPost|StdinReadPre|SwapExists|Syntax|TabClosed|TabClosedPre|TabEnter|TabLeave|TabMoved|TabNew|TabNewEntered|
+|TermChanged|TermClose|TermEnter|TermLeave|TermOpen|TermRequest|TermResponse|TextChanged|TextChangedI|TextChangedP|TextChangedT|TextPutPost|
+|TextPutPre|TextYankPost|UIEnter|UILeave|User|VimEnter|VimLeave|VimLeavePre|VimResized|VimResume|VimSuspend|WinClosed|
+|WinEnter|WinLeave|WinNew|WinNewPre|WinResized|WinScrolled|
+]]
 local event_name_set
-local function load_event_names()
-	if type(vim) ~= "table" then
-		event_name_set = false
-		return nil
+local function is_known_event(name)
+	if KNOWN_EVENTS:find("|" .. name .. "|", 1, true) then
+		return true
 	end
-	local names = {}
-	local have = false
-	local api = vim.api
-	if type(api) == "table" and type(api.nvim_get_events) == "function" then
-		local ok, events = pcall(api.nvim_get_events)
-		if ok and type(events) == "table" then
-			for i = 1, #events do
-				local name = events[i]
-				if type(name) == "string" then
-					names[name] = true
-				end
-			end
-			have = true
+	local names = event_name_set
+	if names == nil then
+		if type(vim) ~= "table" then
+			event_name_set = false
+			return true
 		end
-	end
-	if not have then
-		local fn = vim.fn
-		if type(fn) == "table" and type(fn.getcompletion) == "function" then
-			local ok, events = pcall(fn.getcompletion, "", "event")
+		local api = vim.api
+		if type(api) == "table" and type(api.nvim_get_events) == "function" then
+			local ok, events = pcall(api.nvim_get_events)
 			if ok and type(events) == "table" then
+				local set = {}
 				for i = 1, #events do
-					local name = events[i]
-					if type(name) == "string" then
-						names[name] = true
+					local ev = events[i]
+					if type(ev) == "string" then
+						set[ev] = true
 					end
 				end
-				have = true
+				names = set
 			end
 		end
+		if names == nil then
+			local fn = vim.fn
+			if type(fn) == "table" and type(fn.getcompletion) == "function" then
+				local ok, events = pcall(fn.getcompletion, "", "event")
+				if ok and type(events) == "table" then
+					local set = {}
+					for i = 1, #events do
+						local ev = events[i]
+						if type(ev) == "string" then
+							set[ev] = true
+						end
+					end
+					names = set
+				end
+			end
+		end
+		event_name_set = names or false
+		names = event_name_set
 	end
-	if not have then
-		event_name_set = false
-		return nil
-	end
-	event_name_set = names
-	return names
+	return names == false or names[name] == true
 end
 
 --- Validate one event string (which may be `"User Pattern"` or `"Event glob"`), preserving the caller's diagnostic
@@ -1165,12 +1191,8 @@ local function validate_event_string(idx, spec_id, field, raw, empty_msg, contro
 		trigger_bad(idx, spec_id, field, control_prefix .. reason)
 	end
 	local parsed = parse_event_string(raw)
-	local names = event_name_set
-	if names == nil then
-		names = load_event_names()
-	end
 	-- Synthetic lazy.nvim event emitted by plan.lua's UIEnter handler.
-	if names and parsed.event ~= "VeryLazy" and not names[parsed.event] then
+	if parsed.event ~= "VeryLazy" and not is_known_event(parsed.event) then
 		trigger_bad(idx, spec_id, field, unknown_prefix .. ("must be a known Neovim event (%q)"):format(parsed.event))
 	end
 	return parsed

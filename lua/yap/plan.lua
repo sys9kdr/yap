@@ -390,7 +390,26 @@ local function source_ftdetect(dir)
 	if sourced_ftdetect[dir] or not uv.fs_stat(dir .. "/ftdetect") then
 		return
 	end
-	require("yap.internal.plan_cold").source_ftdetect(dir, sourced_ftdetect)
+	if dir:find("[\\%[%]{}*?$]") then
+		require("yap.internal.plan_cold").source_ftdetect(dir, sourced_ftdetect)
+		return
+	end
+	-- Plain paths skip the cold helper module requires: the glob needs no escaping and the source path needs no `$`
+	-- rewrite, while structured `:source` keeps `#`, `%`, wildcards and `|` literal.
+	local files = vim.fn.glob(dir .. "/ftdetect/**/*.{lua,vim}", true, true)
+	if #files == 0 then
+		return
+	end
+	sourced_ftdetect[dir] = true
+	table.sort(files)
+	pcall(vim.cmd, "augroup filetypedetect")
+	for _, file in ipairs(files) do
+		local ok, err = pcall(vim.cmd.source, { file, magic = { file = false, bar = false } })
+		if not ok then
+			error(err, 0)
+		end
+	end
+	pcall(vim.cmd, "augroup END")
 end
 
 ---@param id string
