@@ -3285,6 +3285,216 @@ test("setup: pack_dir is normalized and validated", function()
 end)
 
 ---------------------------------------------------------------------------
+-- :Yap command completion and report rendering
+---------------------------------------------------------------------------
+
+local function contains(haystack, needle)
+	return haystack:find(needle, 1, true) ~= nil
+end
+
+local function capture_notify(fn)
+	local calls = {}
+	local original = vim.notify
+	vim.notify = function(msg, level)
+		calls[#calls + 1] = { msg = msg, level = level }
+	end
+	local ok, err = pcall(fn)
+	vim.notify = original
+	if not ok then
+		error(err, 0)
+	end
+	return calls
+end
+
+test("commands: completion handles modifiers, bang and update plugin names", function()
+	local commands = require("yap.commands")
+	local pack_dir = vim.fs.joinpath(new_dir("pack-commands-complete"), "pack", "yap")
+	yap.setup({ { "author/alpha" }, { "author/beta" } }, { pack_dir = pack_dir })
+	local subcommands = { "status", "sync", "update", "clean", "reload" }
+	local plugins = { "alpha", "beta" }
+
+	local function expect(actual, expected, label)
+		assert(vim.deep_equal(actual, expected), label .. ": " .. vim.inspect(actual))
+	end
+
+	expect(commands.complete("", "Yap "), subcommands, "plain subcommands")
+	expect(commands.complete("up", "Yap up"), { "update" }, "plain subcommand prefix")
+	expect(commands.complete("", "Yap update "), plugins, "plain update names")
+	expect(commands.complete("a", "Yap update a"), { "alpha" }, "plain update name prefix")
+
+	for _, prefix in ipairs({
+		":silent Yap ",
+		":silent! Yap ",
+		":noautocmd Yap ",
+		"Yap! ",
+		":silent Yap! ",
+	}) do
+		expect(commands.complete("", prefix), subcommands, "subcommands after " .. prefix)
+	end
+
+	for _, prefix in ipairs({
+		":silent Yap update ",
+		":silent! Yap update ",
+		":noautocmd Yap update ",
+		"Yap! update ",
+		":silent Yap! update ",
+		":filter /alpha/ Yap update ",
+	}) do
+		expect(commands.complete("", prefix), plugins, "update names after " .. prefix)
+	end
+
+	expect(commands.complete("a", ":silent Yap update a"), { "alpha" }, "update prefix after modifier")
+	expect(commands.complete("", ":silent Yap status "), {}, "no names after status")
+end)
+
+test("commands: update report renders self states and avoids contradictory output", function()
+	local commands = require("yap.commands")
+	local function dispatch_update(report, bang)
+		bang = bang == true
+		local calls = capture_notify(function()
+			commands.dispatch({
+				update = function(names, opts)
+					assert(names == nil, "unexpected names: " .. vim.inspect(names))
+					assert(opts.confirm == not bang and opts.force == bang, "update opts: " .. vim.inspect(opts))
+					return report
+				end,
+			}, { fargs = { "update" }, bang = bang })
+		end)
+		assert(#calls == 1, "expected one notification: " .. vim.inspect(calls))
+		return calls[1]
+	end
+
+	local function empty_report(self)
+		return { updated = {}, unchanged = {}, failed = {}, installed = {}, self = self }
+	end
+
+	local updated = dispatch_update(empty_report({ state = "updated", old = "aaaaaaaa1111", new = "bbbbbbbb2222" }))
+	assert(contains(updated.msg, "yap self-update: updated"), updated.msg)
+	assert(contains(updated.msg, "aaaaaaaa..bbbbbbbb"), updated.msg)
+	assert(contains(updated.msg, "restart Neovim"), updated.msg)
+	assert(not contains(updated.msg, "nothing to do"), updated.msg)
+	assert(updated.level == vim.log.levels.INFO, tostring(updated.level))
+
+	local current = dispatch_update(empty_report({ state = "up-to-date", rev = "1234567890abcdef" }))
+	assert(contains(current.msg, "yap self-update: up-to-date"), current.msg)
+	assert(contains(current.msg, "head 12345678"), current.msg)
+	assert(not contains(current.msg, "nothing to do"), current.msg)
+
+	for _, state in ipairs({
+		"skipped-dirty",
+		"skipped-off-branch",
+		"skipped-diverged",
+		"skipped-offline",
+		"skipped-no-remote-ref",
+		"cancelled",
+	}) do
+		local call = dispatch_update(empty_report({ state = state }))
+		assert(contains(call.msg, state), state .. ": " .. call.msg)
+		assert(not contains(call.msg, "nothing to do"), state .. ": " .. call.msg)
+		assert(call.level == vim.log.levels.INFO, state .. " level: " .. tostring(call.level))
+	end
+
+	local skipped_error = dispatch_update(empty_report({ state = "skipped-error", reason = "unreadable HEAD" }))
+	assert(contains(skipped_error.msg, "skipped-error"), skipped_error.msg)
+	assert(contains(skipped_error.msg, "unreadable HEAD"), skipped_error.msg)
+	assert(skipped_error.level == vim.log.levels.WARN, tostring(skipped_error.level))
+
+	local failed = dispatch_update(empty_report({ state = "failed", err = "merge failed" }))
+	assert(contains(failed.msg, "yap self-update: failed"), failed.msg)
+	assert(contains(failed.msg, "merge failed"), failed.msg)
+	assert(not contains(failed.msg, "nothing to do"), failed.msg)
+	assert(failed.level == vim.log.levels.WARN, tostring(failed.level))
+
+	local errored = dispatch_update(empty_report({ state = "error", error = "bad HEAD" }))
+	assert(contains(errored.msg, "yap self-update: error"), errored.msg)
+	assert(contains(errored.msg, "bad HEAD"), errored.msg)
+	assert(errored.level == vim.log.levels.WARN, tostring(errored.level))
+
+	local combined = dispatch_update({
+		installed = { "fresh" },
+		updated = { { id = "demo", rev = "1234567890", label = "v1.2.0" } },
+		unchanged = { "other" },
+		failed = {},
+		self = { state = "updated", old = "11111111", new = "22222222" },
+	}, true)
+	assert(contains(combined.msg, "installed 1: fresh"), combined.msg)
+	assert(contains(combined.msg, "updated 1: demo v1.2.0"), combined.msg)
+	assert(contains(combined.msg, "up to date: 1"), combined.msg)
+	assert(contains(combined.msg, "yap self-update: updated"), combined.msg)
+	assert(not contains(combined.msg, "nothing to do"), combined.msg)
+
+	local cancelled = dispatch_update({
+		cancelled = true,
+		failed = { { id = "bad", err = "boom" } },
+		self = { state = "cancelled" },
+	})
+	assert(contains(cancelled.msg, "cancelled"), cancelled.msg)
+	assert(contains(cancelled.msg, "failed bad: boom"), cancelled.msg)
+	local _, cancel_count = cancelled.msg:gsub("cancelled", "")
+	assert(cancel_count == 1, "cancelled self state duplicated: " .. cancelled.msg)
+	assert(cancelled.level == vim.log.levels.WARN, tostring(cancelled.level))
+end)
+
+test("commands: status summary includes errors, unmanaged and error detail", function()
+	local commands = require("yap.commands")
+	local status = {
+		plugins = {
+			{
+				id = "broken",
+				kind = "start",
+				state = "error",
+				dir = "/tmp/broken",
+				locked_rev = "abcdef123456",
+				error = "fatal: not a git repository",
+			},
+			{
+				id = "ok",
+				kind = "opt",
+				state = "ok",
+				rev = "1234567890ab",
+				locked_rev = "1234567890ab",
+				dir = "/tmp/ok",
+			},
+		},
+		stale = {},
+		unmanaged = { "extra" },
+		errors = { "broken" },
+		self = { state = "error", rev = "fedcba987654", error = "could not read HEAD" },
+		summary = { total = 2, installed = 2, missing = 0, mismatch = 0, errors = 1, stale = 0 },
+	}
+	local calls = capture_notify(function()
+		commands.dispatch({
+			status = function()
+				return status
+			end,
+		}, { fargs = { "status" }, bang = false })
+	end)
+	assert(#calls == 1, "expected one notification: " .. vim.inspect(calls))
+	local msg = calls[1].msg
+	assert(calls[1].level == vim.log.levels.INFO, tostring(calls[1].level))
+	assert(contains(msg, "total 2, installed 2, missing 0, mismatch 0, stale 0"), msg)
+	assert(contains(msg, "errors 1"), msg)
+	assert(contains(msg, "unmanaged 1"), msg)
+	assert(contains(msg, "broken"), msg)
+	assert(contains(msg, "fatal: not a git repository"), msg)
+	assert(contains(msg, "could not read HEAD"), msg)
+
+	local fallback_calls = capture_notify(function()
+		commands.dispatch({
+			status = function()
+				return {
+					plugins = {},
+					stale = {},
+					errors = { "broken" },
+					summary = { total = 0, installed = 0, missing = 0, mismatch = 0, stale = 0 },
+				}
+			end,
+		}, { fargs = { "status" }, bang = false })
+	end)
+	assert(contains(fallback_calls[1].msg, "errors 1"), fallback_calls[1].msg)
+end)
+
+---------------------------------------------------------------------------
 -- Runner (sequential, sharded, or cost-balanced parallel workers)
 ---------------------------------------------------------------------------
 

@@ -358,6 +358,13 @@ require("yap.extras").setup() -- registers :Yap; idempotent
 :Yap reload             " rebuild the plan from the last setup()
 ```
 
+`:Yap status` prints each declared plugin (including error details), stale lock entries, yap's own
+checkout state, and a summary with installed, missing, mismatch, stale, errors and unmanaged counts.
+`:Yap update` reports installed, updated, unchanged and failed plugins plus yap's self-update result
+(`updated`, `up-to-date`, or a `skipped-*` state such as `skipped-dirty`, `skipped-off-branch`,
+`skipped-diverged`, `skipped-offline` or `skipped-no-remote-ref`). Completion understands command
+modifiers and `!`, and completes declared plugin names after `:Yap update`.
+
 ## Development
 
 The architecture and design rationale are documented in `docs/design.md`.

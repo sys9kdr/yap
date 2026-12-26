@@ -4,6 +4,36 @@ local M = {}
 
 local SUBCOMMANDS = { "status", "sync", "update", "clean", "reload" }
 
+-- Commands that may precede `:Yap` on the command line. `filter` takes a pattern argument; the rest take none.
+local MODIFIERS = {
+	"silent",
+	"unsilent",
+	"noautocmd",
+	"keepalt",
+	"keepjumps",
+	"keeppatterns",
+	"lockmarks",
+	"keepmarks",
+	"verbose",
+	"vertical",
+	"horizontal",
+	"aboveleft",
+	"belowright",
+	"leftabove",
+	"rightbelow",
+	"topleft",
+	"botright",
+	"tab",
+	"hide",
+	"sandbox",
+	"confirm",
+	"browse",
+	"noswapfile",
+	"legacy",
+	"vim9cmd",
+	"filter",
+}
+
 ---@param candidates string[]
 ---@param prefix string
 ---@return string[]
@@ -31,19 +61,153 @@ local function plugin_ids()
 	return ids
 end
 
+--- Split a command line into whitespace-delimited words, honoring simple backslash escapes and quotes.
+---@param cmdline string
+---@return string[]
+local function split_cmdline(cmdline)
+	local tokens = {}
+	local i, n = 1, #cmdline
+	while i <= n do
+		local c = cmdline:sub(i, i)
+		if c:match("%s") then
+			i = i + 1
+		else
+			local buf = {}
+			while i <= n do
+				c = cmdline:sub(i, i)
+				if c:match("%s") then
+					break
+				end
+				if c == "\\" and i < n then
+					buf[#buf + 1] = cmdline:sub(i + 1, i + 1)
+					i = i + 2
+				elseif c == "'" or c == '"' then
+					local quote = c
+					i = i + 1
+					while i <= n and cmdline:sub(i, i) ~= quote do
+						if quote == '"' and cmdline:sub(i, i) == "\\" and i < n then
+							buf[#buf + 1] = cmdline:sub(i + 1, i + 1)
+							i = i + 2
+						else
+							buf[#buf + 1] = cmdline:sub(i, i)
+							i = i + 1
+						end
+					end
+					if i <= n then
+						i = i + 1
+					end
+				else
+					buf[#buf + 1] = c
+					i = i + 1
+				end
+			end
+			tokens[#tokens + 1] = table.concat(buf)
+		end
+	end
+	return tokens
+end
+
+--- Return "arg" for modifiers taking an argument, "mod" for plain modifiers, or nil.
+---@param token string
+---@return string?
+local function modifier_kind(token)
+	local name = token:gsub("!$", ""):lower()
+	if #name < 2 then
+		return nil
+	end
+	for _, modifier in ipairs(MODIFIERS) do
+		if modifier:sub(1, #name) == name then
+			return modifier == "filter" and "arg" or "mod"
+		end
+	end
+	return nil
+end
+
+--- Find the `:Yap` command token after optional leading colon/range and command modifiers.
+---@param tokens string[]
+---@return integer?
+local function command_index(tokens)
+	if #tokens == 0 then
+		return nil
+	end
+	tokens[1] = tokens[1]:gsub("^:+", "")
+	tokens[1] = tokens[1]:gsub("^[%d%.%$%%'<>%-%,;]+", "")
+	local i = 1
+	while i <= #tokens do
+		local token = tokens[i]
+		if token:gsub("!$", "") == "Yap" then
+			return i
+		end
+		local kind = modifier_kind(token)
+		if kind == "arg" then
+			i = i + 2
+		elseif kind == "mod" then
+			i = i + 1
+		else
+			return nil
+		end
+	end
+	return nil
+end
+
 ---@param arglead string
 ---@param cmdline string
 ---@return string[]
 function M.complete(arglead, cmdline)
-	local args = vim.split(cmdline, "%s+", { trimempty = true })
 	local trailing = cmdline:match("%s$") ~= nil
-	if #args < 2 or (not trailing and #args == 2) then
+	local tokens = split_cmdline(cmdline)
+	local index = command_index(tokens)
+	if not index then
+		return {}
+	end
+	local args = {}
+	for i = index + 1, #tokens do
+		args[#args + 1] = tokens[i]
+	end
+	if not trailing and #args > 0 then
+		args[#args] = nil
+	end
+	if #args == 0 then
 		return filter_prefix(SUBCOMMANDS, arglead)
 	end
-	if args[2] == "update" then
+	if args[1] == "update" then
 		return filter_prefix(plugin_ids(), arglead)
 	end
 	return {}
+end
+
+---@param self_info table
+---@return string
+local function format_self_update(self_info)
+	local state = self_info.state or "unknown"
+	local details = {}
+	if self_info.old and self_info.new then
+		details[#details + 1] = ("%s..%s"):format(tostring(self_info.old):sub(1, 8), tostring(self_info.new):sub(1, 8))
+	else
+		if self_info.rev then
+			details[#details + 1] = ("head %s"):format(tostring(self_info.rev):sub(1, 8))
+		end
+		if self_info.remote_rev then
+			details[#details + 1] = ("remote %s"):format(tostring(self_info.remote_rev):sub(1, 8))
+		end
+	end
+	local line = ("yap self-update: %s"):format(state)
+	if #details > 0 then
+		line = line .. " (" .. table.concat(details, ", ") .. ")"
+	end
+	local err = self_info.err or self_info.reason or self_info.error
+	if state == "updated" then
+		line = line .. "; restart Neovim to apply"
+	elseif err and (state == "failed" or state == "error" or state:match("^skipped%-")) then
+		line = line .. ": " .. tostring(err)
+	end
+	return line
+end
+
+---@param state string
+---@return boolean
+local function self_update_failed(state)
+	return state == "failed" or state == "error" or state == "skipped-error" or state == "skipped-failed"
 end
 
 ---@param report table
@@ -73,6 +237,16 @@ local function notify_report(report, level)
 			lines[#lines + 1] = ("up to date: %d"):format(#report.unchanged)
 		end
 	end
+	if report.self then
+		local state = report.self.state or "unknown"
+		-- A cancelled update already reports "cancelled"; avoid repeating it for yap itself.
+		if not (report.cancelled and state == "cancelled") then
+			lines[#lines + 1] = format_self_update(report.self)
+		end
+		if self_update_failed(state) then
+			level = vim.log.levels.WARN
+		end
+	end
 	for _, failure in ipairs(report.failed or {}) do
 		lines[#lines + 1] = ("failed %s: %s"):format(failure.id, failure.err)
 		level = vim.log.levels.WARN
@@ -89,13 +263,15 @@ local function notify_status(status)
 	for _, plugin in ipairs(status.plugins or {}) do
 		local rev = plugin.rev and plugin.rev:sub(1, 8) or "-"
 		local locked = plugin.locked_rev and plugin.locked_rev:sub(1, 8) or "-"
-		lines[#lines + 1] = ("%-24s %-8s %s (head %s, lock %s) %s"):format(
+		local detail = plugin.error and (" — error: " .. tostring(plugin.error)) or ""
+		lines[#lines + 1] = ("%-24s %-8s %s (head %s, lock %s) %s%s"):format(
 			plugin.id,
 			plugin.kind,
 			plugin.state,
 			rev,
 			locked,
-			plugin.dir or ""
+			plugin.dir or "",
+			detail
 		)
 	end
 	for _, item in ipairs(status.stale or {}) do
@@ -110,19 +286,29 @@ local function notify_status(status)
 				self_info.remote_rev and self_info.remote_rev:sub(1, 8) or "-"
 			)
 		end
+		if self_info.error then
+			extra = extra .. (" — error: %s"):format(tostring(self_info.error))
+		end
 		if self_info.state == "behind" then
 			extra = extra .. " — run :Yap update"
 		end
 		lines[#lines + 1] = ("%-24s %-8s %s%s"):format("yap (itself)", "self", self_info.state, extra)
 	end
 	local summary = status.summary or {}
-	lines[#lines + 1] = ("total %d, installed %d, missing %d, mismatch %d, stale %d"):format(
+	local errors = summary.errors or #(status.errors or {})
+	local unmanaged = summary.unmanaged or #(status.unmanaged or {})
+	local summary_line = ("total %d, installed %d, missing %d, mismatch %d, stale %d, errors %d"):format(
 		summary.total or 0,
 		summary.installed or 0,
 		summary.missing or 0,
 		summary.mismatch or 0,
-		summary.stale or 0
+		summary.stale or 0,
+		errors
 	)
+	if unmanaged > 0 then
+		summary_line = summary_line .. (", unmanaged %d"):format(unmanaged)
+	end
+	lines[#lines + 1] = summary_line
 	vim.notify("yap status\n" .. table.concat(lines, "\n"), vim.log.levels.INFO)
 end
 
