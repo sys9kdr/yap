@@ -2218,6 +2218,26 @@ test("startup: packloadall before setup() still loads opt/ plugin/ and after/plu
 	)
 end)
 
+test("startup: eager package found in opt/ loads natively instead of assuming start scan", function()
+	local pack_dir = vim.fs.joinpath(new_dir("pack-moved-kind"), "pack", "yap")
+	local pkg = vim.fs.joinpath(pack_dir, "opt", "moved-start")
+	write(vim.fs.joinpath(pkg, "plugin/plugin.lua"), "vim.g.moved_plugin = (vim.g.moved_plugin or 0) + 1\n")
+	write(vim.fs.joinpath(pkg, "after/plugin/plugin.lua"), "vim.g.moved_after = (vim.g.moved_after or 0) + 1\n")
+	write(vim.fs.joinpath(pkg, "lua/movedmod.lua"), "return { value = 'ok' }\n")
+
+	run_child(
+		"moved-kind",
+		("yap.setup({ { url = 'https://example.invalid/moved-start', name = 'moved-start', config = function() vim.g.moved_config = require('movedmod').value end } }, { pack_dir = %q })"):format(
+			pack_dir
+		),
+		table.concat({
+			"assert(vim.g.moved_plugin == 1, 'moved plugin count ' .. tostring(vim.g.moved_plugin))",
+			"assert(vim.g.moved_after == 1, 'moved after count ' .. tostring(vim.g.moved_after))",
+			"assert(vim.g.moved_config == 'ok', 'moved config ' .. tostring(vim.g.moved_config))",
+		}, "\n")
+	)
+end)
+
 test("self: detect_dir locates the checkout the modules were loaded from", function()
 	local selfmod = require("yap.internal.self")
 	assert(selfmod.detect_dir() == ROOT, "detect_dir: " .. tostring(selfmod.detect_dir()))

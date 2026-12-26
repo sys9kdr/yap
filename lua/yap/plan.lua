@@ -1526,76 +1526,99 @@ local function build_plan(compiled, opts)
 			end
 			plugin_dir = entry.dir
 		else
+			local prefound_dir
 			native_start = (phase == "before") and not immediate and entry.pack_kind == "start" and not opts.packloadall_ran
 			if native_start then
 				-- `start/` belongs to Neovim: packloadall scans 'packpath' before the plugin round, adds the dir and its
 				-- after sibling to 'runtimepath', and sources plugin/ and after/plugin/.
 				plugin_dir = find_plugin_dir(entry)
-			elseif phase == "before" and immediate then
-				-- Colorscheme selected during init.lua needs the plugin's plugin/ files before colors/<name> is sourced.
-				-- Source now and hide the main rtp entry until after the colorscheme command, so Neovim's plugin phase does
-				-- not source plugin/ a second time.
-				plugin_dir = find_plugin_dir(entry)
 				if plugin_dir then
-					if not in_rtp(plugin_dir) then
-						exec_packadd_tracked(r, entry.pkg, false, plugin_dir)
-						rtp_index = nil
-						if not in_rtp(plugin_dir) then
-							packadd_failed = true
-						else
-							sourced_now = true
-						end
-					else
-						source_glob(plugin_dir, "/plugin", "/plugin/**/*.{lua,vim}")
-						source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
-						local after_dir = plugin_dir .. "/after"
-						if uv.fs_stat(after_dir) and not in_rtp(after_dir) then
-							prepend_rtp(after_dir)
-							record_rtp_added(r, after_dir)
-						end
-						sourced_now = true
-					end
-					if not packadd_failed then
-						restore_rtp[plugin_dir] = true
+					-- A package whose declared kind changed but has not been synced yet can still be found in the other
+					-- kind directory. Neovim's start scan will not see an opt package, so activate it through :packadd!
+					-- instead of assuming native loading.
+					local expected = entry.install_dir or (pack_dir .. "/" .. entry.pack_kind .. "/" .. (entry.pkg or ""))
+					if plugin_dir ~= expected then
+						native_start = false
+						prefound_dir = plugin_dir
+						plugin_dir = nil
 					end
 				end
-			else
-				if phase == "before" or phase == "plugin_round" then
-					if not rtp_index then
-						rtp_index = {}
-						for _, p in ipairs(vim.api.nvim_list_runtime_paths()) do
-							local _pn, _k, dir_pkg = p:match("^.-/site/pack/([^/]+)/(start|opt)/(.+)$")
-							if dir_pkg and (not rtp_index[dir_pkg] or p < rtp_index[dir_pkg]) then
-								rtp_index[dir_pkg] = p
+			end
+			if not native_start then
+				if phase == "before" and immediate then
+					-- Colorscheme selected during init.lua needs the plugin's plugin/ files before colors/<name> is sourced.
+					-- Source now and hide the main rtp entry until after the colorscheme command, so Neovim's plugin phase does
+					-- not source plugin/ a second time.
+					plugin_dir = find_plugin_dir(entry)
+					if plugin_dir then
+						if not in_rtp(plugin_dir) then
+							exec_packadd_tracked(r, entry.pkg, false, plugin_dir)
+							rtp_index = nil
+							if not in_rtp(plugin_dir) then
+								packadd_failed = true
+							else
+								sourced_now = true
+							end
+						else
+							source_glob(plugin_dir, "/plugin", "/plugin/**/*.{lua,vim}")
+							source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+							local after_dir = plugin_dir .. "/after"
+							if uv.fs_stat(after_dir) and not in_rtp(after_dir) then
+								prepend_rtp(after_dir)
+								record_rtp_added(r, after_dir)
+							end
+							sourced_now = true
+						end
+						if not packadd_failed then
+							restore_rtp[plugin_dir] = true
+						end
+					end
+				else
+					if (phase == "before" or phase == "plugin_round") and not prefound_dir then
+						if not rtp_index then
+							rtp_index = {}
+							for _, p in ipairs(vim.api.nvim_list_runtime_paths()) do
+								local _pn, _k, dir_pkg = p:match("^.-/site/pack/([^/]+)/(start|opt)/(.+)$")
+								if dir_pkg and (not rtp_index[dir_pkg] or p < rtp_index[dir_pkg]) then
+									rtp_index[dir_pkg] = p
+								end
+							end
+						end
+						plugin_dir = rtp_index[entry.pkg]
+					end
+					if not plugin_dir then
+						plugin_dir = prefound_dir or find_plugin_dir(entry)
+						if plugin_dir then
+							if prefound_dir and phase == "before" then
+								-- A package found in the other kind directory is not part of Neovim's start scan. Put it on
+								-- 'runtimepath' directly so the native startup plugin/after passes still source it once,
+								-- avoiding the cost of :packadd! scanning the whole packpath.
+								prepend_plugin_rtp_tracked(r, plugin_dir)
+								rtp_index = nil
+							else
+								-- During `before` (init.lua), use `:packadd!` so load_plugins() sources plugin/ and after/plugin/
+								-- natively. During `plugin_round` or post-load_plugins(), use full `:packadd` so plugin/ runs now.
+								local full_packadd = (not activate_only) and (phase ~= "before")
+								exec_packadd_tracked(r, entry.pkg, not full_packadd, plugin_dir)
+								rtp_index = nil
+								if not in_rtp(plugin_dir) then
+									packadd_failed = true
+								elseif full_packadd then
+									sourced_now = true
+								end
 							end
 						end
 					end
-					plugin_dir = rtp_index[entry.pkg]
-				end
-				if not plugin_dir then
-					plugin_dir = find_plugin_dir(entry)
-					if plugin_dir then
-						-- During `before` (init.lua), use `:packadd!` so load_plugins() sources plugin/ and after/plugin/
-						-- natively. During `plugin_round` or post-load_plugins(), use full `:packadd` so plugin/ runs now.
-						local full_packadd = (not activate_only) and (phase ~= "before")
-						exec_packadd_tracked(r, entry.pkg, not full_packadd, plugin_dir)
+					if packadd_failed and plugin_dir then
+						prepend_plugin_rtp_tracked(r, plugin_dir)
 						rtp_index = nil
-						if not in_rtp(plugin_dir) then
-							packadd_failed = true
-						elseif full_packadd then
+						if phase == "before" then
+							r.sourced = true
+						elseif not activate_only then
+							source_glob(plugin_dir, "/plugin", "/plugin/**/*.{lua,vim}")
+							source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
 							sourced_now = true
 						end
-					end
-				end
-				if packadd_failed and plugin_dir then
-					prepend_plugin_rtp_tracked(r, plugin_dir)
-					rtp_index = nil
-					if phase == "before" then
-						r.sourced = true
-					elseif not activate_only then
-						source_glob(plugin_dir, "/plugin", "/plugin/**/*.{lua,vim}")
-						source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
-						sourced_now = true
 					end
 				end
 			end
