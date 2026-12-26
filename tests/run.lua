@@ -3464,7 +3464,7 @@ test("lockfile: unsafe ids and malformed entries are rejected; clean cannot esca
 	assert(not clean_ok and tostring(clean_err):find("invalid lockfile"), tostring(clean_err))
 	assert(read(vim.fs.joinpath(victim, "marker")) == "keep", "clean escaped pack_dir")
 
-	for _, id in ipairs({ "", ".", "..", "a/b", "a\\b" }) do
+	for _, id in ipairs({ "", ".", "..", "a/b", "a\\b", "foo.yap-tmp-1-2", "foo.yap-old-1-2" }) do
 		write(lock_path, vim.json.encode({ version = 1, plugins = { [id] = { src = "x" } } }))
 		local bad_ok, bad_err = pcall(locklib.read, lock_path)
 		assert(not bad_ok and tostring(bad_err):find("invalid lockfile"), id .. ": " .. tostring(bad_err))

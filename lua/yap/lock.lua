@@ -17,6 +17,9 @@ function M.valid_id(id)
 	if type(id) ~= "string" or id == "" or id == "." or id == ".." then
 		return false
 	end
+	if id:find(".yap-tmp-", 1, true) or id:find(".yap-old-", 1, true) then
+		return false
+	end
 	for i = 1, #id do
 		local b = id:byte(i)
 		if
