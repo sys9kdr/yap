@@ -424,6 +424,31 @@ under a best-effort lock; stale locks are reclaimed via an atomic rename with in
 release only unlinks the lock it created, so concurrent runs do not corrupt or delete each other's lock.
 `YAP_TEST_WORKER_TIMEOUT_MS` overrides the per-worker timeout (default 300000 ms).
 
+Startup regressions are audited separately (CI runs it after the test suite):
+
+```sh
+make startup-audit                    # require graph + warm --startuptime budgets
+YAP_STARTUP_AUDIT_RUNS=7 make startup-audit
+```
+
+The audit builds a throwaway fixture under `/tmp/cache` with local eager and lazy plugin specs,
+starts headless child Neovim processes with isolated `XDG_*` directories and a warm
+`vim.loader` cache, and checks:
+
+- **Require graph:** only the hot-path allowlist (`yap`, `yap.spec`, `yap.plan`,
+  `yap.internal.loader`) may be in `package.loaded` after startup. Loading cold-path modules such
+  as `yap.internal.atomic`, `manifest`, `installer`, `git`, `lock`, `semver`, `commands`, `path`,
+  `mainmod`, `diag` or `dispatch` fails the audit.
+- **Startup time:** the median wrapper (`init.lua`) self time, total startup and aggregate
+  `require('yap...')` self time from `--startuptime` across warm fresh child processes must stay
+  under conservative budgets.
+
+Budgets default to 3.0 ms wrapper self (`YAP_STARTUP_AUDIT_MAX_SELF_MS`), 100 ms total startup
+(`YAP_STARTUP_AUDIT_MAX_TOTAL_MS`) and 3.0 ms yap require self (`YAP_STARTUP_AUDIT_MAX_REQUIRE_MS`);
+set a threshold to `0` to disable that check. `YAP_STARTUP_AUDIT_RUNS` (default 5) and
+`YAP_STARTUP_AUDIT_WARMUPS` (default 2) control sampling, and `YAP_STARTUP_AUDIT_KEEP=1` preserves
+the temporary fixture for inspection.
+
 ## License
 
 Apache License 2.0. yap is derived in part from [Laze.nvim](https://github.com/sys9kdr/laze) and

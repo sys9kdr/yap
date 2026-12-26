@@ -33,6 +33,8 @@ jobs:
           echo "/opt/nvim-linux-x86_64/bin" >>"$GITHUB_PATH"
       - run: nvim --version
       - run: make test
+      - name: Startup require/startuptime audit
+        run: make startup-audit
 
   lint:
     runs-on: ubuntu-latest
