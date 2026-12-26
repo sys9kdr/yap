@@ -237,7 +237,8 @@ end
 ---@param startup_cmd_calls table<string, string[]>
 ---@param load fun(id: string): boolean
 ---@param is_silent? fun(id: string): boolean
-function M.install_cmd_stubs(cmds, startup_cmd_calls, load, is_silent)
+---@param installed? table<string, boolean>
+function M.install_cmd_stubs(cmds, startup_cmd_calls, load, is_silent, installed)
 	local function all_silent(ids)
 		if not is_silent then
 			return false
@@ -249,9 +250,16 @@ function M.install_cmd_stubs(cmds, startup_cmd_calls, load, is_silent)
 		end
 		return true
 	end
+	local command_desc = require("yap.internal.cmdproxy").command_desc
 	local existing_cmds = vim.api.nvim_get_commands({ builtin = false })
 	for cmd, ids in pairs(cmds) do
-		if not existing_cmds[cmd] then
+		local existing = existing_cmds[cmd]
+		if existing and command_desc(existing) == STUB_DESC then
+			-- Replace a stub left by a previous plan so a reloaded route dispatches through the new plan.
+			pcall(vim.api.nvim_del_user_command, cmd)
+			existing = nil
+		end
+		if not existing then
 			-- A name Neovim will not accept (lowercase, `-`, `_`) can never be a command either; one bad spec must not
 			-- break every other stub, so register them one by one.
 			local ok, err = pcall(vim.api.nvim_create_user_command, cmd, function(command)
@@ -287,7 +295,9 @@ function M.install_cmd_stubs(cmds, startup_cmd_calls, load, is_silent)
 					return vim.fn.getcompletion(line, "cmdline")
 				end,
 			})
-			if not ok and not all_silent(ids) then
+			if ok and installed then
+				installed[cmd] = true
+			elseif not ok and not all_silent(ids) then
 				require("yap.internal.diag").warn(("command '%s' was not registered: %s"):format(cmd, tostring(err)))
 			end
 		end
@@ -303,12 +313,13 @@ function M.remove_cmd_stub(cmd)
 	end
 end
 
---- Clear all remaining command stubs on rebuild.
-function M.clear_cmd_stubs()
+--- Clear command stubs on rebuild, optionally keeping names installed by the new plan.
+---@param keep? table<string, boolean>
+function M.clear_cmd_stubs(keep)
 	local command_desc = require("yap.internal.cmdproxy").command_desc
 	local commands = vim.api.nvim_get_commands({ builtin = false })
 	for name, def in pairs(commands) do
-		if command_desc(def) == STUB_DESC then
+		if command_desc(def) == STUB_DESC and not (keep and keep[name]) then
 			pcall(vim.api.nvim_del_user_command, name)
 		end
 	end

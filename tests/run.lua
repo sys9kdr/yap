@@ -3188,6 +3188,153 @@ test("startup: reload replaces triggers and keeps loaded plugins loaded", functi
 	)
 end)
 
+test("startup: failed setup/reload rolls back triggers, preloads, loader state and options", function()
+	local old_dir = new_dir("rollback-old")
+	write(
+		vim.fs.joinpath(old_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.rollback_old_plugin = (vim.g.rollback_old_plugin or 0) + 1",
+			"vim.api.nvim_create_user_command('YapRollbackOldCmd', function()",
+			"  vim.g.rollback_old_cmd = (vim.g.rollback_old_cmd or 0) + 1",
+			"end, { force = true })",
+		}, "\n")
+	)
+	write(vim.fs.joinpath(old_dir, "lua/rollbackoldmod.lua"), "return { value = 'old' }\n")
+	local old_pack = vim.fs.joinpath(new_dir("pack-rollback-old"), "pack", "yap")
+	local new_pack = vim.fs.joinpath(new_dir("pack-rollback-new"), "pack", "yap")
+	run_child(
+		"rollback-reload",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'rollback-old', cmd = 'YapRollbackOldCmd', keys = { '<F5>' }, event = 'User YapRollbackOldEvent', module = 'rollbackoldmod', config = function() vim.g.rollback_old_config = (vim.g.rollback_old_config or 0) + 1 end } }, { pack_dir = %q })"):format(
+				old_dir,
+				old_pack
+			),
+			"vim.api.nvim_exec_autocmds('CmdlineEnter', {})",
+			"assert(vim.fn.exists(':YapRollbackOldCmd') == 2, 'old command stub missing before reload')",
+		}, "\n"),
+		table.concat({
+			"assert(vim.fn.maparg('<F5>', 'n') ~= '', 'old keymap missing before reload')",
+			"assert(package.preload.rollbackoldmod ~= nil, 'old preload missing before reload')",
+			"local old_compiled = yap.get_compiled()",
+			"local old_packpath = vim.o.packpath",
+			"local old_rtp = vim.o.runtimepath",
+			"local ok, err = pcall(yap.setup, {",
+			("  { dir = %q, name = 'rollback-new', module = 'rollbacknewmod', event = 'User YapRollbackNewEvent', keys = { { '<F6>', mode = 'z' } } },"):format(
+				old_dir
+			),
+			("}, { pack_dir = %q })"):format(new_pack),
+			"assert(not ok, 'invalid key mode accepted')",
+			"assert(tostring(err):find('Invalid mode', 1, true) or tostring(err):find('load plan', 1, true), tostring(err))",
+			"assert(vim.o.packpath == old_packpath, 'failed reload changed packpath')",
+			"assert(vim.o.runtimepath == old_rtp, 'failed reload changed runtimepath')",
+			"assert(vim.fn.maparg('<F5>', 'n') ~= '', 'old keymap lost on failed reload')",
+			"assert(vim.fn.maparg('<F6>', 'n') == '', 'new keymap leaked after failed reload')",
+			"assert(package.preload.rollbackoldmod ~= nil, 'old module preload lost on failed reload')",
+			"assert(package.preload.rollbacknewmod == nil, 'new module preload leaked after failed reload')",
+			"assert(vim.fn.exists(':YapRollbackOldCmd') == 2, 'old command stub lost on failed reload')",
+			"assert(yap.get_compiled() == old_compiled, 'last plan replaced on failed reload')",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapRollbackOldEvent' })",
+			"assert(vim.g.rollback_old_plugin == 1, 'old event trigger lost: ' .. tostring(vim.g.rollback_old_plugin))",
+			"assert(vim.g.rollback_old_config == 1, 'old config did not run: ' .. tostring(vim.g.rollback_old_config))",
+			"vim.cmd('YapRollbackOldCmd')",
+			"assert(vim.g.rollback_old_cmd == 1, 'old command route lost: ' .. tostring(vim.g.rollback_old_cmd))",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapRollbackNewEvent' })",
+			"assert(vim.g.rollback_old_plugin == 1, 'new event trigger leaked')",
+			"local packpath_before_compile = vim.o.packpath",
+			"local rtp_before_compile = vim.o.runtimepath",
+			"local ok_compile, err_compile = pcall(yap.setup, { { 'author/bad', event = 42 } }, { pack_dir = new_pack })",
+			"assert(not ok_compile and tostring(err_compile):find('event', 1, true), tostring(err_compile))",
+			"assert(vim.o.packpath == packpath_before_compile, 'compile failure changed packpath')",
+			"assert(vim.o.runtimepath == rtp_before_compile, 'compile failure changed runtimepath')",
+			"assert(yap.get_compiled() == old_compiled, 'compile failure replaced last plan')",
+		}, "\n")
+	)
+end)
+
+test("startup: failed initial setup leaves no trigger groups or keymaps", function()
+	local dir = new_dir("rollback-initial")
+	local pack = vim.fs.joinpath(new_dir("pack-rollback-initial"), "pack", "yap")
+	run_child(
+		"rollback-initial",
+		"",
+		table.concat({
+			"local old_packpath = vim.o.packpath",
+			"local old_rtp = vim.o.runtimepath",
+			("local ok, err = pcall(yap.setup, { { dir = %q, name = 'rollback-initial', keys = { { '<F6>', mode = 'z' } } } }, { pack_dir = %q })"):format(
+				dir,
+				pack
+			),
+			"assert(not ok, 'invalid key mode accepted')",
+			"assert(tostring(err):find('Invalid mode', 1, true) or tostring(err):find('load plan', 1, true), tostring(err))",
+			"assert(yap.get_compiled() == nil, 'failed initial setup installed last plan')",
+			"assert(vim.o.packpath == old_packpath, 'failed initial setup changed packpath')",
+			"assert(vim.o.runtimepath == old_rtp, 'failed initial setup changed runtimepath')",
+			"assert(vim.fn.maparg('<F6>', 'n') == '', 'failed initial setup leaked keymap')",
+			"for _, autocmd in ipairs(vim.api.nvim_get_autocmds({})) do",
+			"  assert(not (autocmd.group_name or ''):match('^yap_'), 'failed initial setup leaked augroup: ' .. tostring(autocmd.group_name))",
+			"end",
+		}, "\n")
+	)
+end)
+
+test("startup: failed reload after module/key application rolls back partial plan", function()
+	local old_dir = new_dir("rollback-late-old")
+	write(
+		vim.fs.joinpath(old_dir, "plugin/plugin.lua"),
+		"vim.g.rollback_late_old_plugin = (vim.g.rollback_late_old_plugin or 0) + 1\n"
+	)
+	write(vim.fs.joinpath(old_dir, "lua/rollbacklatemod.lua"), "return { value = 'old' }\n")
+	local bad_dir = new_dir("rollback-late-bad")
+	write(vim.fs.joinpath(bad_dir, "plugin/plugin.lua"), "error('rollback late plugin boom')\n")
+	local old_pack = vim.fs.joinpath(new_dir("pack-rollback-late-old"), "pack", "yap")
+	local new_pack = vim.fs.joinpath(new_dir("pack-rollback-late-new"), "pack", "yap")
+	run_child(
+		"rollback-late",
+		("yap.setup({ { dir = %q, name = 'rollback-late-old', cmd = 'YapRollbackLateOld', keys = { '<F5>' }, event = 'User YapRollbackLateOld', module = 'rollbacklatemod' } }, { pack_dir = %q })"):format(
+			old_dir,
+			old_pack
+		),
+		table.concat({
+			"local old_compiled = yap.get_compiled()",
+			"local old_packpath = vim.o.packpath",
+			"local old_rtp = vim.o.runtimepath",
+			"vim.bo.filetype = 'lua'",
+			"local ok, err = pcall(yap.setup, {",
+			("  { dir = %q, name = 'rollback-late-bad', ft = 'lua', module = 'rollbacklatemod', keys = { '<F7>' } },"):format(
+				bad_dir
+			),
+			("}, { pack_dir = %q })"):format(new_pack),
+			"assert(not ok and tostring(err):find('rollback late plugin boom', 1, true), tostring(err))",
+			"assert(vim.o.packpath == old_packpath, 'late failure changed packpath')",
+			"assert(vim.o.runtimepath == old_rtp, 'late failure changed runtimepath')",
+			"assert(vim.fn.maparg('<F5>', 'n') ~= '', 'old keymap lost after late failure')",
+			"assert(vim.fn.maparg('<F7>', 'n') == '', 'new keymap leaked after late failure')",
+			"assert(package.preload.rollbacklatemod ~= nil, 'old module preload lost after late failure')",
+			"assert(yap.get_compiled() == old_compiled, 'last plan replaced after late failure')",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapRollbackLateOld' })",
+			"assert(vim.g.rollback_late_old_plugin == 1, 'old event lost after late failure')",
+		}, "\n")
+	)
+end)
+
+test("startup: successful reload clears old command stubs and installs new ones", function()
+	local dir = new_dir("reload-stub")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.reload_stub_plugin = true\n")
+	run_child(
+		"reload-stub",
+		("yap.setup({ { dir = %q, name = 'reload-stub', cmd = 'YapReloadStubOld' } })"):format(dir),
+		table.concat({
+			"vim.api.nvim_exec_autocmds('CmdlineEnter', {})",
+			"assert(vim.fn.exists(':YapReloadStubOld') == 2, 'old stub not installed')",
+			("yap.reload({ { dir = %q, name = 'reload-stub', cmd = 'YapReloadStubNew' } })"):format(dir),
+			"assert(vim.fn.exists(':YapReloadStubOld') == 0, 'old stub survived reload')",
+			"vim.api.nvim_exec_autocmds('CmdlineEnter', {})",
+			"assert(vim.fn.exists(':YapReloadStubNew') == 2, 'new stub not installed')",
+			"assert(vim.fn.exists(':YapReloadStubOld') == 0, 'old stub returned after reload')",
+		}, "\n")
+	)
+end)
+
 test("startup: init and config failures warn but do not abort other plugins", function()
 	local bad = new_dir("failing-hooks")
 	local good = new_dir("good-hooks")

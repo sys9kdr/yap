@@ -251,6 +251,15 @@ local verylazy_fired = false
 -- Module-level flag so dispatch is never required at cold startup just to clear uninstalled stubs.
 local has_run_plan = false
 
+-- Generation-scoped augroups keep the previous plan's autocmds intact until the new plan has fully applied, so a
+-- failed setup()/reload() can discard only the new groups. `active_plan_groups` tracks the committed generation.
+local plan_generation = 0
+local active_plan_groups = {}
+
+-- During plan application, keymap changes record the pre-apply map for each touched (mode, lhs, buffer) so a failure
+-- can restore old triggers instead of leaving a partially installed plan.
+local active_key_txn
+
 -- Paths whose ftdetect files were pre-sourced for a lazy `ft` trigger. Shared across plan rebuilds like lazy.nvim's
 -- Loader.did_ftdetect so reloading a plan does not run the same detection scripts again.
 local sourced_ftdetect = {}
@@ -435,6 +444,101 @@ local function modules_array(entry)
 	return type(m) == "table" and m or nil
 end
 
+---@param mode string
+---@param lhs string
+---@param buf? integer
+---@return table?
+local function find_keymap(mode, lhs, buf)
+	if not buf then
+		-- maparg does an exact C-side lookup; scanning every map in the mode cost ~10x more per startup trigger.
+		local map = vim.fn.maparg(lhs, mode, false, true)
+		if type(map) == "table" and map.lhs then
+			return map
+		end
+		return nil
+	end
+	if not vim.api.nvim_buf_is_valid(buf) then
+		return nil
+	end
+	local want = vim.api.nvim_replace_termcodes(lhs, true, true, true)
+	for _, km in ipairs(vim.api.nvim_buf_get_keymap(buf, mode)) do
+		if vim.api.nvim_replace_termcodes(km.lhs, true, true, true) == want then
+			return km
+		end
+	end
+	return nil
+end
+
+---@param mode string
+---@param lhs string
+---@param buf? integer
+local function snapshot_keymap(mode, lhs, buf)
+	if not active_key_txn then
+		return
+	end
+	local want = vim.api.nvim_replace_termcodes(lhs, true, true, true)
+	local id = mode .. "\0" .. tostring(buf or 0) .. "\0" .. want
+	if active_key_txn.seen[id] then
+		return
+	end
+	active_key_txn.seen[id] = true
+	active_key_txn.entries[#active_key_txn.entries + 1] = {
+		mode = mode,
+		lhs = lhs,
+		buf = buf,
+		map = find_keymap(mode, lhs, buf),
+	}
+end
+
+---@param txn table
+local function restore_keymaps(txn)
+	for i = #txn.entries, 1, -1 do
+		local entry = txn.entries[i]
+		local map = entry.map
+		if map then
+			local opts = {
+				noremap = map.noremap ~= 0,
+			}
+			if map.silent and map.silent ~= 0 then
+				opts.silent = true
+			end
+			if map.nowait and map.nowait ~= 0 then
+				opts.nowait = true
+			end
+			if map.expr and map.expr ~= 0 then
+				opts.expr = true
+			end
+			if map.script and map.script ~= 0 then
+				opts.script = true
+			end
+			if map.replace_keycodes and map.replace_keycodes ~= 0 then
+				opts.replace_keycodes = true
+			end
+			if map.desc and map.desc ~= "" then
+				opts.desc = map.desc
+			end
+			if map.callback then
+				opts.callback = map.callback
+			end
+			local rhs = map.callback and "" or (map.rhs or "")
+			local lhs = map.lhs or entry.lhs
+			if entry.buf then
+				if vim.api.nvim_buf_is_valid(entry.buf) then
+					pcall(vim.api.nvim_buf_set_keymap, entry.buf, entry.mode, lhs, rhs, opts)
+				end
+			else
+				pcall(vim.api.nvim_set_keymap, entry.mode, lhs, rhs, opts)
+			end
+		elseif entry.buf then
+			if vim.api.nvim_buf_is_valid(entry.buf) then
+				pcall(vim.keymap.del, entry.mode, entry.lhs, { buffer = entry.buf })
+			end
+		else
+			pcall(vim.keymap.del, entry.mode, entry.lhs)
+		end
+	end
+end
+
 --- Fast mapping setter equivalent to vim.keymap.set for the single-mode/string-lhs maps used by the loader.
 --- nvim_set_keymap avoids vim.keymap.set's Lua option-normalization overhead on every startup trigger map.
 ---@param mode string
@@ -468,6 +572,7 @@ local function set_keymap(mode, lhs, rhs, callback, opts)
 	else
 		rhs = rhs or ""
 	end
+	snapshot_keymap(mode, lhs, buf)
 	if buf then
 		vim.api.nvim_buf_set_keymap(buf, mode, lhs, rhs, opts)
 	else
@@ -490,19 +595,18 @@ local function build_plan(compiled, opts)
 	local loader = opts.loader or new_loader()
 	local rtp_index = nil
 	local startup_cmd_calls = {}
+	local new_stub_names = {}
 	-- Assigned once key/command/module trigger groups are built: detaches triggers whose plugins have all loaded.
 	-- Declared before load_plugin so every load path (trigger, command, event, eager, module require) can call it
 	-- before sourcing.
 	local disable_keys_for_id
 	local disable_cmds_for_id
 	local disable_modules_for_id
-	local pending_replays = loader.pending_replays or {}
-	loader.pending_replays = pending_replays
+	local pending_replays = {}
 	-- Set when a FileType dispatch queued its own replay; the finalizer's fallback FileType refire must not fire a
 	-- second time for the same init-time trigger.
 	local pending_ft_replay = false
-	local restore_rtp = loader.pre_sourced_rtp or {}
-	loader.pre_sourced_rtp = restore_rtp
+	local restore_rtp = {}
 	-- Queue a trigger replay to run once startup-pending plugins have been sourced and configured.
 	---@param fn fun()
 	---@param ids? string[]
@@ -538,6 +642,8 @@ local function build_plan(compiled, opts)
 	local after_depth = 0
 	local after_started = false
 	local phase_group = nil
+	local current_gen = 0
+	local new_plan_groups = {}
 
 	local function clear_phase_autocmds()
 		if phase_group then
@@ -550,7 +656,8 @@ local function build_plan(compiled, opts)
 		if phase_group or load_plugins_done or vim.v.vim_did_enter ~= 0 or not vim.go.loadplugins then
 			return
 		end
-		phase_group = vim.api.nvim_create_augroup("yap_startup_phase", { clear = true })
+		phase_group = vim.api.nvim_create_augroup("yap_startup_phase_" .. current_gen, { clear = true })
+		new_plan_groups.phase = phase_group
 		-- Plain finds keep this out of trace aborts: 286 -> 37 ns per event.
 		local function is_after(m)
 			return m:find("/after/plugin/", 1, true) ~= nil or m:find("\\after\\plugin\\", 1, true) ~= nil
@@ -1278,8 +1385,10 @@ local function build_plan(compiled, opts)
 	local function ensure_finalizer()
 		if not routes_finalizer_installed and vim.v.vim_did_enter == 0 then
 			routes_finalizer_installed = true
+			local finalizer_group = vim.api.nvim_create_augroup("yap_startup_finalizer_" .. current_gen, { clear = true })
+			new_plan_groups.finalizer = finalizer_group
 			vim.api.nvim_create_autocmd("VimEnter", {
-				group = vim.api.nvim_create_augroup("yap_startup_finalizer", { clear = true }),
+				group = finalizer_group,
 				once = true,
 				callback = finalize_startup_pending,
 			})
@@ -1689,10 +1798,6 @@ local function build_plan(compiled, opts)
 	-- entry consumes itself on first require. It must remove the entry before
 	-- load_with_deps, because load_plugin re-requires the declared modules
 	-- through original_require and would otherwise hit the entry again.
-	for name in pairs(installed_preloads) do
-		package.preload[name] = nil
-		installed_preloads[name] = nil
-	end
 	local function require_through(name, ids)
 		-- Snapshot the ids: loading a plugin detaches its module routes, which mutates `ids`.
 		local targets = {}
@@ -1714,7 +1819,7 @@ local function build_plan(compiled, opts)
 	-- Lazy plugin modules are discoverable without an explicit `module` field, like lazy.nvim. The candidate list is
 	-- built lazily on the first missed require so an ordinary startup pays nothing for this search.
 	local auto_candidates, blocked_candidates
-	auto_module_loader = function(modname)
+	local function new_auto_module_loader(modname)
 		if type(modname) ~= "string" or modname == "" then
 			return nil
 		end
@@ -1787,7 +1892,7 @@ local function build_plan(compiled, opts)
 
 	-- Captured so a stale plan's trigger cannot consume an entry of the plan that replaced it.
 	local triggers = {}
-	submodule_triggers = triggers
+	local new_preload_functions = {}
 	local module_names_by_id = {}
 	for modname, ids in pairs(module_routes) do
 		for _, id in ipairs(ids) do
@@ -1798,13 +1903,12 @@ local function build_plan(compiled, opts)
 			end
 			names[#names + 1] = modname
 		end
-		installed_preloads[modname] = true
 		local function consume()
 			package.preload[modname] = nil
 			installed_preloads[modname] = nil
 			triggers[modname] = nil
 		end
-		package.preload[modname] = function()
+		new_preload_functions[modname] = function()
 			consume()
 			return require_through(modname, ids)
 		end
@@ -1840,8 +1944,22 @@ local function build_plan(compiled, opts)
 			end
 		end
 	end
-	if (next(triggers) or auto_module_loader) and not vim.list_contains(package.loaders, submodule_searcher) then
-		table.insert(package.loaders, submodule_searcher)
+	local searcher_added_by_plan = false
+	local function apply_module_triggers()
+		for name in pairs(installed_preloads) do
+			package.preload[name] = nil
+		end
+		installed_preloads = {}
+		for modname, fn in pairs(new_preload_functions) do
+			installed_preloads[modname] = true
+			package.preload[modname] = fn
+		end
+		submodule_triggers = triggers
+		auto_module_loader = new_auto_module_loader
+		if not vim.list_contains(package.loaders, submodule_searcher) then
+			table.insert(package.loaders, submodule_searcher)
+			searcher_added_by_plan = true
+		end
 	end
 
 	run_inits = function()
@@ -1868,7 +1986,14 @@ local function build_plan(compiled, opts)
 		end
 	end
 
-	return function()
+	local function run_plan()
+		current_gen = plan_generation + 1
+		plan_generation = current_gen
+		new_plan_groups = {}
+		pending_replays = loader.pending_replays or {}
+		loader.pending_replays = pending_replays
+		restore_rtp = loader.pre_sourced_rtp or {}
+		loader.pre_sourced_rtp = restore_rtp
 		deferred_local_rtp = nil
 
 		-- A rebuilt plan gets one fresh chance at plugins that previously failed or were missing, so sync+reload can
@@ -1927,15 +2052,11 @@ local function build_plan(compiled, opts)
 			require("yap.internal.dispatch").clear(installed_keys)
 		end
 		installed_keys = {}
-		if has_run_plan then
-			require("yap.internal.dispatch").clear_cmd_stubs()
-		end
-		has_run_plan = true
 
-		-- One group for every route autocmd, recreated unconditionally (clear = true) so a rebuilt plan with fewer
-		-- routes drops the predecessor's stale closures. `yap_build` (init.lua) and `yap_startup_phase` keep their
-		-- own groups: they are registered earlier and must outlive this clear.
-		local routes_group = vim.api.nvim_create_augroup("yap_routes", { clear = true })
+		-- One generation-scoped group for every route autocmd. The previous plan's groups stay intact until this plan
+		-- commits, so a failed setup()/reload() can delete only the new groups and keep the old triggers working.
+		local routes_group = vim.api.nvim_create_augroup("yap_routes_" .. current_gen, { clear = true })
+		new_plan_groups.routes = routes_group
 
 		-- Ensure a pending plugin's plugin/ files are sourced before colors/<name> is read during init.lua. Normally
 		-- plugin/ waits for Neovim's native plugin phase; this path sources it early and hides the main rtp entry until
@@ -2227,7 +2348,13 @@ local function build_plan(compiled, opts)
 						end
 					end
 					if next(pending) then
-						require("yap.internal.dispatch").install_cmd_stubs(pending, startup_cmd_calls, load_with_deps, is_silent_id)
+						require("yap.internal.dispatch").install_cmd_stubs(
+							pending,
+							startup_cmd_calls,
+							load_with_deps,
+							is_silent_id,
+							new_stub_names
+						)
 					end
 				end,
 			})
@@ -2467,6 +2594,9 @@ local function build_plan(compiled, opts)
 			end
 		end
 
+		-- Apply module preload/searcher state only after the rest of the plan's triggers installed successfully.
+		apply_module_triggers()
+
 		-- `init` runs after all triggers/handlers are registered (so events, commands, filetypes, keys and
 		-- colorscheme fired from init are seen) and before any plugin is loaded or sourced.
 		run_inits()
@@ -2630,6 +2760,163 @@ local function build_plan(compiled, opts)
 				end,
 			})
 		end
+	end
+
+	local function copy_array(t)
+		local out = {}
+		for i = 1, #t do
+			out[i] = t[i]
+		end
+		return out
+	end
+
+	local function copy_map(t)
+		local out = {}
+		for k, v in pairs(t) do
+			out[k] = v
+		end
+		return out
+	end
+
+	local function restore_array_in_place(dst, src)
+		for i = #dst, 1, -1 do
+			dst[i] = nil
+		end
+		for i = 1, #src do
+			dst[i] = src[i]
+		end
+	end
+
+	local function restore_map_in_place(dst, src)
+		for k in pairs(dst) do
+			dst[k] = nil
+		end
+		for k, v in pairs(src) do
+			dst[k] = v
+		end
+	end
+
+	return function()
+		local old_installed_keys = installed_keys
+		local old_has_run_plan = has_run_plan
+		local old_startup_hooks_runner = startup_hooks_runner
+		local old_verylazy_fired = verylazy_fired
+		local old_submodule_triggers = submodule_triggers
+		local old_auto_module_loader = auto_module_loader
+		local old_installed_preloads = installed_preloads
+		local old_preload_present, old_preload_values = {}, {}
+		for name in pairs(old_installed_preloads) do
+			old_preload_present[name] = true
+			old_preload_values[name] = package.preload[name]
+		end
+		for name in pairs(new_preload_functions) do
+			if not old_preload_present[name] then
+				old_preload_present[name] = true
+				old_preload_values[name] = package.preload[name]
+			end
+		end
+		local old_had_searcher = vim.list_contains(package.loaders, submodule_searcher)
+		searcher_added_by_plan = false
+		local old_ran_inits = copy_map(ran_inits)
+		local old_sourced_ftdetect = copy_map(sourced_ftdetect)
+		local old_pending_order = copy_array(loader.pending_order or {})
+		local old_by_id = {}
+		for id, rec in pairs(loader.by_id or {}) do
+			local rcopy = {}
+			for k, v in pairs(rec) do
+				if k == "pending" and type(v) == "table" then
+					local pending = {}
+					for pk, pv in pairs(v) do
+						pending[pk] = pv
+					end
+					rcopy[k] = pending
+				elseif k == "rtp_added" and type(v) == "table" then
+					rcopy[k] = copy_array(v)
+				else
+					rcopy[k] = v
+				end
+			end
+			old_by_id[id] = rcopy
+		end
+		local old_pending_replays_ref = loader.pending_replays
+		local old_pending_replays = copy_array(old_pending_replays_ref or {})
+		local old_pre_sourced_ref = loader.pre_sourced_rtp
+		local old_pre_sourced = copy_map(old_pre_sourced_ref or {})
+		local old_finalizer_installed = loader.finalizer_installed
+		local old_groups = active_plan_groups
+		local key_txn = { seen = {}, entries = {} }
+		active_key_txn = key_txn
+		for _, rec in ipairs(old_installed_keys) do
+			snapshot_keymap(rec.mode, rec.lhs, rec.buf)
+		end
+
+		local ok, err = xpcall(run_plan, function(e)
+			return e
+		end)
+		if not ok then
+			active_key_txn = nil
+			restore_keymaps(key_txn)
+			installed_keys = old_installed_keys
+			has_run_plan = old_has_run_plan
+			startup_hooks_runner = old_startup_hooks_runner
+			verylazy_fired = old_verylazy_fired
+			submodule_triggers = old_submodule_triggers
+			auto_module_loader = old_auto_module_loader
+			installed_preloads = old_installed_preloads
+			for name in pairs(old_preload_present) do
+				package.preload[name] = old_preload_values[name]
+			end
+			if searcher_added_by_plan and not old_had_searcher then
+				for i = #package.loaders, 1, -1 do
+					if package.loaders[i] == submodule_searcher then
+						table.remove(package.loaders, i)
+					end
+				end
+			end
+			ran_inits = old_ran_inits
+			sourced_ftdetect = old_sourced_ftdetect
+			loader.by_id = old_by_id
+			loader.pending_order = old_pending_order
+			if old_pending_replays_ref then
+				restore_array_in_place(old_pending_replays_ref, old_pending_replays)
+				loader.pending_replays = old_pending_replays_ref
+			else
+				loader.pending_replays = nil
+			end
+			if old_pre_sourced_ref then
+				restore_map_in_place(old_pre_sourced_ref, old_pre_sourced)
+				loader.pre_sourced_rtp = old_pre_sourced_ref
+			else
+				loader.pre_sourced_rtp = nil
+			end
+			loader.finalizer_installed = old_finalizer_installed
+			if next(new_stub_names) then
+				local dispatch = require("yap.internal.dispatch")
+				for name in pairs(new_stub_names) do
+					dispatch.remove_cmd_stub(name)
+				end
+			end
+			for _, id in pairs(new_plan_groups) do
+				if id then
+					pcall(vim.api.nvim_del_augroup_by_id, id)
+				end
+			end
+			new_plan_groups = {}
+			active_plan_groups = old_groups
+			error(err, 0)
+		end
+
+		active_key_txn = nil
+		has_run_plan = true
+		if old_has_run_plan then
+			require("yap.internal.dispatch").clear_cmd_stubs(new_stub_names)
+		end
+		for _, id in pairs(old_groups) do
+			if id then
+				pcall(vim.api.nvim_del_augroup_by_id, id)
+			end
+		end
+		active_plan_groups = new_plan_groups
 	end
 end
 

@@ -202,38 +202,49 @@ function M.setup(specs, opts)
 	-- One location for everything yap owns: the lockfile sits in the pack root (Neovim only reads `<root>/start` and
 	-- `<root>/opt` there), so a custom pack_dir moves installations and lock together and no option can desync them.
 	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
-	local added_packpath = ensure_packpath(pack_dir)
-	if vim.v.vim_did_enter == 0 then
-		ensure_after_plugin_hook()
-	end
-	-- If user ran `:packloadall` before setup() and setup() added a new packpath, Neovim's load_plugins() will not
-	-- re-run pack_load_all() automatically; let the planner activate start/ packages via `:packadd!` in that case.
-	local packloadall_ran = added_packpath
-		and vim.v.vim_did_init == 0
-		and vim.o.runtimepath:find("/pack/", 1, true) ~= nil
-	local compiled = M.compile(specs, vim.tbl_extend("force", opts, { pack_dir = pack_dir }))
+	local packpath_before = vim.o.packpath
+	local runtimepath_before = vim.o.runtimepath
+	local ok, result = pcall(function()
+		local added_packpath = ensure_packpath(pack_dir)
+		if vim.v.vim_did_enter == 0 then
+			ensure_after_plugin_hook()
+		end
+		-- If user ran `:packloadall` before setup() and setup() added a new packpath, Neovim's load_plugins() will not
+		-- re-run pack_load_all() automatically; let the planner activate start/ packages via `:packadd!` in that case.
+		local packloadall_ran = added_packpath
+			and vim.v.vim_did_init == 0
+			and vim.o.runtimepath:find("/pack/", 1, true) ~= nil
+		local compiled = M.compile(specs, vim.tbl_extend("force", opts, { pack_dir = pack_dir }))
 
-	-- Resolve enabled/cond once, before anything can load or install. The plan reuses the verdicts, so a hook is never
-	-- evaluated twice with different filesystem state in one session. Inline dependencies of disabled plugins are
-	-- demoted here, before paths are annotated from pack_kind.
-	local enabled_ok, cond_ok = plan_lib.resolve_verdicts(compiled.registry, pack_dir)
-	annotate(compiled, pack_dir)
-	-- Installation uses the same verdicts as loading: a disabled plugin is not fetched, and its existing install is
-	-- left alone (clean only removes plugins that are no longer declared at all).
-	compiled.enabled_ok = enabled_ok
-	compiled.cond_ok = cond_ok
-	local loader = plan_lib.shared_loader()
-	local plan_fn = plan_lib.build_plan(compiled, {
-		pack_dir = pack_dir,
-		loader = loader,
-		enabled_ok = enabled_ok,
-		cond_ok = cond_ok,
-		packloadall_ran = packloadall_ran,
-	})
-	local ok, err = pcall(plan_fn)
+		-- Resolve enabled/cond once, before anything can load or install. The plan reuses the verdicts, so a hook is never
+		-- evaluated twice with different filesystem state in one session. Inline dependencies of disabled plugins are
+		-- demoted here, before paths are annotated from pack_kind.
+		local enabled_ok, cond_ok = plan_lib.resolve_verdicts(compiled.registry, pack_dir)
+		annotate(compiled, pack_dir)
+		-- Installation uses the same verdicts as loading: a disabled plugin is not fetched, and its existing install is
+		-- left alone (clean only removes plugins that are no longer declared at all).
+		compiled.enabled_ok = enabled_ok
+		compiled.cond_ok = cond_ok
+		local loader = plan_lib.shared_loader()
+		local plan_fn = plan_lib.build_plan(compiled, {
+			pack_dir = pack_dir,
+			loader = loader,
+			enabled_ok = enabled_ok,
+			cond_ok = cond_ok,
+			packloadall_ran = packloadall_ran,
+		})
+		local ok_plan, err = pcall(plan_fn)
+		if not ok_plan then
+			error("yap.setup: could not build the load plan: " .. tostring(err), 0)
+		end
+		return compiled
+	end)
 	if not ok then
-		error("yap.setup: could not build the load plan: " .. tostring(err), 0)
+		vim.o.packpath = packpath_before
+		vim.o.runtimepath = runtimepath_before
+		error(result, 0)
 	end
+	local compiled = result
 
 	local stored_opts = opts
 	if opts.pack_dir ~= nil then

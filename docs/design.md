@@ -329,6 +329,10 @@ cleaned up and their load record is cleared, so a later reload that re-enables t
 and configure it again. `init` runs at most once per plugin id per process and `User
 VeryLazy` is emitted at most once per process, including across reloads.
 
+`setup()` and `reload()` are transactional with respect to plan state: if compilation or plan application fails,
+newly added trigger groups, keymaps, command stubs, module preloads/searcher state, loader records and
+'packpath'/'runtimepath' edits are rolled back, and the previously committed plan (if any) remains active.
+
 An event or key trigger that fires during `init.lua` activates the plugin with the startup-safe
 `:packadd!` path and defers its replay (event handlers, declared key rhs, or plugin mapping) until
 yap's startup hook, after Neovim has sourced the plugin's `plugin/` and `after/plugin/` files. This
