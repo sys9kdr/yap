@@ -639,6 +639,53 @@ test("startup: local start package sources once, config sees plugin and after fi
 	)
 end)
 
+test("startup: local dir loads after/ runtime files in native packadd order", function()
+	local dir = new_dir("local-after-order")
+	write(vim.fs.joinpath(dir, "ftplugin/yap-after-ft.lua"), "vim.g.ft_order = (vim.g.ft_order or '') .. 'base;'\n")
+	write(
+		vim.fs.joinpath(dir, "after/ftplugin/yap-after-ft.lua"),
+		"vim.g.ft_order = (vim.g.ft_order or '') .. 'after;'\n"
+	)
+	run_child(
+		"local-after-order",
+		("yap.setup({ { dir = %q, name = 'local-after-order' } })"):format(dir),
+		table.concat({
+			"vim.cmd('enew | setfiletype yap-after-ft')",
+			"assert(vim.g.ft_order == 'base;after;', 'ftplugin order ' .. tostring(vim.g.ft_order))",
+		}, "\n")
+	)
+end)
+
+test("startup: lazy local plugin activation adds its after/ directory to runtimepath", function()
+	local dir = new_dir("local-after-lazy")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.lazy_local_plugin = (vim.g.lazy_local_plugin or 0) + 1",
+			"vim.api.nvim_create_user_command('YapLocalAfterCmd', function() vim.g.lazy_local_ran = true end, { force = true })",
+		}, "\n")
+	)
+	write(vim.fs.joinpath(dir, "after/plugin/plugin.lua"), "vim.g.lazy_local_after = (vim.g.lazy_local_after or 0) + 1\n")
+	write(vim.fs.joinpath(dir, "ftplugin/yap-after-ft.lua"), "vim.g.ft_order = (vim.g.ft_order or '') .. 'base;'\n")
+	write(
+		vim.fs.joinpath(dir, "after/ftplugin/yap-after-ft.lua"),
+		"vim.g.ft_order = (vim.g.ft_order or '') .. 'after;'\n"
+	)
+	run_child(
+		"local-after-lazy",
+		("yap.setup({ { dir = %q, name = 'local-after-lazy', cmd = 'YapLocalAfterCmd' } })"):format(dir),
+		table.concat({
+			"assert(vim.g.lazy_local_plugin == nil, 'lazy local plugin loaded before its command')",
+			"vim.cmd('YapLocalAfterCmd')",
+			"assert(vim.g.lazy_local_plugin == 1, 'plugin count ' .. tostring(vim.g.lazy_local_plugin))",
+			"assert(vim.g.lazy_local_after == 1, 'after/plugin count ' .. tostring(vim.g.lazy_local_after))",
+			"assert(vim.g.lazy_local_ran == true, 'command did not run')",
+			"vim.cmd('enew | setfiletype yap-after-ft')",
+			"assert(vim.g.ft_order == 'base;after;', 'ftplugin order ' .. tostring(vim.g.ft_order))",
+		}, "\n")
+	)
+end)
+
 test("startup: init runs inside setup(), before the plugin round and config", function()
 	-- lazy.nvim users disable netrw with `vim.g.loaded_netrw` guards that must land before Neovim's
 	-- startup plugin round sources `runtime/plugin/netrwPlugin.vim`. yap runs `init` synchronously in

@@ -29,6 +29,18 @@ local function prepend_rtp(path)
 	vim.o.runtimepath = path .. "," .. rtp
 end
 
+--- Add a package directory and its existing `after/` sibling to 'runtimepath' in native `:packadd` order (main
+--- directory first, then `after/`). `prepend_rtp` moves an existing entry to the front, so calling it for `after/`
+--- first and the main directory second also repairs a reversed pair left by older yap.
+---@param dir string
+local function prepend_plugin_rtp(dir)
+	local after_dir = dir .. "/after"
+	if uv.fs_stat(after_dir) then
+		prepend_rtp(after_dir)
+	end
+	prepend_rtp(dir)
+end
+
 -- Module-level so a rebuilt plan clears the previous plan's preload entries instead of stacking stale trigger closures.
 local installed_preloads = {}
 
@@ -692,14 +704,9 @@ local function build_plan(compiled, opts)
 
 		if entry.dir then
 			-- Add local dirs by exact path. Never `:packadd`: it resolves by basename across 'packpath', so a stale install
-			-- sharing the name wins and the user's dir is silently skipped.
-			prepend_rtp(entry.dir)
-			if phase == "before" or phase == "plugin_round" then
-				local after_dir = entry.dir .. "/after"
-				if uv.fs_stat(after_dir) then
-					prepend_rtp(after_dir)
-				end
-			end
+			-- sharing the name wins and the user's dir is silently skipped. The `after/` sibling goes on 'runtimepath' too,
+			-- as it would through `:packadd`, so after/ftplugin and other `after/` runtime files work after a lazy load.
+			prepend_plugin_rtp(entry.dir)
 			rtp_index = nil
 			if not activate_only and phase ~= "before" then
 				source_glob(entry.dir, "/plugin", "/plugin/**/*.{lua,vim}")
@@ -742,14 +749,8 @@ local function build_plan(compiled, opts)
 					end
 				end
 				if packadd_failed and plugin_dir then
-					vim.opt.rtp:prepend(plugin_dir)
+					prepend_plugin_rtp(plugin_dir)
 					rtp_index = nil
-					if phase == "before" or phase == "plugin_round" then
-						local after_dir = plugin_dir .. "/after"
-						if uv.fs_stat(after_dir) then
-							vim.opt.rtp:prepend(after_dir)
-						end
-					end
 					if phase == "before" then
 						r.sourced = true
 					elseif not activate_only then
