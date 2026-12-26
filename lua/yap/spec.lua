@@ -278,13 +278,29 @@ local function normalize_events(v)
 			if type(item) == "string" then
 				table.insert(result, parse_event_string(item))
 			elseif type(item) == "table" then
-				local events = type(item.event) == "table" and item.event or { item.event }
+				-- An item is either `{ event, pattern }` or a list of event names (lazy.nvim accepts both).
+				local events, explicit_pattern
+				if item.event ~= nil then
+					events = type(item.event) == "table" and item.event or { item.event }
+					explicit_pattern = item.pattern
+				else
+					events = item
+				end
 				for _, ev in ipairs(events) do
-					local parsed = parse_event_string(ev)
-					table.insert(result, {
-						event = parsed.event,
-						pattern = item.pattern or parsed.pattern,
-					})
+					if type(ev) == "string" then
+						local parsed = parse_event_string(ev)
+						local pattern = explicit_pattern
+						if pattern == nil then
+							pattern = parsed.pattern
+						end
+						if type(pattern) == "table" then
+							for _, pat in ipairs(pattern) do
+								table.insert(result, { event = parsed.event, pattern = pat })
+							end
+						else
+							table.insert(result, { event = parsed.event, pattern = pattern })
+						end
+					end
 				end
 			end
 		end
@@ -604,8 +620,8 @@ local function validate_triggers(spec, idx, spec_id)
 					end
 				end
 			end
-			if item.pattern ~= nil and type(item.pattern) ~= "string" then
-				bad(label, "pattern must be a string")
+			if item.pattern ~= nil and type(item.pattern) ~= "string" and not is_string_array(item.pattern) then
+				bad(label, "pattern must be a string or string[]")
 			end
 		end
 
@@ -615,9 +631,24 @@ local function validate_triggers(spec, idx, spec_id)
 			for i, item in ipairs(spec.event) do
 				local label = "event[" .. i .. "]"
 				if type(item) == "table" then
-					check_event_spec(item, label)
+					if item.event == nil and item.pattern == nil then
+						-- Nested list of event names: `{ { "BufReadPre", "BufNewFile" } }`.
+						if item[1] == nil then
+							bad(label, "event list must not be empty")
+						else
+							for j, ev in ipairs(item) do
+								if type(ev) ~= "string" then
+									bad(label .. "[" .. j .. "]", "event must be a string")
+								elseif ev == "" then
+									bad(label .. "[" .. j .. "]", "event must not be empty")
+								end
+							end
+						end
+					else
+						check_event_spec(item, label)
+					end
 				elseif type(item) ~= "string" then
-					bad(label, "must be a string or { event, pattern } table")
+					bad(label, "must be a string, event list, or { event, pattern } table")
 				elseif item == "" then
 					bad(label, "must not be empty")
 				end

@@ -241,6 +241,30 @@ test("compile: glob characters in a name are rejected", function()
 	assert(not ok and tostring(err):find("glob"), tostring(err))
 end)
 
+test("compile: event specs accept pattern arrays and nested event lists", function()
+	local compiled = yap.compile({
+		{
+			"author/patterns",
+			name = "patterns",
+			event = { { event = { "BufReadPost", "BufWritePre" }, pattern = { "*.rs", "*.toml" } } },
+		},
+		{ "author/nested", name = "nested", event = { { "User", "BufNewFile" } } },
+	})
+	local function has_variant(event, pattern, id)
+		for _, variant in ipairs(compiled.routes.events[event] or {}) do
+			if variant.pattern == pattern and vim.tbl_contains(variant.ids, id) then
+				return true
+			end
+		end
+		return false
+	end
+	assert(has_variant("BufReadPost", "*.rs", "patterns"), "first array pattern missing")
+	assert(has_variant("BufReadPost", "*.toml", "patterns"), "second array pattern missing")
+	assert(has_variant("BufWritePre", "*.rs", "patterns"), "event array missing")
+	assert(has_variant("User", nil, "nested"), "nested list event missing")
+	assert(has_variant("BufNewFile", nil, "nested"), "second nested list event missing")
+end)
+
 ---------------------------------------------------------------------------
 -- Installer / lockfile
 ---------------------------------------------------------------------------
@@ -870,6 +894,26 @@ test("extras: setup() registers no command; yap.extras.setup() registers :Yap on
 			"vim.cmd('Yap clean')",
 			"vim.cmd('Yap reload')",
 			"assert(table.concat(calls, ',') == 'status,sync,update:demo,clean,reload', 'dispatched: ' .. table.concat(calls, ','))",
+		}, "\n")
+	)
+end)
+
+test("startup: event pattern arrays route each pattern independently", function()
+	local dir = new_dir("event-patterns")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		"vim.g.pattern_event_loaded = (vim.g.pattern_event_loaded or 0) + 1\n"
+	)
+	run_child(
+		"event-patterns",
+		("yap.setup({ { dir = %q, name = 'event-patterns', event = { { event = 'User', pattern = { 'YapPatOne', 'YapPatTwo' } } } } })"):format(
+			dir
+		),
+		table.concat({
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapPatOther' })",
+			"assert(vim.g.pattern_event_loaded == nil, 'unrelated pattern loaded the plugin')",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapPatOne' })",
+			"assert(vim.g.pattern_event_loaded == 1, 'matching pattern did not load the plugin')",
 		}, "\n")
 	)
 end)
