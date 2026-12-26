@@ -146,24 +146,41 @@ local function scan_dir_names(dir)
 	return set
 end
 
---- The plugin table handed to `init` and `cond` (lazy.nvim passes its
---- LazyPlugin). Only pre-install fields are meaningful.
+--- The plugin table handed to `init`, `cond`, `opts` functions and `config` (lazy.nvim passes its LazyPlugin).
+--- Before installation `dir` is the planned path; `config` overrides it with the actual loaded directory.
 ---@param id string
 ---@param entry YapEntry
 ---@param pack_dir string
+---@param overrides? { dir?: string, manifest_main?: string }
 ---@return table
-local function plugin_view(id, entry, pack_dir)
+local function plugin_view(id, entry, pack_dir, overrides)
 	return {
 		name = id,
-		dir = entry.dir or entry.install_dir or (entry.pkg and (pack_dir .. "/" .. entry.pack_kind .. "/" .. entry.pkg)),
+		dir = (overrides and overrides.dir)
+			or entry.dir
+			or entry.install_dir
+			or (entry.pkg and (pack_dir .. "/" .. entry.pack_kind .. "/" .. entry.pkg)),
 		url = entry.src,
 		lazy = not entry.eager,
 		opts = entry.opts,
 		main = entry.main,
+		manifest_main = overrides and overrides.manifest_main or nil,
 		pkg = entry.pkg,
 		dev = entry.dev,
 		dev_path = entry.dev_path,
 		priority = entry.priority,
+		branch = entry.branch,
+		tag = entry.tag,
+		commit = entry.commit,
+		version = entry.version,
+		pin = entry.pin,
+		enabled = entry.enabled,
+		cond = entry.cond,
+		silent = entry.silent,
+		after = entry.after,
+		build = entry.build,
+		module = entry.module,
+		data = entry.data,
 	}
 end
 
@@ -558,16 +575,7 @@ local function build_plan(compiled, opts)
 				manifest_main = m.main
 			end
 		end
-		local plugin = {
-			name = id,
-			dir = plugin_dir or entry.dir,
-			url = entry.src,
-			pkg = entry.pkg,
-			main = entry.main,
-			manifest_main = manifest_main,
-			opts = entry.opts,
-			lazy = not entry.eager,
-		}
+		local plugin = plugin_view(id, entry, pack_dir, { dir = plugin_dir, manifest_main = manifest_main })
 		local pending = r.pending
 		if pending and pending.hooks_ran then
 			if not (hook_opts and hook_opts.partial) then

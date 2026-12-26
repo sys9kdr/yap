@@ -733,6 +733,31 @@ test("startup: init receives opts, main, pkg and identity from the spec", functi
 	)
 end)
 
+test("startup: config receives the loaded plugin table with spec fields", function()
+	local dir = new_dir("config-view")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "-- config-view\n")
+	run_child(
+		"config-view",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'config-view', priority = 77, silent = true, opts = { x = 9 }, config = function(p, opts)"):format(
+				dir
+			),
+			"  vim.g.config_view = { name = p.name, dir = p.dir, lazy = p.lazy, priority = p.priority, silent = p.silent, x = p.opts and p.opts.x, arg = opts.x, pkg = p.pkg }",
+			"end } })",
+		}, "\n"),
+		table.concat({
+			"local v = vim.g.config_view or {}",
+			"assert(v.name == 'config-view', 'name ' .. tostring(v.name))",
+			("assert(v.dir == %q, 'dir ' .. tostring(v.dir))"):format(dir),
+			"assert(v.lazy == false, 'lazy ' .. tostring(v.lazy))",
+			"assert(v.priority == 77, 'priority ' .. tostring(v.priority))",
+			"assert(v.silent == true, 'silent ' .. tostring(v.silent))",
+			"assert(v.x == 9 and v.arg == 9, 'opts ' .. tostring(v.x) .. '/' .. tostring(v.arg))",
+			"assert(v.pkg == nil, 'local dir pkg ' .. tostring(v.pkg))",
+		}, "\n")
+	)
+end)
+
 test("startup: init runs inside setup(), before the plugin round and config", function()
 	-- lazy.nvim users disable netrw with `vim.g.loaded_netrw` guards that must land before Neovim's
 	-- startup plugin round sources `runtime/plugin/netrwPlugin.vim`. yap runs `init` synchronously in
