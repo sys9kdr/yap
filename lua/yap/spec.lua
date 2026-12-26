@@ -1031,66 +1031,75 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 	end
 
 	-- Probed field by field instead of iterating TRIGGER_FIELDS: the iterator machinery is paid per triggered
-	-- spec and used by none of the four checks in the common case.
-	if type(event) == "function" then
+	-- spec and used by none of the four checks in the common case. Cache each type once per field.
+	local et, ft_t, cmd_t, keys_t = type(event), type(ft_value), type(cmd_value), type(keys_value)
+	if et == "function" then
 		if not allow_functions then
 			trigger_bad(idx, spec_id, "event", "must be a string or array")
 		end
-	elseif event ~= nil and type(event) ~= "string" and type(event) ~= "table" then
+	elseif et ~= "nil" and et ~= "string" and et ~= "table" then
 		trigger_bad(idx, spec_id, "event", "must be a string or array")
-	elseif event == "" then
-		-- Would match everything (FileType "") or raise at plan time.
-		trigger_bad(idx, spec_id, "event", "must not be empty")
-	elseif type(event) == "string" then
-		local reason = unsafe_text_reason(event)
-		if reason then
-			trigger_bad(idx, spec_id, "event", reason)
+	elseif et == "string" then
+		if event == "" then
+			-- Would match everything (FileType "") or raise at plan time.
+			trigger_bad(idx, spec_id, "event", "must not be empty")
+		else
+			local reason = unsafe_text_reason(event)
+			if reason then
+				trigger_bad(idx, spec_id, "event", reason)
+			end
 		end
 	end
-	if type(ft_value) == "function" then
+	if ft_t == "function" then
 		if not allow_functions then
 			trigger_bad(idx, spec_id, "ft", "must be a string or array")
 		end
-	elseif ft_value ~= nil and type(ft_value) ~= "string" and type(ft_value) ~= "table" then
+	elseif ft_t ~= "nil" and ft_t ~= "string" and ft_t ~= "table" then
 		trigger_bad(idx, spec_id, "ft", "must be a string or array")
-	elseif ft_value == "" then
-		trigger_bad(idx, spec_id, "ft", "must not be empty")
-	elseif type(ft_value) == "string" then
-		local reason = unsafe_text_reason(ft_value)
-		if reason then
-			trigger_bad(idx, spec_id, "ft", reason)
+	elseif ft_t == "string" then
+		if ft_value == "" then
+			trigger_bad(idx, spec_id, "ft", "must not be empty")
+		else
+			local reason = unsafe_text_reason(ft_value)
+			if reason then
+				trigger_bad(idx, spec_id, "ft", reason)
+			end
 		end
 	end
-	if type(cmd_value) == "function" then
+	if cmd_t == "function" then
 		if not allow_functions then
 			trigger_bad(idx, spec_id, "cmd", "must be a string or array")
 		end
-	elseif cmd_value ~= nil and type(cmd_value) ~= "string" and type(cmd_value) ~= "table" then
+	elseif cmd_t ~= "nil" and cmd_t ~= "string" and cmd_t ~= "table" then
 		trigger_bad(idx, spec_id, "cmd", "must be a string or array")
-	elseif cmd_value == "" then
-		trigger_bad(idx, spec_id, "cmd", "must not be empty")
-	elseif type(cmd_value) == "string" then
-		local reason = unsafe_text_reason(cmd_value)
-		if reason then
-			trigger_bad(idx, spec_id, "cmd", reason)
+	elseif cmd_t == "string" then
+		if cmd_value == "" then
+			trigger_bad(idx, spec_id, "cmd", "must not be empty")
+		else
+			local reason = unsafe_text_reason(cmd_value)
+			if reason then
+				trigger_bad(idx, spec_id, "cmd", reason)
+			end
 		end
 	end
-	if type(keys_value) == "function" then
+	if keys_t == "function" then
 		if not allow_functions then
 			trigger_bad(idx, spec_id, "keys", "must be a string or array")
 		end
-	elseif keys_value ~= nil and type(keys_value) ~= "string" and type(keys_value) ~= "table" then
+	elseif keys_t ~= "nil" and keys_t ~= "string" and keys_t ~= "table" then
 		trigger_bad(idx, spec_id, "keys", "must be a string or array")
-	elseif keys_value == "" then
-		trigger_bad(idx, spec_id, "keys", "must not be empty")
-	elseif type(keys_value) == "string" then
-		local reason = unsafe_text_reason(keys_value)
-		if reason then
-			trigger_bad(idx, spec_id, "keys", reason)
+	elseif keys_t == "string" then
+		if keys_value == "" then
+			trigger_bad(idx, spec_id, "keys", "must not be empty")
+		else
+			local reason = unsafe_text_reason(keys_value)
+			if reason then
+				trigger_bad(idx, spec_id, "keys", reason)
+			end
 		end
 	end
 
-	if type(event) == "table" then
+	if et == "table" then
 		local function check_event_spec(item, label)
 			local ev = item.event
 			if type(ev) == "string" then
@@ -1217,7 +1226,7 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 		end
 	end
 
-	if type(ft_value) == "table" then
+	if ft_t == "table" then
 		local n = dense_array_len(ft_value)
 		if n == nil then
 			trigger_bad(idx, spec_id, "ft", "must be a string or array (must not be sparse or map-shaped)")
@@ -1237,7 +1246,7 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 			end
 		end
 	end
-	if type(cmd_value) == "table" then
+	if cmd_t == "table" then
 		local n = dense_array_len(cmd_value)
 		if n == nil then
 			trigger_bad(idx, spec_id, "cmd", "must be a string or array (must not be sparse or map-shaped)")
@@ -1258,7 +1267,7 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 		end
 	end
 
-	if type(keys_value) == "table" then
+	if keys_t == "table" then
 		local key_count = dense_array_len(keys_value)
 		if key_count == nil then
 			trigger_bad(
