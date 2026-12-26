@@ -1103,16 +1103,14 @@ for _, rel in ipairs(lua_files) do
 			elseif tag == "field" then
 				local pos = skip_ws(rest, 1)
 				if rest:sub(pos, pos) == "[" then
-					local p = parse_type(rest, pos + 1, refs, line)
-					if p then
-						p = skip_ws(rest, p)
-						if rest:sub(p, p) == "]" then
-							pos = skip_ws(rest, p + 1)
-							if rest:sub(pos, pos) == ":" then
-								pos = skip_ws(rest, pos + 1)
-							end
-						else
-							pos = nil
+					local close = rest:find("]", pos + 1, true)
+					if close then
+						pos = skip_ws(rest, close + 1)
+						if rest:sub(pos, pos) == "?" then
+							pos = skip_ws(rest, pos + 1)
+						end
+						if rest:sub(pos, pos) == ":" then
+							pos = skip_ws(rest, pos + 1)
 						end
 					else
 						pos = nil
