@@ -76,33 +76,40 @@ end
 ---@return table
 function M.state(dir)
 	local out = { id = "yap", dir = dir }
-	local head_ok, head = pcall(git.head, dir)
-	if not head_ok then
+	local ok, err = pcall(function()
+		local head = git.head(dir)
+		out.rev = head
+		local dirty = git.run({ "status", "--porcelain" }, { cwd = dir })
+		if dirty.code ~= 0 then
+			error(dirty.stderr ~= "" and dirty.stderr or "git status failed", 0)
+		end
+		if dirty.stdout ~= "" then
+			out.state = "dirty"
+			return
+		end
+		local branch = current_branch(dir)
+		out.branch = branch
+		local def = git.default_branch(dir)
+		out.default_branch = def
+		if not branch or branch ~= def then
+			out.state = "off-branch"
+			return
+		end
+		local remote = git.run(
+			{ "rev-parse", "--quiet", "--verify", "--end-of-options", "refs/remotes/origin/" .. def },
+			{ cwd = dir }
+		)
+		if remote.code ~= 0 or remote.stdout == "" then
+			out.state = "no-remote-ref"
+			return
+		end
+		out.remote_rev = remote.stdout
+		out.state = remote.stdout == head and "up-to-date" or "behind"
+	end)
+	if not ok then
 		out.state = "error"
-		out.error = tostring(head)
-		return out
+		out.error = tostring(err)
 	end
-	out.rev = head
-	local dirty = git.ok({ "status", "--porcelain" }, { cwd = dir })
-	if dirty ~= "" then
-		out.state = "dirty"
-		return out
-	end
-	local branch = current_branch(dir)
-	out.branch = branch
-	local def = git.default_branch(dir)
-	out.default_branch = def
-	if not branch or branch ~= def then
-		out.state = "off-branch"
-		return out
-	end
-	local remote = git.run({ "rev-parse", "--quiet", "--verify", "origin/" .. def }, { cwd = dir })
-	if remote.code ~= 0 or remote.stdout == "" then
-		out.state = "no-remote-ref"
-		return out
-	end
-	out.remote_rev = remote.stdout
-	out.state = remote.stdout == head and "up-to-date" or "behind"
 	return out
 end
 
@@ -129,20 +136,42 @@ function M.check(dir, opts)
 		return { state = "skipped-" .. st.state, reason = st.error }
 	end
 	-- Only a true fast-forward: the current HEAD must be an ancestor of the fetched default branch.
-	local ff = git.run({ "merge-base", "--is-ancestor", "HEAD", "origin/" .. st.default_branch }, { cwd = dir })
+	local ff = git.run(
+		{ "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/" .. st.default_branch },
+		{ cwd = dir }
+	)
 	if ff.code ~= 0 then
 		return { state = "skipped-diverged", old = st.rev, new = st.remote_rev }
 	end
 	return { state = "update-available", old = st.rev, new = st.remote_rev, branch = st.default_branch }
 end
 
---- Move the checkout to the fetched default-branch tip. Assumes `check` reported `update-available`.
+--- Move the checkout to the fetched default-branch tip. Assumes `check` reported `update-available`, and
+--- revalidates the branch, cleanliness and HEAD before moving so a concurrent edit or branch switch is not clobbered.
 ---@param dir string
 ---@param branch string
+---@param expected_old? string
 ---@return string old_rev, string new_rev
-function M.apply(dir, branch)
+function M.apply(dir, branch, expected_old)
+	if type(branch) ~= "string" or branch == "" then
+		error("self-update aborted: missing branch", 0)
+	end
+	local current = current_branch(dir)
+	if current ~= branch then
+		error(("self-update aborted: checkout branch is %q, expected %q"):format(tostring(current), branch), 0)
+	end
+	local dirty = git.run({ "status", "--porcelain" }, { cwd = dir })
+	if dirty.code ~= 0 then
+		error(("self-update aborted: git status failed: %s"):format(dirty.stderr ~= "" and dirty.stderr or dirty.stdout), 0)
+	end
+	if dirty.stdout ~= "" then
+		error("self-update aborted: working tree is no longer clean", 0)
+	end
 	local old = git.head(dir)
-	git.ok({ "merge", "--ff-only", "--quiet", "origin/" .. branch }, { cwd = dir })
+	if expected_old and old ~= expected_old then
+		error(("self-update aborted: HEAD changed from %s to %s"):format(expected_old:sub(1, 8), old:sub(1, 8)), 0)
+	end
+	git.ok({ "merge", "--ff-only", "--quiet", "--end-of-options", "refs/remotes/origin/" .. branch }, { cwd = dir })
 	git.helptags(dir)
 	return old, git.head(dir)
 end

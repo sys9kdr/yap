@@ -5,9 +5,31 @@ local M = {}
 local uv = vim.uv
 local git_version ---@type vim.Version?
 
+-- Inherited Git variables can redirect object/index/config lookup or point at another worktree. Clear them so an
+-- ambient shell cannot make a checkout appear dirty or fetch from the wrong repository. GIT_CONFIG_COUNT/KEY_n/
+-- VALUE_n are intentionally preserved: callers (and tests) use them for one-shot config such as protocol.file.allow.
+local DANGEROUS_GIT_ENV = {
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_NAMESPACE",
+	"GIT_COMMON_DIR",
+	"GIT_PREFIX",
+	"GIT_SHALLOW_FILE",
+	"GIT_GRAFT_FILE",
+	"GIT_CONFIG_PARAMETERS",
+	"GIT_CONFIG_GLOBAL",
+	"GIT_CONFIG_SYSTEM",
+	"GIT_CONFIG_NOSYSTEM",
+}
+
 local function env()
 	local e = vim.fn.environ()
-	e.GIT_DIR, e.GIT_WORK_TREE = nil, nil
+	for _, name in ipairs(DANGEROUS_GIT_ENV) do
+		e[name] = nil
+	end
 	e.GIT_TERMINAL_PROMPT = "0"
 	return e
 end
@@ -86,9 +108,12 @@ function M.run_parallel(tasks, limit)
 	end
 
 	if remaining > 0 then
-		vim.wait(300000, function()
+		local completed = vim.wait(300000, function()
 			return remaining == 0
 		end, 1)
+		if not completed or remaining > 0 then
+			error(("parallel git tasks timed out with %d worker(s) still running"):format(remaining), 0)
+		end
 	end
 	if first_err then
 		error(first_err, 0)
@@ -150,6 +175,100 @@ local function read_file(path)
 	return data
 end
 
+---@param base string
+---@param path string
+---@return string
+local function resolve_path(base, path)
+	if path:sub(1, 1) == "/" then
+		return path
+	end
+	return vim.fs.normalize(base .. "/" .. path)
+end
+
+--- Resolve a checkout's git dir and common dir, including worktree/submodule `.git` files and `commondir`.
+---@param cwd string
+---@return string? gitdir, string? commondir
+local function git_dirs(cwd)
+	local dotgit = cwd .. "/.git"
+	local stat = uv.fs_lstat(dotgit)
+	if stat and stat.type == "link" then
+		stat = uv.fs_stat(dotgit)
+	end
+	local gitdir
+	if stat and stat.type == "directory" then
+		gitdir = dotgit
+	elseif stat and stat.type == "file" then
+		local data = read_file(dotgit)
+		local line = data and data:match("^([^\n]*)")
+		local path = line and line:match("^gitdir:%s*(.-)%s*$")
+		if not path or path == "" then
+			return nil, nil
+		end
+		gitdir = resolve_path(cwd, path)
+	else
+		return nil, nil
+	end
+	local commondir = gitdir
+	local common = read_file(gitdir .. "/commondir")
+	if common then
+		local path = common:gsub("%s+$", "")
+		if path ~= "" then
+			commondir = resolve_path(gitdir, path)
+		end
+	end
+	return gitdir, commondir
+end
+
+---@param text string
+---@return boolean
+local function config_is_partial(text)
+	local section = ""
+	for line in text:gmatch("[^\n]+") do
+		line = line:gsub("\r$", "")
+		local trimmed = line:match("^%s*(.-)%s*$")
+		if trimmed ~= "" and trimmed:sub(1, 1) ~= "#" and trimmed:sub(1, 1) ~= ";" then
+			if trimmed:sub(1, 1) == "[" then
+				local name = trimmed:match('^%[%s*([^%s%]"]+)')
+				section = name and name:lower() or ""
+			else
+				local key, eq, rest = trimmed:match("^([^%s=]+)%s*(=?)(.*)$")
+				if key then
+					local value = eq == "=" and rest or "true"
+					value = value:gsub("^%s+", ""):gsub("%s+$", "")
+					value = value:gsub("%s*[#;].*$", "")
+					if value:match('^".*"$') then
+						value = value:sub(2, -2)
+					end
+					value = value:lower()
+					if section == "remote" then
+						if key:lower() == "promisor" then
+							if value == "true" or value == "yes" or value == "on" or value == "1" then
+								return true
+							end
+						elseif key:lower() == "partialclonefilter" then
+							if
+								value ~= ""
+								and value ~= "none"
+								and value ~= "false"
+								and value ~= "no"
+								and value ~= "off"
+								and value ~= "0"
+							then
+								return true
+							end
+						end
+					elseif section == "extensions" and key:lower() == "partialclone" then
+						if value ~= "" and value ~= "false" and value ~= "no" and value ~= "off" and value ~= "0" then
+							return true
+						end
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
 ---@param pack_dir string
 ---@return boolean
 local function has_promisor_pack(pack_dir)
@@ -175,12 +294,25 @@ end
 ---@param cwd string
 ---@return boolean
 function M.is_partial(cwd)
-	local dotgit = cwd .. "/.git"
-	local config = read_file(dotgit .. "/config")
-	if config and (config:find("promisor%s*=%s*true") or config:find("partialclonefilter")) then
+	local _, commondir = git_dirs(cwd)
+	if not commondir then
+		return false
+	end
+	local config = read_file(commondir .. "/config")
+	if config and config_is_partial(config) then
 		return true
 	end
-	return has_promisor_pack(dotgit .. "/objects/pack")
+	return has_promisor_pack(commondir .. "/objects/pack")
+end
+
+---@param cwd string
+---@return boolean
+local function has_alternates(cwd)
+	local _, commondir = git_dirs(cwd)
+	if not commondir then
+		return false
+	end
+	return uv.fs_lstat(commondir .. "/objects/info/alternates") ~= nil
 end
 
 ---@param src string
@@ -193,8 +325,15 @@ function M.clone(src, dest, opts)
 	if opts.existing and not M.is_partial(opts.existing) then
 		-- Local clone with hard-linked objects (Git's default for a same-filesystem source). Unlike `--shared`, the new
 		-- repository keeps its objects after the old checkout is deleted, which the transactional swap requires. The
-		-- origin is retargeted because the temporary directory no longer exists after the swap.
-		M.ok({ "clone", "--quiet", "--no-checkout", opts.existing, dest })
+		-- origin is retargeted because the temporary directory no longer exists after the swap. A source that relies on
+		-- objects/info/alternates would have that file copied into the clone, leaving it dependent on the old checkout or
+		-- its alternate; use --no-local in that case so reachable objects are copied instead.
+		local cmd = { "clone", "--quiet", "--no-checkout" }
+		if has_alternates(opts.existing) then
+			cmd[#cmd + 1] = "--no-local"
+		end
+		vim.list_extend(cmd, { opts.existing, dest })
+		M.ok(cmd)
 		M.ok({ "remote", "set-url", "origin", src }, { cwd = dest })
 		return
 	end
@@ -214,7 +353,7 @@ end
 
 ---@param cwd string
 function M.fetch(cwd)
-	local cmd = { "fetch", "--quiet", "--tags", "--force", "--prune" }
+	local cmd = { "fetch", "--quiet", "--tags", "--force", "--prune", "--prune-tags" }
 	if uv.fs_stat(cwd .. "/.gitmodules") then
 		cmd[#cmd + 1] = "--recurse-submodules=yes"
 	end
@@ -223,10 +362,21 @@ function M.fetch(cwd)
 end
 
 ---@param cwd string
+---@param remote? string
+---@return string?
+function M.remote_url(cwd, remote)
+	local res = M.run({ "remote", "get-url", "--", remote or "origin" }, { cwd = cwd })
+	if res.code ~= 0 or res.stdout == "" then
+		return nil
+	end
+	return res.stdout
+end
+
+---@param cwd string
 ---@param ref string
 ---@return string
 function M.rev(cwd, ref)
-	return M.ok({ "rev-list", "-1", ref }, { cwd = cwd })
+	return M.ok({ "rev-list", "-1", "--end-of-options", ref }, { cwd = cwd })
 end
 
 ---@param dotgit string
@@ -306,7 +456,10 @@ function M.default_branch(cwd)
 		return (res.stdout:gsub("^origin/", ""))
 	end
 	for _, b in ipairs({ "main", "master" }) do
-		if M.run({ "rev-parse", "--verify", "--quiet", "origin/" .. b }, { cwd = cwd }).code == 0 then
+		if
+			M.run({ "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/remotes/origin/" .. b }, { cwd = cwd }).code
+			== 0
+		then
 			return b
 		end
 	end
@@ -375,7 +528,7 @@ function M.resolve(entry, cwd, opts)
 		return M.rev(cwd, entry.commit), entry.commit:sub(1, 8)
 	end
 	if entry.tag then
-		return M.rev(cwd, entry.tag), entry.tag
+		return M.rev(cwd, "refs/tags/" .. entry.tag), entry.tag
 	end
 	if entry.version then
 		-- Compiled entries carry the raw range, not a parsed object: only resolution (installer/update) needs it.
@@ -393,11 +546,11 @@ function M.resolve(entry, cwd, opts)
 				0
 			)
 		end
-		return M.rev(cwd, tag), tag
+		return M.rev(cwd, "refs/tags/" .. tag), tag
 	end
 	if entry.branch then
-		local ref = "origin/" .. entry.branch
-		local res = M.run({ "rev-list", "-1", ref }, { cwd = cwd })
+		local ref = "refs/remotes/origin/" .. entry.branch
+		local res = M.run({ "rev-list", "-1", "--end-of-options", ref }, { cwd = cwd })
 		if res.code ~= 0 or res.stdout == "" then
 			local branches = M.branches(cwd)
 			error(
@@ -418,7 +571,7 @@ function M.resolve(entry, cwd, opts)
 	end
 	local branch = fast_branch or M.default_branch(cwd)
 	if branch ~= "HEAD" then
-		local res = M.run({ "rev-list", "-1", "origin/" .. branch }, { cwd = cwd })
+		local res = M.run({ "rev-list", "-1", "--end-of-options", "refs/remotes/origin/" .. branch }, { cwd = cwd })
 		if res.code == 0 and res.stdout ~= "" then
 			return res.stdout, branch
 		end
@@ -454,14 +607,26 @@ end
 ---@param cwd string
 ---@param rev string
 function M.checkout(cwd, rev)
-	M.ok({ "checkout", "--quiet", rev }, { cwd = cwd })
+	M.ok({ "checkout", "--quiet", "--end-of-options", rev, "--" }, { cwd = cwd })
 	M.post_checkout(cwd)
 end
 
 ---@param cwd string
 function M.helptags(cwd)
 	local doc = cwd .. "/doc"
-	if not uv.fs_stat(doc) then
+	-- `doc` must be a real directory inside the checkout: a symlink there could make us delete/write `tags` outside
+	-- the repository. lstat rejects symlinks, and realpath containment rejects paths that resolve elsewhere.
+	local stat = uv.fs_lstat(doc)
+	if not stat or stat.type ~= "directory" then
+		return
+	end
+	local root_real = uv.fs_realpath(cwd)
+	local doc_real = uv.fs_realpath(doc)
+	if not root_real or not doc_real then
+		return
+	end
+	local prefix = root_real == "/" and "/" or (root_real .. "/")
+	if not vim.startswith(doc_real, prefix) then
 		return
 	end
 	vim.fn.delete(doc .. "/tags")
