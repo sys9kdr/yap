@@ -566,50 +566,35 @@ end
 ---@param callback fun()?
 ---@param opts table
 local function set_keymap(mode, lhs, rhs, callback, opts)
+	-- opts is always freshly built by key_map_opts/record cleanup, so normalize it in place instead of allocating a
+	-- second API option table for every startup trigger map.
 	local noremap = opts.noremap
 	if opts.remap ~= nil then
 		noremap = not opts.remap
+		opts.remap = nil
 	end
 	if noremap == nil then
 		noremap = true
 	end
-	local api_opts = { noremap = noremap }
-	if opts.desc ~= nil then
-		api_opts.desc = opts.desc
+	opts.noremap = noremap
+	if opts.replace_keycodes == nil and opts.expr then
+		opts.replace_keycodes = true
 	end
-	if opts.silent ~= nil then
-		api_opts.silent = opts.silent
-	end
-	if opts.nowait ~= nil then
-		api_opts.nowait = opts.nowait
-	end
-	if opts.expr ~= nil then
-		api_opts.expr = opts.expr
-	end
-	if opts.script ~= nil then
-		api_opts.script = opts.script
-	end
-	if opts.replace_keycodes ~= nil then
-		api_opts.replace_keycodes = opts.replace_keycodes
-	elseif opts.expr then
-		api_opts.replace_keycodes = true
-	end
-	if opts.unique ~= nil then
-		api_opts.unique = opts.unique
-	end
+	local buf = opts.buffer
+	opts.buffer = nil
 	if callback ~= nil then
-		api_opts.callback = callback
+		opts.callback = callback
 		rhs = ""
 	elseif type(rhs) == "function" then
-		api_opts.callback = rhs
+		opts.callback = rhs
 		rhs = ""
 	else
 		rhs = rhs or ""
 	end
-	if opts.buffer then
-		vim.api.nvim_buf_set_keymap(opts.buffer, mode, lhs, rhs, api_opts)
+	if buf then
+		vim.api.nvim_buf_set_keymap(buf, mode, lhs, rhs, opts)
 	else
-		vim.api.nvim_set_keymap(mode, lhs, rhs, api_opts)
+		vim.api.nvim_set_keymap(mode, lhs, rhs, opts)
 	end
 end
 
@@ -2338,11 +2323,8 @@ local function build_plan(compiled, opts)
 					end
 				end
 				if #active_ids > 0 then
-					local group_id = table.concat({
-						lhs:find("[<>]") and vim.api.nvim_replace_termcodes(lhs, true, true, true) or lhs,
-						entry.mode,
-						entry.ft and table.concat(entry.ft, "\0") or "",
-					}, "\0")
+					local canon = lhs:find("[<>]") and vim.api.nvim_replace_termcodes(lhs, true, true, true) or lhs
+					local group_id = canon .. "\0" .. entry.mode .. "\0" .. (entry.ft and table.concat(entry.ft, "\0") or "")
 					local group_entry = key_groups[group_id]
 					if not group_entry then
 						group_entry = {
@@ -2427,20 +2409,72 @@ local function build_plan(compiled, opts)
 		end
 
 		-- compile already expands a `mode` array, so a takeover below touches only its own mode.
-		for _, group_entry in ipairs(key_order) do
+		local function install_key(group_entry, buf)
 			local lhs = group_entry.lhs
 			local mode = group_entry.mode
 			local rhs = group_entry.rhs
-			-- A variant whose plugins are all disabled gets no map at all, not even the trigger: lazy.nvim never enables
-			-- handlers for a disabled plugin (parity, #30).
-			local ids = {}
-			for _, id in ipairs(group_entry.ids) do
-				if enabled_ok[id] and cond_ok[id] then
-					table.insert(ids, id)
+			local ids = group_entry.ids
+			local is_static = type(rhs) == "string" and (rhs == "" or rhs:lower() == "<nop>")
+			if is_static then
+				-- lazy.nvim: an empty rhs / <nop> is a static no-op mapping, not a load trigger.
+				local key_opts = key_map_opts(group_entry, buf, true)
+				set_keymap(mode, lhs, rhs, nil, key_opts)
+				table.insert(installed_keys, {
+					mode = mode,
+					lhs = lhs,
+					desc = group_entry.desc,
+					buf = buf,
+					rhs = rhs,
+				})
+				return
+			end
+			-- A takeover map only exists to load the plugin. Once every plugin behind it is loaded, expose the
+			-- declared rhs as a normal mapping (or nothing when there is no rhs), matching lazy.nvim's handler
+			-- removal; otherwise a new buffer would overwrite the plugin's own ftplugin mapping (issue #100).
+			local processed = true
+			for _, id in ipairs(ids) do
+				local r = loader.by_id[id]
+				if not (r and r.processed) then
+					processed = false
+					break
 				end
 			end
-			if #ids > 0 and rhs ~= false then
-				group_entry.ids = ids
+			if processed then
+				if rhs == nil then
+					return
+				end
+				set_keymap(mode, lhs, rhs, nil, key_map_opts(group_entry, buf, true))
+				table.insert(installed_keys, {
+					mode = mode,
+					lhs = lhs,
+					desc = group_entry.desc,
+					buf = buf,
+					rhs = rhs,
+					callback = type(rhs) == "function" and rhs or nil,
+				})
+				return
+			end
+			local key_opts = key_map_opts(group_entry, buf, false)
+			local function trigger()
+				require("yap.internal.dispatch").keys(load_with_deps, mode, lhs, ids, rhs, buf, defer_replay)
+			end
+			local record = {
+				mode = mode,
+				lhs = lhs,
+				desc = key_opts.desc,
+				buf = buf,
+				rhs = rhs,
+				callback = trigger,
+				silent = group_entry.silent,
+			}
+			table.insert(installed_keys, record)
+			table.insert(group_entry.trigger_maps, record)
+			set_keymap(mode, lhs, nil, trigger, key_opts)
+		end
+
+		for _, group_entry in ipairs(key_order) do
+			local ids = group_entry.ids
+			if #ids > 0 and group_entry.rhs ~= false then
 				group_entry.trigger_maps = {}
 				for _, id in ipairs(ids) do
 					local list = key_groups_by_id[id]
@@ -2450,65 +2484,6 @@ local function build_plan(compiled, opts)
 					end
 					list[#list + 1] = group_entry
 				end
-				local function all_processed()
-					for _, id in ipairs(ids) do
-						local r = loader.by_id[id]
-						if not (r and r.processed) then
-							return false
-						end
-					end
-					return true
-				end
-				local function install(buf)
-					local is_static = type(rhs) == "string" and (rhs == "" or rhs:lower() == "<nop>")
-					if is_static then
-						-- lazy.nvim: an empty rhs / <nop> is a static no-op mapping, not a load trigger.
-						local key_opts = key_map_opts(group_entry, buf, true)
-						set_keymap(mode, lhs, rhs, nil, key_opts)
-						table.insert(installed_keys, {
-							mode = mode,
-							lhs = lhs,
-							desc = group_entry.desc,
-							buf = buf,
-							rhs = rhs,
-						})
-						return
-					end
-					-- A takeover map only exists to load the plugin. Once every plugin behind it is loaded, expose the
-					-- declared rhs as a normal mapping (or nothing when there is no rhs), matching lazy.nvim's handler
-					-- removal; otherwise a new buffer would overwrite the plugin's own ftplugin mapping (issue #100).
-					if all_processed() then
-						if rhs == nil then
-							return
-						end
-						set_keymap(mode, lhs, rhs, nil, key_map_opts(group_entry, buf, true))
-						table.insert(installed_keys, {
-							mode = mode,
-							lhs = lhs,
-							desc = group_entry.desc,
-							buf = buf,
-							rhs = rhs,
-							callback = type(rhs) == "function" and rhs or nil,
-						})
-						return
-					end
-					local key_opts = key_map_opts(group_entry, buf, false)
-					local function trigger()
-						require("yap.internal.dispatch").keys(load_with_deps, mode, lhs, ids, rhs, buf, defer_replay)
-					end
-					local record = {
-						mode = mode,
-						lhs = lhs,
-						desc = key_opts.desc,
-						buf = buf,
-						rhs = rhs,
-						callback = trigger,
-						silent = group_entry.silent,
-					}
-					table.insert(installed_keys, record)
-					table.insert(group_entry.trigger_maps, record)
-					set_keymap(mode, lhs, nil, trigger, key_opts)
-				end
 				if group_entry.ft then
 					-- lazy.nvim installs the buffer-local map only in buffers of the declared filetype(s), and does not
 					-- retrofit buffers that already had it.
@@ -2516,11 +2491,11 @@ local function build_plan(compiled, opts)
 						group = routes_group,
 						pattern = group_entry.ft,
 						callback = function(ev)
-							install(ev.buf)
+							install_key(group_entry, ev.buf)
 						end,
 					})
 				else
-					install(nil)
+					install_key(group_entry, nil)
 				end
 			end
 		end
