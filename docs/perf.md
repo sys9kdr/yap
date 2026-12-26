@@ -421,3 +421,16 @@ plugin floor dominates) and ~3.5ms under lazy.nvim, plus a failure path that
 costs yap ~0ms where vim.pack costs hundreds. The honest headline stays:
 **feature parity with triggers at vim.pack-level startup cost, then strictly
 better when anything goes wrong.**
+
+## Compatibility additions: startup-cost check (2026-12-26)
+
+A batch of lazy.nvim compatibility fixes landed after `8dff158` (disabled inline
+dependency pruning, key-trigger replay through the active mapping, automatic
+`require()` loading for lazy plugins, lazy colorscheme selection, local eager
+dependency source ordering, and the remaining key map options). The auto-module
+searcher runs only after a normal loader miss, the colorscheme hook is one
+autocmd, and the compile/verdict bookkeeping stays off dependency-free specs.
+An interleaved fresh-process A/B against `8dff158` with the real bench config
+(`vim.loader` warm, `NVIM STARTED`, n=31) measured 8.11ms median / 7.54ms min
+before and 8.17ms median / 7.25ms min after: +0.06ms median, inside this host's
+run-to-run noise (minimum improved). No startup win is claimed for this batch.
