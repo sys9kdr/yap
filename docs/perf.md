@@ -7,10 +7,11 @@ its behavior when the shared path *fails*. This document records the benchmark
 plan (single comparison target: `vim.pack`) and the optimization strategy for
 making yap measurably faster than `vim.pack`, not just feature-equivalent.
 
-Status: S1 measured (see "Result: S1 steady-state warm" below). The exploratory
-run of the real 21-spec config below predates that (medians of 13 interleaved
-`--startuptime` rounds, headless, `NVIM STARTED`) and is kept for the columns
-the S1 run does not include:
+Status: S1 measured (see "Result: S1 steady-state warm" below). Numbers below are
+dated measurements from the indicated runs; behavior notes were updated where later changes
+superseded the original strategy. The exploratory run of the real 21-spec config below predates
+that (medians of 13 interleaved `--startuptime` rounds, headless, `NVIM STARTED`) and is kept for
+the columns the S1 run does not include:
 
 | column                     | median | note                              |
 |----------------------------|--------|-----------------------------------|
@@ -72,7 +73,9 @@ pre-seeded by copy; no network allowed in any timed round.
   timeout is the headline, and it reproduces on every startup.*
 - **S3b offline** — no network route (`GIT_PROXY_COMMAND=/bin/false` or
   `GIT_ALLOW_PROTOCOL=file`): vim.pack still probes/installs depending on
-  lock state; yap reads lock+manifest only. Startup delta expected ~0 for
+  lock state; yap does no network or install work and does not read the
+  lockfile at startup (its manifest is read lazily only when main-module
+  resolution or after/plugin sourcing needs it). Startup delta expected ~0 for
   yap.
 
 ### Reporting
@@ -82,12 +85,16 @@ breakdown line per manager (its own sourcing time from `--startuptime`).
 Noise protocol: interleaved rounds, discard first round, re-run S1 after
 any env edit; medians only if min–median spread < 0.5ms.
 
-## Optimization strategy (beat vim.pack's hot path to the ground)
+## Optimization strategy (historical: beat vim.pack's hot path to the ground)
 
-`vim.pack.add()` per startup: reads+validates lock, per spec checks src match
-and status, registers, collects per-plugin errors, may write lock, may run
-git. yap's startup path must reduce to: read one small precomputed file,
-stat/fingerprint the pack dir once, prepend rtp, register autocmds.
+This was the original optimization plan. Several items were later implemented and rejected by
+measurement (the plan snapshot and install fingerprint); the shipped startup path is recorded in
+the step log below. At the time, `vim.pack.add()` per startup: reads+validates lock, per spec
+checks src match and status, registers, collects per-plugin errors, may write lock, may run git.
+The target for yap's startup path was: read one small precomputed file, stat/fingerprint the pack
+dir once, prepend rtp, register autocmds. Current yap instead compiles specs and builds the plan
+directly with only `yap`, `yap.spec` and `yap.plan` on the hot require path (no persistent plan
+cache and no startup install fingerprint).
 
 Ordered by expected saving (current yap overhead budget ≈ 1.2ms self cost):
 
@@ -112,10 +119,11 @@ Ordered by expected saving (current yap overhead budget ≈ 1.2ms self cost):
    7.69ms, i.e. noise. The change also introduced stale-set edge cases for
    mid-session installs. With the plan snapshot also rejected (negative
    result below), this is not worth doing at all.)*
-   Steady-state verification must be: one `vim.uv.fs_scandir` per of
-   `start/`/`opt/` (2 syscalls + names) compared against the cached name
-   set, instead of N `fs_stat`/`isdirectory` calls. Per-plugin stat only in
-   the fallback path.
+   This is not current behavior: startup does not fingerprint installs or scan
+   `start/`/`opt/` eagerly; missing installs surface on activation or `status()`
+   (see S3). The rejected sketch was: one `vim.uv.fs_scandir` per `start/`/`opt/`
+   (2 syscalls + names) compared against a cached name set, instead of N
+   `fs_stat`/`isdirectory` calls, with per-plugin stat only in the fallback path.
 
 3. **Hot module diet (target: require 0.61 → ≤0.30ms).**
    One small `yap/init.lua` hot path that requires only the compile/register
@@ -125,11 +133,17 @@ Ordered by expected saving (current yap overhead budget ≈ 1.2ms self cost):
    helpers over `vim.tbl_*`/`vim.deepcopy`/`vim.iter` in the hot loop; those
    pull the big `vim._.*` modules. Measure the require graph with
    `--startuptime` + `package.loaded` diff before cutting, don't guess.
+   **Current result:** the startup audit enforces the hot-path allowlist
+   `yap`, `yap.spec`, `yap.plan`; `yap.internal.loader` was inlined into
+   `yap.plan` and removed; `installer`, `git`, `lock`, `manifest`, `semver`,
+   `commands`, `path`, `plan_cold`, `mainmod`, `diag` and `dispatch` stay off
+   the startup path (manifest is required lazily only when needed).
 
-4. **Lock off the hot path.** Startup should read the manifest (what is on
-   disk) and the cache only; `yap-lock.json` is only needed by sync/update/
-   status. If a future revision wants lock info at startup, it goes through
-   the cache, never raw `io.open`+decode in `setup()`.
+4. **Lock off the hot path.** Done: startup never reads `yap-lock.json`; it is
+   only needed by sync/update/status. The install-time manifest is read lazily
+   only when main-module resolution or after/plugin sourcing needs it. No
+   persistent plan cache exists (the snapshot was reverted below), so nothing
+   else is read at startup.
 
 5. **Allocation discipline in compile.** Reuse metatables for trigger
    descriptors, avoid per-spec temporary tables where keys are enumerable
@@ -327,7 +341,8 @@ this box drifts ~1.5ms between sessions:
 yap does not notice at startup: `setup()` performs no filesystem install and
 no network work, so the deleted directory costs +0.1ms (inside noise) and the
 missing plugin reports itself at activation (`plugin cmp-buffer is not
-installed; run require('yap').sync()`) or via `:Yap status`.
+installed; run require('yap').sync()`) or through `yap.status()` (`:Yap status` after opting into
+the optional command).
 
 `vim.pack.add()` goes the other way. Its call chain is
 `add → lock_read → lock_sync → install_list → run_list → async_join_run_wait`:
@@ -397,9 +412,9 @@ warning-only paths additionally change the diagnostics contract. Reverted.
   the plugin's reason to exist is native `start`/`opt`).
 - No deferred/async trigger registration behind `UserBusy` — a trigger that
   misses its window is a correctness bug, not a perf win.
-- No skipping manifest verification to save the fingerprint; S3 exists
-  precisely to keep that honest, and the target is that verification costs
-  ≤0.05ms via strategy 2.
+- No skipping install-time manifest generation to save work: the manifest is
+  built during sync/update/clean, and startup does not verify it or fingerprint
+  installs. S3 exists to keep the missing-install failure path honest.
 - No LuaJIT bytecode files committed to disk for the cache *by default*
   (version-fragile); `string.dump` output only inside the session, and only
   if the plain Lua-chunk cache proves >0.05ms on its own.
@@ -412,15 +427,16 @@ warning-only paths additionally change the diagnostics contract. Reverted.
   stays expressible). A shared dispatcher would add Lua indirection to buy
   back nothing.
 
-### Expected end state
+### Expected end state (historical target)
 
-Steady-state yap self cost ≈ 0.5ms (cache hit: load chunk + scandir
-fingerprint + rtp + autocmds) vs vim.pack's always-recompute path; roughly
-2.2ms of yap-attributable startup total (from today's ~2.7ms — the shared
-plugin floor dominates) and ~3.5ms under lazy.nvim, plus a failure path that
-costs yap ~0ms where vim.pack costs hundreds. The honest headline stays:
-**feature parity with triggers at vim.pack-level startup cost, then strictly
-better when anything goes wrong.**
+This section recorded the pre-implementation target: steady-state yap self cost ≈ 0.5ms from a
+cache hit (load chunk + scandir fingerprint + rtp + autocmds) vs vim.pack's always-recompute path,
+plus a failure path that costs yap ~0ms where vim.pack costs hundreds. The plan snapshot and
+install fingerprint that this assumed were rejected by measurement (see the negative results
+above); current yap has no persistent plan cache or startup install fingerprint, and its actual
+measured numbers are in the dated result sections below. The honest headline stays:
+**feature parity with triggers at vim.pack-level startup cost, then strictly better when anything
+goes wrong.**
 
 ## Compatibility additions: startup-cost check (2026-12-26)
 
@@ -552,6 +568,10 @@ step ran the suite and was kept only when it reduced startup work or fixed a con
 | `65a2a1d` | avoid assigning unused nil fields in registry entries | jit.off compile microbench ~-6µs |
 | `bd0ade1` | move cold planner path helpers to `yap.internal.plan_cold` (reusing `internal/path`) | phase A/B n=151: require_all ~-3.4µs |
 | `c1ba2d0` | skip pre-pass source resolution for non-renamed top-level specs | phase A/B n=101: compile ~-3µs |
+
+After that table, `a794ede` removed the leftover `yap.internal.loader` module once load state lived
+in `yap.plan`; no startup delta is claimed for the cleanup. The startup audit's hot-path allowlist
+is exactly `yap`, `yap.spec`, `yap.plan`.
 
 A correctness issue surfaced while profiling the real bench config: an eager package that was
 still physically under `opt/` (kind changed but not yet synced) was treated as a native

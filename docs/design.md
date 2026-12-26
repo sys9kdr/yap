@@ -79,7 +79,9 @@ Its fundamental rule is:
 The loader does not implement its own `plugin/` loader, runtimepath manager, or general-purpose script sourcing mechanism.
 
 The only loader-side special cases are the `after/plugin` compatibility handling described in
-section 7 and pre-sourcing `ftdetect/` for lazy filetype triggers (section 6).
+section 7, pre-sourcing `ftdetect/` for lazy filetype triggers (section 6), and explicit sourcing
+for package paths whose literal `$`/glob characters Neovim's native runtime lookup cannot resolve
+(section 6).
 
 ---
 
@@ -87,9 +89,11 @@ section 7 and pre-sourcing `ftdetect/` for lazy filetype triggers (section 6).
 
 The public interface consists of Lua functions.
 
-No user-facing command interface is required.
+The Lua API is the primary interface; `setup()` registers no user command.
+`require("yap.extras").setup()` opts in to the optional `:Yap` command (`use_command` defaults to
+`true`; `{ use_command = false }` opts out).
 
-### `setup(specs)`
+### `setup(specs, opts?)`
 
 Register plugin specifications and configure the runtime.
 
@@ -113,12 +117,14 @@ Responsibilities:
 - Register lazy-loading triggers.
 - Make installed `start` and `opt` packages available through Neovim's package mechanism.
 - Avoid unnecessary network and filesystem operations.
+- Roll back partial plan state and `packpath`/`runtimepath` edits if compilation or plan application
+  fails, leaving any previously committed plan active.
 
 `setup()` should be safe to call during ordinary Neovim startup.
 
 It should not perform remote Git operations.
 
-### `sync()`
+### `sync(opts?)`
 
 Synchronize the installed plugins with the declared specifications.
 
@@ -126,15 +132,22 @@ Responsibilities:
 
 - Install missing plugins.
 - Resolve dependencies.
-- Update installation metadata.
+- Update installation metadata only when HEAD satisfies the declared constraint.
 - Update the lockfile.
 - Remove stale temporary installation directories.
+- Treat the locked revision as authoritative: report a checkout/lock mismatch instead of rewriting
+  or relocating it; report failures per plugin while persisting successful installs.
 
-### `update()`
+### `update(names?, opts?)`
 
 Update installed plugins according to their declared revision constraints.
 
 The operation should preserve the previous working installation when an update fails.
+
+It also installs missing plugins, supports `offline`, `force`, `force_pin` and
+`target = "lockfile"` (revert to the recorded revision; skips self-update), and leaves local
+modifications and untracked files alone on a same-revision update unless tracked files are
+missing, in which case it repairs the checkout.
 
 When yap itself was installed as a git clone (the documented layout), `update()`
 also fast-forwards yap's own checkout, but only from a clean tree on the default
@@ -152,14 +165,16 @@ Return information about the current installation state.
 
 Possible information:
 
-- Installed plugins.
-- Missing plugins.
-- Revision mismatches.
-- Pending updates.
-- Invalid specifications.
-- Failed installations.
+- Installed plugins, local checkouts, and their states (ok, mismatch, missing, unmanaged,
+  unlocked, error, local).
+- Lockfile source/revision mismatches and stale lock entries.
+- Failed installations and invalid checkouts.
+- yap's own offline checkout state (`up-to-date`, `behind`, `dirty`, `off-branch`,
+  `no-remote-ref` or error).
+- Summary counts.
 
-The API should return structured Lua data rather than requiring users to parse command output.
+The API is offline (no fetch) and should return structured Lua data rather than requiring users to
+parse command output.
 
 ---
 
@@ -181,23 +196,31 @@ The first positional value is the repository identifier.
 
 | Field | Purpose |
 |---|---|
-| `[1]` | Repository URL or identifier |
-| `url` | Explicit repository URL |
-| `name` | Plugin identity |
-| `dir` | Installation directory override |
-| `branch` | Git branch |
-| `tag` | Git tag |
-| `commit` | Specific commit |
-| `lazy` | Whether the plugin is lazy-loaded |
-| `dependencies` | Plugin dependencies |
-| `event` | Event triggers |
-| `cmd` | Command triggers |
-| `ft` | Filetype triggers |
-| `keys` | Keymap triggers |
-| `build` | Build command/file/function run in the checkout on install/update |
-| `init` | Initialization callback |
-| `opts` | Configuration options |
-| `config` | Configuration callback |
+| `[1]` / `url` | Repository URL or identifier |
+| `name` | Plugin identity, lockfile key and install directory name |
+| `dir` | Local checkout loaded in place; never installed or updated |
+| `branch`, `tag`, `commit` | Git revision (`commit` > `tag` > `version` > `branch`) |
+| `version` | Semver range; greatest matching tag |
+| `pin` | Exclude from `update()` unless `force_pin` |
+| `lazy` | `false` forces eagerness; a trigger makes the plugin lazy |
+| `dependencies` | Plugin ids activated before the dependent |
+| `after` | Additional load-ordering dependencies |
+| `event`, `cmd`, `ft`, `keys` | Lazy triggers: string, list, or `fun(plugin, values)` |
+| `module` | Explicit Lua/C module trigger(s); `false` disables auto-require |
+| `init` | Runs synchronously inside `setup()`, before anything loads |
+| `opts` | Passed to `require(main).setup(opts)` unless `config` is given |
+| `config` | `function`, or `true` for the default `setup(opts)` |
+| `main` | Module for `opts`/`config = true` (defaults to plugin id) |
+| `build` | Shell command, `:` command, `.lua` file, list or function run in the checkout |
+| `dev`, `dev_path` | Use a local development checkout |
+| `enabled`, `cond` | Boolean or function; a false verdict skips loading and installation |
+| `priority` | Eager load order, higher first (default `50`) |
+| `silent` | Suppress non-fatal warnings/diagnostics attributable to this plugin |
+| `data` | Arbitrary user data passed through to the plugin table |
+
+`dir`, `dev`, or a `[1]` starting with `/`, `~` or `.` is a local checkout loaded in place and
+never installed or updated. A spec without a trigger is eager (`start`); one with a trigger is
+lazy (`opt`), unless `lazy = false`.
 
 This is a deliberately limited subset inspired by common plugin manager specifications.
 
@@ -205,9 +228,16 @@ It is not intended to be a drop-in replacement for lazy.nvim.
 
 ### Specification policy
 
-- Unknown fields should be handled consistently and preferably reported.
-- Names must be stable and unique.
+- Unknown fields are ignored. Known lazy.nvim fields with no equivalent (`optional`, `import`,
+  `specs`, `submodules = false`) are reported once per field per compile unless `silent = true`;
+  `config = { ... }` is rejected with a migration hint.
+- Names must be stable and unique, with no path separators, whitespace, Vim glob metacharacters,
+  or reserved `.yap-tmp-`/`.yap-old-` markers.
 - Installation identity must not depend on the current directory layout.
+- `silent = true` suppresses non-fatal diagnostics and warnings attributable to the plugin
+  (compile diagnostics such as unsupported fields, missing `after` targets, dropped key options,
+  local build warnings and failed trigger functions, plus runtime missing-plugin, init/config/
+  enabled/cond/load and command-dispatch warnings). Fatal validation errors still raise.
 - `opts` merging and implicit configuration conventions are not required.
 - Function serialization is not supported.
 
@@ -234,7 +264,9 @@ Non-lazy plugins are installed under `start`.
 
 Neovim handles their normal startup loading.
 
-yap does not manually source their `plugin/` or `after/plugin/` files.
+For ordinary paths yap does not manually source their `plugin/` or `after/plugin/` files; package
+paths containing `$` or glob bracket/brace characters that Neovim's native lookup cannot resolve
+are sourced explicitly (section 6).
 
 ### `opt`
 
@@ -329,9 +361,10 @@ cleaned up and their load record is cleared, so a later reload that re-enables t
 and configure it again. `init` runs at most once per plugin id per process and `User
 VeryLazy` is emitted at most once per process, including across reloads.
 
-`setup()` and `reload()` are transactional with respect to plan state: if compilation or plan application fails,
-newly added trigger groups, keymaps, command stubs, module preloads/searcher state, loader records and
-'packpath'/'runtimepath' edits are rolled back, and the previously committed plan (if any) remains active.
+`setup()` and `reload()` are transactional with respect to plan state: if compilation or plan
+application fails, newly added trigger augroups, keymaps, command stubs, module preloads/searcher
+state, loader records and `packpath`/`runtimepath` edits are rolled back, and the previously
+committed plan (if any) remains active (with `get_compiled()` unchanged).
 
 An event or key trigger that fires during `init.lua` activates the plugin with the startup-safe
 `:packadd!` path and defers its replay (event handlers, declared key rhs, or plugin mapping) until
@@ -383,18 +416,28 @@ exactly-once execution of arbitrary detection scripts is not guaranteed.
 `ft` values use Neovim FileType autocmd pattern semantics: comma-separated alternatives
 (`"lua,vim"`) and globs (`"lua*"`) are matched in addition to exact filetype names.
 
-### Path characters and module auto-loading
+### Paths, escaping and module auto-loading
 
-Local `dir` paths are treated literally when yap sources `plugin/`, `ftdetect/` and
+`pack_dir` is expanded (`~`), normalized, and if relative made absolute once when `setup()` runs;
+`reload()` keeps that anchored root even if the working directory changes. A `pack_dir` containing
+`$`, `#`, `%`, commas or glob metacharacters is escaped when yap adds its `site` directory to
+'packpath' and when it updates 'runtimepath' (as is yap's own `<root>/after` hook path).
+
+Package directories are treated literally when yap sources `plugin/`, `ftdetect/` and
 `after/plugin/` files and when it updates 'runtimepath': `$`, `#`, `%`, commas and glob
-metacharacters are escaped. Neovim's own runtime-file lookup still expands `$VAR` in
-'runtimepath' entries and can fail to resolve entries containing `$` or glob bracket/brace
-characters, so runtime files Neovim resolves itself (such as `:colorscheme`, module `require()`,
-and `nvim_get_runtime_file`) are not reliably available from such a directory; yap's explicit
-sourcing of those three directories is unaffected. This also applies to eager/init-time local
-plugins whose `init`/`config` or lazy module auto-load relies on Neovim's native lookup: use a
-path without `$` or glob bracket/brace characters when native `require()`/`:colorscheme`
-resolution from the plugin directory is required.
+metacharacters are escaped. This covers both local `dir`/`dev` checkouts and managed installs under
+a special-character `pack_dir`. When a package directory contains `$` or glob bracket/brace
+characters (`[`, `]`, `{`, `}`) that Neovim's native lookup cannot resolve, yap explicitly sources
+its `plugin/`, `ftdetect/` and `after/plugin/` files for both local and managed packages instead of
+relying on the native pass.
+
+Neovim's own runtime-file lookup still expands `$VAR` in 'runtimepath' entries and can fail to
+resolve entries containing `$` or glob bracket/brace characters, so runtime files Neovim resolves
+itself (such as `:colorscheme`, module `require()`, and `nvim_get_runtime_file`) are not reliably
+available from such a directory; yap's explicit sourcing of those three directories is unaffected.
+This also applies to eager/init-time plugins whose `init`/`config` or lazy module auto-load relies
+on Neovim's native lookup: use a path without `$` or glob bracket/brace characters when native
+`require()`/`:colorscheme` resolution from the plugin directory is required.
 
 Requiring a module provided by an unloaded lazy plugin auto-loads the plugin for `.lua`,
 `init.lua`, `.so` and `.dll` modules under `lua/`. A plugin with `module = false` opts out;
@@ -454,7 +497,8 @@ This is the behavior yap needs to account for.
 
 ### Policy
 
-**`start` packages are entirely delegated to Neovim.**
+**`start` packages are delegated to Neovim** (except literal special-character paths that
+Neovim's runtime lookup cannot resolve; see section 6).
 
 **`opt` packages receive per-plugin `after/plugin` handling when activated.**
 
@@ -515,10 +559,11 @@ It should be independent of the runtime package state.
 
 At minimum:
 
-- Plugin identity.
-- Repository URL.
-- Resolved revision.
-- Relevant revision constraints.
+- Plugin identity (`plugins[id]`).
+- Repository URL (`src`).
+- Resolved revision (`rev`).
+- Relevant revision constraints (`version`, `branch`, `tag`, `commit`, `pin`).
+- Top-level format version (`version = 1`).
 - Installation metadata required for reproducible synchronization.
 
 The lockfile should not store:
@@ -534,6 +579,12 @@ The lockfile should not store:
 - Updates should only modify relevant entries.
 - The lockfile should be suitable for version control.
 - Runtime state must never be inferred from lockfile contents.
+- Writes are atomic and guarded against overwriting a lockfile changed on disk since it was read.
+- `sync()` treats the locked revision as authoritative: an installed checkout whose HEAD differs
+  from the locked revision, or a newly declared constraint HEAD does not satisfy, is reported as a
+  failure and neither moved nor re-locked. Missing/stale metadata is repaired only when HEAD
+  satisfies the constraint, and a changed source triggers reinstall. `update()` advances revisions
+  (or restores them with `target = "lockfile"`).
 
 ---
 
@@ -552,11 +603,22 @@ A typical installation:
 
 A failed operation should leave the previous installation intact.
 
+Builds run only for managed plugins during `sync()`/`update()`, in the temporary checkout before
+replacement. An explicit build string (shell command, `:` Ex command, or `.lua` file resolved
+relative to the checkout), list, or function runs with the checkout as `cwd`; `.lua` files and
+functions receive the plugin table and a prepared 'runtimepath'. Omitted `build` auto-detects
+`build.lua` then `build/init.lua`; `build = false` or an empty list disables builds. Preparing a
+`:` command sources the checkout's `plugin/`/`ftdetect/` files, then restores 'runtimepath' and
+unloads Lua modules loaded from the temporary checkout; other sourced side effects (commands,
+mappings, autocommands, globals, jobs) remain for the session. Local `dir`/`dev` checkouts never
+run builds; an explicit build warns unless `silent = true`. A failed build aborts the swap,
+preserves the previous installation, and does not prevent other plugins in the same operation from
+completing.
+
 ### Git behavior
 
-- Prefer shallow clones when possible.
-- Clone complete repositories and submodules (no partial/promisor clones): lazy fetching
-  makes installs and lockfile restores depend on the remote staying reachable, and a local
+- Clone complete repositories and submodules (no shallow, partial or promisor clones): lazy
+  fetching makes installs and lockfile restores depend on the remote staying reachable, and a local
   update clone of a partial checkout can lose its promisor config and unpack no files.
 - Avoid unnecessary network operations.
 - Do not fetch remote state during ordinary startup.
@@ -591,6 +653,9 @@ The startup path should primarily consist of:
 - Registering triggers.
 - Allowing Neovim to handle native packages.
 
+The hot require path is limited to `yap`, `yap.spec` and `yap.plan` (enforced by the startup
+audit); cold modules such as installer, git, lock, manifest, diag and dispatch load lazily.
+
 ### Caching
 
 No runtime cache is required initially.
@@ -620,9 +685,9 @@ Examples:
 - Circular dependency.
 - Clone failure.
 - Checkout failure.
-- Invalid lockfile.
+- Invalid lockfile or lock revision/source mismatch.
 - Missing installation directory.
-- Failed activation.
+- Failed activation or build.
 
 An activation failure should not silently mark a plugin as successfully loaded.
 

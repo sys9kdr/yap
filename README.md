@@ -45,8 +45,9 @@ require("yap").setup({
   },
 })
 
--- Optional: register the :Yap user command (extras features default to true)
+-- Optional: register the :Yap user command (use_command defaults to true)
 require("yap.extras").setup()
+-- To skip registering the command: require("yap.extras").setup({ use_command = false })
 ```
 
 `setup()` only plans and registers triggers. It never clones, fetches or writes the lockfile.
@@ -81,18 +82,34 @@ before Neovim enters the first startup buffer. `init` is the slot for settings t
 `plugin/` files. Calling `setup()` after startup loads and configures whatever matches
 immediately.
 
+`setup()` and `reload()` are transactional with respect to plan state: if compilation or plan
+application fails, newly added trigger augroups, keymaps, command stubs, module preloads/searcher
+state, loader records and `packpath`/`runtimepath` edits are rolled back, and the previously
+committed plan (if any) remains active.
+
 ### `sync(opts?)`
 
 Installs missing plugins, repairs lock metadata, moves packages between `start/` and `opt/` when
 their lazy placement changed, and removes abandoned temporary directories. A plugin that is
 already installed is not advanced to a newer revision; that is `update()`'s job. When the
-lockfile has a revision for a missing plugin, that revision is restored.
+lockfile has a revision for a missing plugin, that revision is restored. A changed `src`
+reinstalls from the new source, and a legacy partial/promisor checkout is replaced with a
+complete clone at its locked revision.
+
+`sync()` treats the locked revision as authoritative: if an installed checkout's HEAD differs
+from its lock entry, or a newly declared constraint is not satisfied by HEAD, it reports a
+failure and leaves the checkout and lock entry unchanged (it also does not relocate a mismatched
+checkout). Missing or stale metadata is repaired only when HEAD satisfies the declared
+constraint. Directories not recorded in yap's lockfile are only adopted when their origin matches
+the declared source; foreign directories are reported and left untouched. Failures are reported
+per plugin, while successful installs still update the lockfile and manifest. With
+`confirm = true`, cancelling returns `{ cancelled = true, ... }`.
 
 yap never clones during startup: after `git clone`-ing yap and declaring specs, run
-`require("yap").sync()` (or `:Yap sync` after registering the optional command) once to populate the package
-root. Startup then only
-warns about missing plugins instead of installing them, which keeps `setup()` free of network
-work and process spawning.
+`require("yap").sync()` (or `:Yap sync` after registering the optional command) once to populate
+the package root. Startup then only warns about missing plugins
+(`plugin <id> is not installed; run require('yap').sync()`) instead of installing them, which
+keeps `setup()` free of network work and process spawning.
 
 Returns:
 
@@ -123,7 +140,8 @@ Useful options:
 - `force = true` — do not ask for confirmation.
 - `offline = true` — never fetch.
 - `target = "lockfile"` — check out the revision already recorded in the lockfile. Restore an old
-  lockfile (from version control) first, then run this to revert an update.
+  lockfile (from version control) first, then run this to revert an update. This also skips the
+  yap self-update check.
 - `force_pin = true` — update plugins declared with `pin = true` too.
 - `self = false` — skip the self-update check described under [Installation](#installation).
 
@@ -170,7 +188,8 @@ Returns structured data without network access or `git fetch`:
 ### `reload(specs?)`
 
 Re-runs the last `setup()` (or the given specs) to refresh triggers and plans. Loaded plugins stay
-loaded; a spec removed here is not unloaded.
+loaded; a spec removed here is not unloaded. A failed `reload()` rolls back partial plan state and
+keeps the previous plan active.
 
 ## Options
 
@@ -185,8 +204,13 @@ require("yap").setup(specs, {
 ```
 
 `pack_dir` is the package root. Its parent layout must be `.../pack/<name>` so that yap can put
-the corresponding `site` directory on `packpath` for `:packadd`. The lockfile lives inside the
-package root (`<pack_dir>/yap-lock.json`): installations and lock always sit together.
+the corresponding `site` directory on `packpath` for `:packadd`. `~` is expanded and the path is
+normalized; a relative `pack_dir` is made absolute when `setup()` runs, and `reload()` keeps that
+anchored root even if the working directory changes later. Literal `$`, commas, `#`, `%` and glob
+metacharacters in `pack_dir` are escaped when yap updates `packpath`/`runtimepath` and sources
+files; see [Loading model](#loading-model) for the remaining Neovim lookup limitations. The
+lockfile lives inside the package root (`<pack_dir>/yap-lock.json`): installations and lock always
+sit together.
 
 ## Specifications
 
@@ -211,11 +235,11 @@ The first positional value is the repository identifier. A bare `author/repo` be
 | `opts` | Passed to `require(main).setup(opts)` unless `config` is given |
 | `config` | `function`, or `true` for the default `setup(opts)` |
 | `main` | Module for `opts`/`config = true` (defaults to the plugin id) |
-| `build` | String (shell command, `:command`, or `.lua` file), list, or function run in the checkout; `false` disables builds; omitted auto-detects `build.lua` / `build/init.lua` |
+| `build` | String (shell command, `:command`, or `.lua` file resolved in the checkout), list, or function run in the checkout; `false` or an empty list disables builds and auto-detection; omitted auto-detects `build.lua` then `build/init.lua` |
 | `dev`, `dev_path` | Use a local development checkout |
 | `enabled`, `cond` | Boolean or function; a false verdict skips loading and installation |
 | `priority` | Eager load order, higher first (default `50`) |
-| `silent` | Suppress yap's warnings for this plugin |
+| `silent` | Suppress non-fatal yap warnings and compile diagnostics for this plugin (missing install, init/config/trigger/load, command dispatch, unsupported fields, etc.); validation errors still raise |
 
 A spec without a trigger is eager (`start`); one with a trigger is lazy (`opt`).
 
@@ -232,14 +256,18 @@ function may return a trigger table/string or mutate `values` and return nil. A 
 present as a function keeps the plugin lazy even when the returned list is empty. Validation of
 the returned shapes matches string/list triggers.
 
-Builds run only for managed plugins during `sync()`/`update()`. An explicit `build = "*.lua"`
-path (or an auto-detected `build.lua` / `build/init.lua`) runs with the temporary checkout as
-the plugin directory and with the checkout prepared on `runtimepath`, like a function build.
-Local `dir`/`dev` checkouts never run builds (an explicit `build` warns). Preparing a `:`
-build command sources the checkout's `plugin/`/`ftdetect/` files and then restores `runtimepath`
-and unloads Lua modules loaded from the temporary checkout; other side effects of sourced plugin
-code (commands, mappings, autocommands, globals, jobs) cannot be undone safely and remain for the
-current session.
+Builds run only for managed plugins during `sync()`/`update()`, in the temporary checkout before
+it is swapped in. An explicit `build = "*.lua"` path (resolved relative to the checkout) or an
+auto-detected `build.lua` / `build/init.lua` (`build.lua` wins when both exist) runs with the
+checkout as `cwd` and `plugin.dir`, receives a plugin table (`name`, `dir`, `spec`), and has the
+checkout prepared on `runtimepath` like a function build. `build = false` or an empty list
+disables auto-detection; list items (shell commands, `:` Ex commands, `.lua` files, functions) run
+in order. Local `dir`/`dev` checkouts never run builds (an explicit `build` warns unless
+`silent = true`). Preparing a `:` build command sources the checkout's `plugin/`/`ftdetect/`
+files and then restores `runtimepath` and unloads Lua modules loaded from the temporary checkout;
+other side effects of sourced plugin code (commands, mappings, autocommands, globals, jobs) cannot
+be undone safely and remain for the current session. A failed build is reported in `failed`,
+leaves any previous installation intact, and does not stop other plugins in the same operation.
 
 ### Identity and layout
 
@@ -287,15 +315,19 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
   naming the plugin instead of loading it), or declare `module` explicitly for a module name that
   does not match the checkout layout. Selecting `:colorscheme <name>` likewise loads the first
   unloaded plugin that provides `colors/<name>.{lua,vim}`.
-- Local `dir` paths may contain `$`, `#`, `%`, commas and glob metacharacters; yap escapes them
-  when sourcing `plugin/`, `ftdetect/` and `after/plugin/` files and when updating
-  'runtimepath'. Neovim itself still expands `$VAR` and can fail to resolve entries containing
-  `$` or glob bracket/brace characters when resolving runtime files from 'runtimepath' (for
-  example `:colorscheme`, module `require()` or `nvim_get_runtime_file`), so runtime files
-  Neovim resolves itself are subject to that limitation for such paths (including eager/init-time
-  local plugins that rely on native lookup); yap's explicit sourcing of those three directories is
-  unaffected. Use a path without those characters when native `require()`/`:colorscheme`
-  resolution from the plugin directory is required.
+- Package directories may contain `$`, `#`, `%`, commas and glob metacharacters; this covers both
+  local `dir`/`dev` checkouts and managed installs under a special-character `pack_dir`. yap
+  escapes them when sourcing `plugin/`, `ftdetect/` and `after/plugin/` files and when updating
+  `packpath`/`runtimepath`. When a package directory contains `$` or glob bracket/brace characters
+  (`[`, `]`, `{`, `}`) that Neovim's native runtime lookup cannot resolve, yap explicitly sources
+  its `plugin/`, `ftdetect/` and `after/plugin/` files instead of relying on the native pass (for
+  both local and managed packages). Neovim itself still expands `$VAR` and can fail to resolve
+  entries containing `$` or glob bracket/brace characters when resolving runtime files from
+  `runtimepath` (for example `:colorscheme`, module `require()` or `nvim_get_runtime_file`), so
+  runtime files Neovim resolves itself are subject to that limitation for such paths (including
+  eager/init-time plugins that rely on native lookup); yap's explicit sourcing of those three
+  directories is unaffected. Use a path without those characters when native
+  `require()`/`:colorscheme` resolution from the plugin directory is required.
 - Lazy triggers activate dependencies first, then `:packadd` the plugin, then handle that
   plugin's `after/plugin` scripts. Once a plugin loads (by any path), its key triggers and
   command stubs are removed before its files are sourced, so they cannot shadow mappings or
@@ -363,8 +395,14 @@ The lockfile is `<pack_dir>/yap-lock.json`:
 ```
 
 It records only reproducible install state: identity, source, resolved revision, and the revision
-constraint that produced it. It never records runtime state, loaded plugins or serialized
-functions. Writes are deterministic (sorted keys, atomic rename), suitable for version control.
+constraint that produced it (`version`, `branch`, `tag`, `commit`, `pin`). It never records runtime
+state, loaded plugins or serialized functions. Writes are deterministic (sorted keys, atomic
+rename), suitable for version control, and a write refuses to overwrite a lockfile that changed on
+disk since it was read.
+
+`sync()` never rewrites a mismatched lock entry or advances a checkout whose HEAD differs from its
+locked revision; it reports a failure and leaves both untouched. `update()` is the operation that
+advances revisions (or restores them with `target = "lockfile"`).
 
 ## Commands
 
@@ -372,9 +410,8 @@ functions. Writes are deterministic (sorted keys, atomic rename), suitable for v
 after `setup()`:
 
 ```lua
-require("yap.extras").setup() -- registers :Yap; idempotent
--- Extras features default to enabled; opt out individually when needed:
--- require("yap.extras").setup({ use_command = false })
+require("yap.extras").setup() -- registers :Yap; idempotent (use_command defaults to true)
+-- To skip registering :Yap: require("yap.extras").setup({ use_command = false })
 ```
 
 ```vim
