@@ -28,15 +28,13 @@ local ROOT = dirname(dirname(script_path))
 ---   yap                   public setup() shell (lua/yap/init.lua)
 ---   yap.spec              spec normalization/validation at setup()
 ---   yap.plan              plan builder, startup hooks and trigger registration
----   yap.internal.loader   shared load-state table used by the plan
 --- Everything else (atomic, manifest, installer, git, lock, semver, commands,
---- path, mainmod, diag, dispatch, ...) belongs off the startup path unless the
---- fixture explicitly needs it.
+--- path, plan_cold, mainmod, diag, dispatch, ...) belongs off the startup path
+--- unless the fixture explicitly needs it.
 local HOT_ALLOWLIST = {
 	["yap"] = "public setup() shell",
 	["yap.spec"] = "spec compilation and validation in setup()",
 	["yap.plan"] = "plan builder, startup hooks and trigger registration",
-	["yap.internal.loader"] = "shared load-state table used by the plan",
 }
 
 local function mkdir_p(path)

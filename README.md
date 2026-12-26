@@ -435,10 +435,10 @@ The audit builds a throwaway fixture under `/tmp/cache` with local eager and laz
 starts headless child Neovim processes with isolated `XDG_*` directories and a warm
 `vim.loader` cache, and checks:
 
-- **Require graph:** only the hot-path allowlist (`yap`, `yap.spec`, `yap.plan`,
-  `yap.internal.loader`) may be in `package.loaded` after startup. Loading cold-path modules such
-  as `yap.internal.atomic`, `manifest`, `installer`, `git`, `lock`, `semver`, `commands`, `path`,
-  `mainmod`, `diag` or `dispatch` fails the audit.
+- **Require graph:** only the hot-path allowlist (`yap`, `yap.spec`, `yap.plan`) may be in
+  `package.loaded` after startup. Loading cold-path modules such as `yap.internal.atomic`,
+  `manifest`, `installer`, `git`, `lock`, `semver`, `commands`, `path`, `plan_cold`, `mainmod`,
+  `diag` or `dispatch` fails the audit.
 - **Startup time:** the median wrapper (`init.lua`) self time, total startup and aggregate
   `require('yap...')` self time from `--startuptime` across warm fresh child processes must stay
   under conservative budgets.
