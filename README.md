@@ -402,10 +402,14 @@ nvim -l tests/run.lua --no-cache       # ignore/update no duration cache
 ```
 
 Runner arguments and shard bounds are validated; invalid selections exit non-zero instead of running
-an empty or partial suite. Worker crashes and timeouts are reported as failures, and worker temporary
-directories are cleaned up by the parent even when a worker is killed. The duration cache
-(`$XDG_CACHE_HOME/nvim/yap-test-durations.json` by default) is read in full, ignores invalid values,
-and is updated with an atomic rename under a best-effort lock so concurrent runs do not corrupt it.
+an empty or partial suite. Worker crashes and timeouts are reported as failures. Parallel workers run
+in their own process group (`setsid`), and timeout, fail-fast cancellation and crash cleanup signal the
+whole group (SIGTERM, then SIGKILL) so descendant Neovim, Git and sleep processes are reaped before
+worker temporary directories are removed. The duration cache
+(`$XDG_CACHE_HOME/nvim/yap-test-durations.json` by default) is read in full, ignores invalid or
+oversized (>16MB) values, and is atomically replaced/truncated when it grows too large. Saves serialize
+under a best-effort lock; stale locks are reclaimed via an atomic rename with inode verification and
+release only unlinks the lock it created, so concurrent runs do not corrupt or delete each other's lock.
 `YAP_TEST_WORKER_TIMEOUT_MS` overrides the per-worker timeout (default 300000 ms).
 
 ## License

@@ -5730,6 +5730,41 @@ local function load_durations(no_cache)
 	return durations
 end
 
+local STALE_LOCK_SECONDS = 60
+
+local function lock_is_stale(st)
+	if not st or type(st.mtime) ~= "table" or type(st.mtime.sec) ~= "number" then
+		return false
+	end
+	return (os.time() - st.mtime.sec) > STALE_LOCK_SECONDS
+end
+
+local function same_file(a, b)
+	if not a or not b or a.ino == nil or b.ino == nil or a.dev == nil or b.dev == nil then
+		return false
+	end
+	return a.dev == b.dev and a.ino == b.ino
+end
+
+local function quarantine_stale_lock(lock_path, expected)
+	local quarantine = ("%s.stale-%d-%d"):format(lock_path, vim.uv.os_getpid(), vim.uv.hrtime())
+	if not vim.uv.fs_rename(lock_path, quarantine) then
+		return false
+	end
+	local moved = vim.uv.fs_stat(quarantine)
+	if same_file(moved, expected) then
+		vim.uv.fs_unlink(quarantine)
+		return true
+	end
+	-- We raced with the owner replacing the lock; put the newer lock back
+	-- without clobbering anything that has appeared in the meantime. If the
+	-- path was recreated, the displaced lock can no longer guard it, so drop
+	-- the leftover file rather than leaving a stale temp behind.
+	vim.uv.fs_link(quarantine, lock_path)
+	vim.uv.fs_unlink(quarantine)
+	return false
+end
+
 local function save_durations(results, no_cache)
 	if no_cache then
 		return
@@ -5738,27 +5773,41 @@ local function save_durations(results, no_cache)
 	vim.fn.mkdir(dir, "p")
 	local lock_path = DURATION_CACHE .. ".lock"
 	local lock_fd
+	local lock_stat
+	local lock_token = ("%d-%d\n"):format(vim.uv.os_getpid(), vim.uv.hrtime())
 	local deadline = vim.uv.hrtime() + 1000 * 1e6
 	while not lock_fd do
 		local fd, err = vim.uv.fs_open(lock_path, "wx", 384)
 		if fd then
 			lock_fd = fd
+			if vim.uv.fs_write(fd, lock_token, 0) ~= #lock_token then
+				lock_token = nil
+			end
+			lock_stat = vim.uv.fs_fstat(fd)
 		elseif not err or not tostring(err):match("EEXIST") then
 			return
 		else
 			local st = vim.uv.fs_stat(lock_path)
-			if st and st.mtime and (os.time() - st.mtime.sec) > 60 then
-				vim.uv.fs_unlink(lock_path)
-			elseif vim.uv.hrtime() >= deadline then
-				return
-			else
+			local reclaimed = lock_is_stale(st) and quarantine_stale_lock(lock_path, st)
+			if not reclaimed then
+				if vim.uv.hrtime() >= deadline then
+					return
+				end
 				vim.uv.sleep(5)
 			end
 		end
 	end
 	local function release()
-		vim.uv.fs_close(lock_fd)
-		vim.uv.fs_unlink(lock_path)
+		if lock_fd then
+			pcall(vim.uv.fs_close, lock_fd)
+			lock_fd = nil
+		end
+		if same_file(vim.uv.fs_stat(lock_path), lock_stat) then
+			local owned = lock_token == nil or read_file_all(lock_path, 4096) == lock_token
+			if owned then
+				vim.uv.fs_unlink(lock_path)
+			end
+		end
 	end
 	local function cleanup_temps(keep_name)
 		local base = vim.fs.basename(DURATION_CACHE)
@@ -5777,12 +5826,8 @@ local function save_durations(results, no_cache)
 			end
 		end
 	end
-	local existing = vim.uv.fs_stat(DURATION_CACHE)
-	if existing and existing.type == "file" and existing.size and existing.size > MAX_CACHE_BYTES then
-		cleanup_temps(nil)
-		release()
-		return
-	end
+	-- Oversized/corrupt caches are ignored by load_durations; replacing them
+	-- with the atomic rename below shrinks the cache instead of leaving it stuck.
 	local durations = load_durations(false)
 	for _, r in ipairs(results) do
 		if type(r.name) == "string" and is_finite_positive(r.ms) then
@@ -6084,6 +6129,113 @@ local function cleanup_worker_tmp(pid)
 	vim.fn.delete(path, "rf")
 end
 
+local WORKER_TERM_GRACE_NS = 500 * 1e6
+local WORKER_REAP_TIMEOUT_MS = 2000
+
+local function process_group_alive(pid)
+	if type(pid) ~= "number" or pid <= 0 then
+		return false
+	end
+	local ok, err = vim.uv.kill(-pid, 0)
+	if ok == 0 then
+		return true
+	end
+	if err and tostring(err):match("EPERM") then
+		return true
+	end
+	return false
+end
+
+local function signal_worker_group(state, sig)
+	if state.pid and state.pid > 0 then
+		pcall(vim.uv.kill, -state.pid, sig)
+	end
+	if state.handle and not state.exited then
+		pcall(function()
+			state.handle:kill(sig)
+		end)
+	end
+end
+
+local function close_worker_io(state)
+	if state.stdout_pipe then
+		local pipe = state.stdout_pipe
+		state.stdout_pipe = nil
+		pcall(function()
+			pipe:close()
+		end)
+	end
+	if state.stderr_pipe then
+		local pipe = state.stderr_pipe
+		state.stderr_pipe = nil
+		pcall(function()
+			pipe:close()
+		end)
+	end
+	if state.handle then
+		local handle = state.handle
+		state.handle = nil
+		pcall(function()
+			handle:close()
+		end)
+	end
+end
+
+local function start_worker(state, args, timeout_ms)
+	local stdout = vim.uv.new_pipe(false)
+	local stderr = vim.uv.new_pipe(false)
+	state.stdout_pipe = stdout
+	state.stderr_pipe = stderr
+	state.stdout_chunks = {}
+	state.stderr_chunks = {}
+	state.stdout_eof = false
+	state.stderr_eof = false
+	local spawn_args = {}
+	for i = 2, #args do
+		spawn_args[#spawn_args + 1] = args[i]
+	end
+	-- detached=true calls setsid() in the child so the worker becomes a
+	-- process-group leader; signalling -pid reaches its descendants too.
+	local handle, err = vim.uv.spawn(args[1], {
+		args = spawn_args,
+		detached = true,
+		stdio = { nil, stdout, stderr },
+	}, function(code, signal)
+		state.exited = true
+		state.exit_code = code
+		state.exit_signal = signal
+	end)
+	if not handle then
+		state.stdout_pipe = nil
+		state.stderr_pipe = nil
+		pcall(function()
+			stdout:close()
+		end)
+		pcall(function()
+			stderr:close()
+		end)
+		return nil, err
+	end
+	state.handle = handle
+	state.pid = handle:get_pid()
+	state.deadline_ns = vim.uv.hrtime() + timeout_ms * 1e6
+	local function capture(pipe, chunks, eof_key)
+		pipe:read_start(function(_, data)
+			if data then
+				chunks[#chunks + 1] = data
+			else
+				state[eof_key] = true
+				pcall(function()
+					pipe:close()
+				end)
+			end
+		end)
+	end
+	capture(stdout, state.stdout_chunks, "stdout_eof")
+	capture(stderr, state.stderr_chunks, "stderr_eof")
+	return true
+end
+
 local function run_parallel(opts, durations, selected, jobs, timeout_ms)
 	local indices = {}
 	for idx = 1, #tests do
@@ -6118,6 +6270,21 @@ local function run_parallel(opts, durations, selected, jobs, timeout_ms)
 		end
 	end
 
+	local function request_termination(state)
+		if state.group_gone or not state.pid then
+			return
+		end
+		if state.exited and not process_group_alive(state.pid) then
+			state.group_gone = true
+			return
+		end
+		if state.terminated_at then
+			return
+		end
+		signal_worker_group(state, 15)
+		state.terminated_at = vim.uv.hrtime()
+	end
+
 	local function abort_others(current)
 		if aborted then
 			return
@@ -6128,11 +6295,7 @@ local function run_parallel(opts, durations, selected, jobs, timeout_ms)
 				if st.status == "running" then
 					st.status = "cancelled"
 					mark_shard_skipped(st)
-					if st.handle then
-						pcall(function()
-							st.handle:kill(15)
-						end)
-					end
+					request_termination(st)
 				elseif st.status == "pending" then
 					st.status = "cancelled"
 					st.finished = true
@@ -6219,6 +6382,60 @@ local function run_parallel(opts, durations, selected, jobs, timeout_ms)
 		end
 	end
 
+	local function finalize_worker(state)
+		local res = {
+			code = state.exit_code,
+			signal = state.exit_signal,
+			stdout = table.concat(state.stdout_chunks or {}),
+			stderr = table.concat(state.stderr_chunks or {}),
+		}
+		close_worker_io(state)
+		on_worker_exit(state, res)
+	end
+
+	local function tick()
+		local now = vim.uv.hrtime()
+		for _, st in ipairs(states) do
+			if not st.finished then
+				if
+					st.status == "running"
+					and not st.exited
+					and not st.timed_out
+					and st.deadline_ns
+					and now >= st.deadline_ns
+				then
+					st.timed_out = true
+					request_termination(st)
+					if opts.fail_fast then
+						abort_others(st)
+					end
+				end
+				if st.pid and not st.group_gone then
+					if st.exited and not process_group_alive(st.pid) then
+						st.group_gone = true
+					else
+						if (st.exited or st.timed_out or st.status == "cancelled") and not st.terminated_at then
+							request_termination(st)
+						end
+						if st.terminated_at then
+							if st.exited and not process_group_alive(st.pid) then
+								st.group_gone = true
+							elseif now - st.terminated_at >= WORKER_TERM_GRACE_NS and not st.kill_sent then
+								signal_worker_group(st, 9)
+								st.kill_sent = true
+								st.kill_sent_at = now
+							end
+						end
+					end
+				end
+				if st.pid and st.exited and st.group_gone and st.stdout_eof and st.stderr_eof and not st.finished then
+					finalize_worker(st)
+				end
+			end
+		end
+		return active == 0
+	end
+
 	local base_args = { "nvim", "-l", SCRIPT, "--worker" }
 	if opts.fail_fast then
 		base_args[#base_args + 1] = "--fail-fast"
@@ -6240,6 +6457,9 @@ local function run_parallel(opts, durations, selected, jobs, timeout_ms)
 			expected = expected,
 			status = "pending",
 			finished = false,
+			exited = false,
+			timed_out = false,
+			group_gone = false,
 		}
 		states[shard_idx] = state
 		if aborted then
@@ -6255,49 +6475,68 @@ local function run_parallel(opts, durations, selected, jobs, timeout_ms)
 			args[#args + 1] = table.concat(shard.indices, ",")
 			state.status = "running"
 			active = active + 1
-			local ok, handle = pcall(vim.system, args, { text = true, timeout = timeout_ms }, function(res)
-				on_worker_exit(state, res)
-			end)
-			if not ok or not handle then
+			local ok, started, err = pcall(start_worker, state, args, timeout_ms)
+			if not ok or not started then
 				state.status = "done"
 				state.finished = true
 				active = active - 1
 				worker_errors[#worker_errors + 1] = {
 					shard = shard_idx,
-					msg = "failed to start worker: " .. tostring(handle),
+					msg = "failed to start worker: " .. tostring(ok and err or started),
 				}
 				mark_shard_failed(state, ("worker %d failed to start"):format(shard_idx))
 				if opts.fail_fast then
 					abort_others(state)
 				end
 			else
-				state.handle = handle
-				state.pid = handle.pid
-				spawned_pids[#spawned_pids + 1] = handle.pid
+				spawned_pids[#spawned_pids + 1] = state.pid
 			end
 		end
 	end
-	local wait_ok = vim.wait(timeout_ms + 10000, function()
-		return active == 0
-	end, 5)
+	local wait_ok = vim.wait(timeout_ms + 10000, tick, 5)
 	if not wait_ok or active > 0 then
+		local now = vim.uv.hrtime()
+		for _, st in ipairs(states) do
+			if not st.finished and st.pid then
+				if st.status == "running" then
+					st.timed_out = true
+				end
+				if not st.kill_sent then
+					signal_worker_group(st, 9)
+					st.kill_sent = true
+					st.kill_sent_at = now
+				end
+				st.terminated_at = st.terminated_at or now
+			end
+		end
+		vim.wait(WORKER_REAP_TIMEOUT_MS, tick, 5)
 		for _, st in ipairs(states) do
 			if not st.finished then
-				st.finished = true
-				st.status = "timeout"
-				active = active - 1
-				if st.handle then
-					pcall(function()
-						st.handle:kill(9)
-					end)
+				if st.status == "running" then
+					st.timed_out = true
 				end
-				worker_errors[#worker_errors + 1] = { shard = st.shard_idx, msg = "worker timed out" }
-				mark_shard_failed(st, ("worker %d timed out"):format(st.shard_idx))
+				local res = {
+					code = st.exited and st.exit_code or 124,
+					signal = st.exit_signal or 0,
+					stdout = table.concat(st.stdout_chunks or {}),
+					stderr = table.concat(st.stderr_chunks or {}),
+				}
+				close_worker_io(st)
+				on_worker_exit(st, res)
 			end
 		end
 	end
 	for _, pid in ipairs(spawned_pids) do
-		cleanup_worker_tmp(pid)
+		if process_group_alive(pid) then
+			pcall(vim.uv.kill, -pid, 9)
+			vim.wait(WORKER_REAP_TIMEOUT_MS, function()
+				return not process_group_alive(pid)
+			end, 5)
+		end
+		-- Never remove a worker's temporary tree while descendants are alive.
+		if not process_group_alive(pid) then
+			cleanup_worker_tmp(pid)
+		end
 	end
 	table.sort(worker_errors, function(a, b)
 		return a.shard < b.shard
