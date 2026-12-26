@@ -438,6 +438,13 @@ modifiers and `!`, and completes declared plugin names after `:Yap update`.
 
 The architecture and design rationale are documented in `docs/design.md`.
 
+`make static-audit` runs a fast, deterministic, offline source audit with no temporary files. It
+checks that hot startup modules only require `yap.spec`/`yap.plan` at top level, that `lua/` uses
+`vim.uv` rather than `vim.loop` or shell execution APIs, that every Lua file parses under
+Lua 5.1/LuaJIT without Lua 5.2+ APIs or removed `yap.internal.loader` references, that literal
+`require("yap...")` targets resolve under `lua/`, and that `NOTICE`/`LICENSE` exist while
+`after/plugin/yap.lua` reads `package.loaded` without requiring anything.
+
 The test suite is self-contained: it creates local Git fixtures in a temporary directory and runs
 startup/lazy behaviour in child Neovim processes. It never touches the network.
 
@@ -446,6 +453,7 @@ make test                             # parallel workers (cost-balanced from cac
 make test-sequential                  # one process; same as `make test TEST_FLAGS=--sequential`
 make test TEST_FLAGS="--jobs 4"       # forward runner flags through make
 make lint                             # stylua --check + selene
+make static-audit                     # fast offline source checks (run before tests in CI)
 
 nvim -l tests/run.lua                  # parallel workers by default
 nvim -l tests/run.lua --jobs 4         # limit worker count (or YAP_TEST_JOBS=4)

@@ -1,4 +1,4 @@
-.PHONY: test test-sequential lint startup-audit
+.PHONY: test test-sequential lint static-audit startup-audit
 
 TEST_FLAGS ?=
 
@@ -11,6 +11,9 @@ test-sequential:
 lint:
 	stylua --check lua after tests
 	selene lua after tests
+
+static-audit:
+	nvim -l tests/static-audit.lua
 
 startup-audit:
 	nvim -l tests/startup-audit.lua

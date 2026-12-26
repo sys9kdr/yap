@@ -32,6 +32,8 @@ jobs:
             | sudo tar xz -C /opt
           echo "/opt/nvim-linux-x86_64/bin" >>"$GITHUB_PATH"
       - run: nvim --version
+      - name: Static source audit
+        run: make static-audit
       - run: make test
       - name: Startup require/startuptime audit
         run: make startup-audit
