@@ -373,13 +373,27 @@ The test suite is self-contained: it creates local Git fixtures in a temporary d
 startup/lazy behaviour in child Neovim processes. It never touches the network.
 
 ```sh
-nvim -l tests/run.lua                  # parallel workers by default (cost-balanced from cached timings)
+make test                             # parallel workers (cost-balanced from cached timings)
+make test-sequential                  # one process; same as `make test TEST_FLAGS=--sequential`
+make test TEST_FLAGS="--jobs 4"       # forward runner flags through make
+make lint                             # stylua --check + selene
+
+nvim -l tests/run.lua                  # parallel workers by default
 nvim -l tests/run.lua --jobs 4         # limit worker count (or YAP_TEST_JOBS=4)
-nvim -l tests/run.lua --sequential     # one process; same as `make test-sequential`
+nvim -l tests/run.lua --sequential     # one process
 nvim -l tests/run.lua --shard 1/4      # run one round-robin shard (useful in a background shell)
+nvim -l tests/run.lua --indices 1,5,9  # run only selected test indices (parallel unless --sequential)
+nvim -l tests/run.lua --fail-fast      # stop after the first failure; unrun tests are reported as SKIP
 nvim -l tests/run.lua --timings        # print per-test durations
 nvim -l tests/run.lua --no-cache       # ignore/update no duration cache
 ```
+
+Runner arguments and shard bounds are validated; invalid selections exit non-zero instead of running
+an empty or partial suite. Worker crashes and timeouts are reported as failures, and worker temporary
+directories are cleaned up by the parent even when a worker is killed. The duration cache
+(`$XDG_CACHE_HOME/nvim/yap-test-durations.json` by default) is read in full, ignores invalid values,
+and is updated with an atomic rename under a best-effort lock so concurrent runs do not corrupt it.
+`YAP_TEST_WORKER_TIMEOUT_MS` overrides the per-worker timeout (default 300000 ms).
 
 ## License
 

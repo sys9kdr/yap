@@ -1,10 +1,12 @@
 .PHONY: test test-sequential lint
 
+TEST_FLAGS ?=
+
 test:
-	nvim -l tests/run.lua
+	nvim -l tests/run.lua $(TEST_FLAGS)
 
 test-sequential:
-	YAP_TEST_JOBS=1 nvim -l tests/run.lua
+	YAP_TEST_JOBS=1 nvim -l tests/run.lua --sequential $(TEST_FLAGS)
 
 lint:
 	stylua --check lua after tests
