@@ -2214,22 +2214,311 @@ test("startup: init and config failures warn but do not abort other plugins", fu
 end)
 
 ---------------------------------------------------------------------------
--- Run
+-- Runner (sequential, sharded, or cost-balanced parallel workers)
 ---------------------------------------------------------------------------
 
-local failed = {}
-for _, case in ipairs(tests) do
-	local ok, err = pcall(case.fn)
-	if ok then
-		print("PASS " .. case.name)
-	else
-		print("FAIL " .. case.name .. ": " .. tostring(err))
-		failed[#failed + 1] = case.name
+local SCRIPT = vim.fn.fnamemodify(source, ":p")
+local DURATION_CACHE = vim.fs.joinpath(vim.fn.stdpath("cache"), "yap-test-durations.json")
+
+local function parse_runner_args(argv)
+	local opts = {
+		worker = false,
+		indices = nil,
+		shard = nil,
+		jobs = nil,
+		sequential = false,
+		timings = false,
+		fail_fast = false,
+		no_cache = false,
+	}
+	local i = 1
+	while i <= #argv do
+		local a = argv[i]
+		if a == "--worker" then
+			opts.worker = true
+		elseif a == "--sequential" then
+			opts.sequential = true
+		elseif a == "--timings" then
+			opts.timings = true
+		elseif a == "--fail-fast" then
+			opts.fail_fast = true
+		elseif a == "--no-cache" then
+			opts.no_cache = true
+		elseif a == "--jobs" then
+			i = i + 1
+			opts.jobs = tonumber(argv[i])
+		elseif a == "--indices" then
+			i = i + 1
+			opts.indices = {}
+			for part in vim.gsplit(argv[i] or "", ",", { plain = true }) do
+				local n = tonumber(part)
+				if n then
+					opts.indices[n] = true
+				end
+			end
+		elseif a == "--shard" then
+			i = i + 1
+			local idx, total = tostring(argv[i] or ""):match("^(%d+)/(%d+)$")
+			opts.shard = idx and { index = tonumber(idx), total = tonumber(total) } or nil
+		end
+		i = i + 1
+	end
+	return opts
+end
+
+local function default_weight(name)
+	if name:find("submodules are complete", 1, true) then
+		return 12
+	elseif name:find("partial", 1, true) or name:find("legacy", 1, true) then
+		return 8
+	elseif name:find("installer:", 1, true) then
+		return 5
+	elseif name:find("update: self-update", 1, true) then
+		return 4
+	elseif name:find("startup:", 1, true) then
+		return 2
+	end
+	return 1
+end
+
+local function load_durations(no_cache)
+	if no_cache then
+		return {}
+	end
+	local fd = vim.uv.fs_open(DURATION_CACHE, "r", 438)
+	if not fd then
+		return {}
+	end
+	local raw = vim.uv.fs_read(fd, 1024 * 1024, 0)
+	vim.uv.fs_close(fd)
+	if not raw or raw == "" then
+		return {}
+	end
+	local ok, decoded = pcall(vim.json.decode, raw)
+	if ok and type(decoded) == "table" then
+		return decoded
+	end
+	return {}
+end
+
+local function save_durations(results, no_cache)
+	if no_cache then
+		return
+	end
+	local durations = load_durations(false)
+	for _, r in ipairs(results) do
+		if r.ms then
+			durations[r.name] = tonumber(r.ms)
+		end
+	end
+	local path = DURATION_CACHE
+	vim.fn.mkdir(vim.fs.dirname(path), "p")
+	local tmp = path .. ".tmp-" .. tostring(vim.uv.os_getpid())
+	local fd = vim.uv.fs_open(tmp, "w", 438)
+	if not fd then
+		return
+	end
+	local data = vim.json.encode(durations, { sort_keys = true }) .. "\n"
+	pcall(function()
+		assert(vim.uv.fs_write(fd, data))
+	end)
+	vim.uv.fs_close(fd)
+	if not vim.uv.fs_rename(tmp, path) then
+		vim.uv.fs_unlink(tmp)
 	end
 end
 
-vim.fn.delete(TMP, "rf")
-print(("\n%d passed, %d failed"):format(#tests - #failed, #failed))
-if #failed > 0 then
-	vim.cmd("cq")
+local function selected_indices(opts)
+	if opts.indices then
+		return opts.indices
+	end
+	local selected = {}
+	if opts.shard then
+		local total = math.max(1, opts.shard.total)
+		local index = math.min(math.max(1, opts.shard.index), total)
+		for i = index, #tests, total do
+			selected[i] = true
+		end
+		return selected
+	end
+	for i = 1, #tests do
+		selected[i] = true
+	end
+	return selected
 end
+
+local function run_tests(selected, opts, results)
+	for idx, case in ipairs(tests) do
+		if selected[idx] then
+			local t0 = vim.uv.hrtime()
+			local ok, err = pcall(case.fn)
+			local ms = (vim.uv.hrtime() - t0) / 1e6
+			local result = {
+				index = idx,
+				name = case.name,
+				ok = ok,
+				ms = ms,
+				err = ok and nil or tostring(err),
+			}
+			results[#results + 1] = result
+			if opts.timings then
+				print(("TIME %7.1fms  %s"):format(ms, case.name))
+			end
+			if not ok and opts.fail_fast then
+				break
+			end
+		end
+	end
+end
+
+local function report_results(results, selected)
+	local by_index = {}
+	for _, r in ipairs(results) do
+		by_index[r.index] = r
+	end
+	local failed = 0
+	local total = 0
+	for idx, case in ipairs(tests) do
+		if not selected or selected[idx] then
+			total = total + 1
+			local r = by_index[idx]
+			if not r then
+				print("FAIL " .. case.name .. ": no worker result")
+				failed = failed + 1
+			elseif r.ok then
+				print("PASS " .. case.name)
+			else
+				print("FAIL " .. case.name .. ": " .. tostring(r.err))
+				failed = failed + 1
+			end
+		end
+	end
+	print(("\n%d passed, %d failed"):format(total - failed, failed))
+	return failed
+end
+
+local function make_shards(count, jobs, weights)
+	local order = {}
+	for i = 1, count do
+		order[i] = i
+	end
+	table.sort(order, function(a, b)
+		local wa = weights[tests[a].name] or default_weight(tests[a].name)
+		local wb = weights[tests[b].name] or default_weight(tests[b].name)
+		if wa ~= wb then
+			return wa > wb
+		end
+		return a < b
+	end)
+	local shards = {}
+	for i = 1, jobs do
+		shards[i] = { indices = {}, weight = 0 }
+	end
+	for _, idx in ipairs(order) do
+		local best = 1
+		for j = 2, jobs do
+			if shards[j].weight < shards[best].weight then
+				best = j
+			end
+		end
+		table.insert(shards[best].indices, idx)
+		shards[best].weight = shards[best].weight + (weights[tests[idx].name] or default_weight(tests[idx].name))
+	end
+	for _, shard in ipairs(shards) do
+		table.sort(shard.indices)
+	end
+	return shards
+end
+
+local function run_parallel(opts, durations)
+	local jobs = opts.jobs or tonumber(vim.env.YAP_TEST_JOBS) or math.min(16, vim.uv.available_parallelism() or 4)
+	jobs = math.max(1, math.min(jobs, #tests))
+	local shards = make_shards(#tests, jobs, durations)
+	local results = {}
+	local remaining = #shards
+	local crashed = {}
+	for shard_idx, shard in ipairs(shards) do
+		local args = {
+			"nvim",
+			"-l",
+			SCRIPT,
+			"--worker",
+			"--indices",
+			table.concat(shard.indices, ","),
+		}
+		if opts.fail_fast then
+			table.insert(args, "--fail-fast")
+		end
+		vim.system(args, { text = true, timeout = 300000 }, function(res)
+			local payload
+			for line in vim.gsplit(res.stdout or "", "\n", { plain = true }) do
+				local m = line:match("^__YAP_TEST_RESULTS__(.*)$")
+				if m then
+					payload = m
+				end
+			end
+			if payload then
+				local ok, list = pcall(vim.json.decode, payload)
+				if ok and type(list) == "table" then
+					for _, r in ipairs(list) do
+						results[#results + 1] = r
+					end
+				else
+					crashed[shard_idx] = "invalid worker payload: " .. tostring(list)
+				end
+			else
+				crashed[shard_idx] = (res.stderr or res.stdout or "worker produced no results")
+			end
+			remaining = remaining - 1
+		end)
+	end
+	vim.wait(310000, function()
+		return remaining == 0
+	end, 5)
+	for shard_idx, err in pairs(crashed) do
+		print(("worker %d failed: %s"):format(shard_idx, tostring(err)))
+	end
+	if remaining > 0 then
+		print(("timed out waiting for %d worker(s)"):format(remaining))
+	end
+	return results
+end
+
+local function main()
+	local opts = parse_runner_args(arg or {})
+	local durations = load_durations(opts.no_cache)
+	local forced_sequential = tonumber(vim.env.YAP_TEST_JOBS or "") == 1 or (opts.jobs ~= nil and opts.jobs <= 1)
+	if opts.worker or opts.sequential or opts.shard or forced_sequential then
+		local selected = selected_indices(opts)
+		local results = {}
+		run_tests(selected, opts, results)
+		if opts.worker then
+			print("__YAP_TEST_RESULTS__" .. vim.json.encode(results))
+			vim.fn.delete(TMP, "rf")
+			for _, r in ipairs(results) do
+				if not r.ok then
+					vim.cmd("cq")
+				end
+			end
+			return
+		end
+		if not opts.shard then
+			save_durations(results, opts.no_cache)
+		end
+		local failed = report_results(results, selected)
+		vim.fn.delete(TMP, "rf")
+		if failed > 0 then
+			vim.cmd("cq")
+		end
+		return
+	end
+	local results = run_parallel(opts, durations)
+	save_durations(results, opts.no_cache)
+	local failed = report_results(results)
+	vim.fn.delete(TMP, "rf")
+	if failed > 0 then
+		vim.cmd("cq")
+	end
+end
+
+main()

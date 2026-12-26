@@ -354,7 +354,12 @@ The test suite is self-contained: it creates local Git fixtures in a temporary d
 startup/lazy behaviour in child Neovim processes. It never touches the network.
 
 ```sh
-nvim -l tests/run.lua
+nvim -l tests/run.lua                  # parallel workers by default (cost-balanced from cached timings)
+nvim -l tests/run.lua --jobs 4         # limit worker count (or YAP_TEST_JOBS=4)
+nvim -l tests/run.lua --sequential     # one process; same as `make test-sequential`
+nvim -l tests/run.lua --shard 1/4      # run one round-robin shard (useful in a background shell)
+nvim -l tests/run.lua --timings        # print per-test durations
+nvim -l tests/run.lua --no-cache       # ignore/update no duration cache
 ```
 
 ## License
