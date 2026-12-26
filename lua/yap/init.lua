@@ -38,7 +38,21 @@ local last
 ---@param opts? YapSetupOpts
 ---@return string
 local function resolve_pack_dir(opts)
-	return (opts and opts.pack_dir) or vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap")
+	local pack_dir = opts and opts.pack_dir
+	if pack_dir == nil then
+		return vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap")
+	end
+	if type(pack_dir) ~= "string" or pack_dir == "" then
+		error("yap.setup: pack_dir must be a non-empty string", 0)
+	end
+	if pack_dir:sub(1, 1) == "~" then
+		pack_dir = vim.fn.expand(pack_dir)
+	end
+	pack_dir = vim.fs.normalize(pack_dir):gsub("/+$", "")
+	if pack_dir == "" then
+		error("yap.setup: pack_dir must be a directory", 0)
+	end
+	return pack_dir
 end
 
 --- Installer options are a strict subset: runtime/planner configuration (dev probing, diagnostics) is irrelevant to git.
@@ -90,9 +104,8 @@ end
 local function ensure_packpath(pack_dir)
 	local site = vim.fs.dirname(vim.fs.dirname(pack_dir))
 	if vim.fs.basename(vim.fs.dirname(pack_dir)) ~= "pack" then
-		-- Unusual layout: adding the wrong directory would make every `:packadd` miss. Let the explicit error surface
-		-- instead of mutating 'packpath' with a guess.
-		return false
+		-- Unusual layout: adding the wrong directory would make every `:packadd` miss.
+		error("yap.setup: pack_dir must have a .../pack/<name> layout", 0)
 	end
 	local packpath = vim.o.packpath
 	if not option_has(packpath, site) then

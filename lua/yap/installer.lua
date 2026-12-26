@@ -1,6 +1,7 @@
 --- Transactional installer. Every clone/checkout happens in a temporary sibling directory; the final package directory
 --- is replaced with a rename only after the new checkout is complete. A failed update therefore leaves the previous
 --- installation untouched.
+local atomic = require("yap.internal.atomic")
 local git = require("yap.git")
 local locklib = require("yap.lock")
 
@@ -49,6 +50,9 @@ end
 ---@param opts table
 ---@return string
 function M.install_path(entry, opts)
+	if not locklib.valid_id(entry.id) then
+		error(("invalid plugin id %q"):format(tostring(entry.id)), 0)
+	end
 	return vim.fs.joinpath(pack_dir(opts), entry.pack_kind, entry.id)
 end
 
@@ -106,21 +110,52 @@ local function confirm(entries, action, opts)
 	return choice == 1
 end
 
---- Remove only yap's own temporary/backup directories.
+--- Recover crash-left backups and remove only yap's generated temporary/backup directories. A backup whose final
+--- destination is missing is restored before any temp cleanup so a crash between rename(dest, backup) and
+--- rename(temp, dest) does not destroy the previous installation.
 ---@param opts table
 local function clean_temps(opts)
 	for _, kind in ipairs({ "start", "opt" }) do
 		local dir = vim.fs.joinpath(pack_dir(opts), kind)
 		local handle = uv.fs_scandir(dir)
 		if handle then
+			local temps = {}
+			local backups = {}
 			while true do
 				local name = uv.fs_scandir_next(handle)
 				if not name then
 					break
 				end
-				if name:find(".yap-tmp-", 1, true) or name:find(".yap-old-", 1, true) then
-					rm(vim.fs.joinpath(dir, name))
+				local base, tag = atomic.parse_temp_name(name)
+				if base then
+					local full = vim.fs.joinpath(dir, name)
+					if tag == "tmp" then
+						temps[#temps + 1] = full
+					else
+						backups[base] = backups[base] or {}
+						table.insert(backups[base], full)
+					end
 				end
+			end
+			for base, list in pairs(backups) do
+				local dest = vim.fs.joinpath(dir, base)
+				table.sort(list)
+				if not exists(dest) then
+					-- Restore the lexicographically last backup; if restore fails keep backups rather than deleting them.
+					local restore = table.remove(list)
+					if restore then
+						vim.fn.mkdir(dir, "p")
+						uv.fs_rename(restore, dest)
+					end
+				end
+				if exists(dest) then
+					for _, backup in ipairs(list) do
+						pcall(rm, backup)
+					end
+				end
+			end
+			for _, temp in ipairs(temps) do
+				pcall(rm, temp)
 			end
 		end
 	end
@@ -210,6 +245,41 @@ local function swap(temp, dest)
 	end
 	if had_old then
 		rm(backup)
+	end
+end
+
+---@param cwd string
+---@return string?
+local function origin_url(cwd)
+	local res = git.run({ "remote", "get-url", "origin" }, { cwd = cwd })
+	return res.code == 0 and res.stdout ~= "" and res.stdout or nil
+end
+
+---@param cwd string
+---@param src string
+---@return boolean
+local function origin_matches(cwd, src)
+	return origin_url(cwd) == src
+end
+
+--- Copy remote-tracking refs from an existing checkout to its local clone. `git clone <existing>` maps local branches to
+--- origin/*, so without this the swapped checkout keeps stale origin/<default> refs and the next offline update can
+--- resolve an older revision.
+---@param from string
+---@param to string
+local function copy_remote_refs(from, to)
+	local res = git.run({ "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/origin" }, { cwd = from })
+	if res.code == 0 and res.stdout ~= "" then
+		for line in vim.gsplit(res.stdout, "\n", { plain = true }) do
+			local ref, sha = line:match("^(%S+)%s+(%x+)$")
+			if ref and sha then
+				git.ok({ "update-ref", ref, sha }, { cwd = to })
+			end
+		end
+	end
+	local head = git.run({ "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD" }, { cwd = from })
+	if head.code == 0 and head.stdout ~= "" then
+		git.run({ "symbolic-ref", "refs/remotes/origin/HEAD", head.stdout }, { cwd = to })
 	end
 end
 
@@ -358,37 +428,61 @@ function M.sync(compiled, opts)
 			local path_exists = exists(path)
 			local data = lock.plugins[id]
 			local installed = path_exists and git.is_repo(path)
-			-- A matching lock entry is the record that this checkout came from this source. Trust it here: probing
-			-- the remote would add a Git subprocess per plugin to every no-op sync, and a checkout whose origin was
-			-- rewritten behind yap's back is what update()'s source-change path handles.
 			local changed = data ~= nil and data.src ~= entry.src
 			local other = other_kind_path(entry, opts)
+			local skip = false
 
-			-- A plugin that changed start/opt placement can be moved without a network round trip. Only when its
-			-- source did not change: a stale checkout of another repository is not a valid install of this spec.
-			if not path_exists and exists(other) and not changed and git.is_repo(other) then
-				vim.fn.mkdir(vim.fs.dirname(path), "p")
-				local ok, err = uv.fs_rename(other, path)
-				if ok then
-					manifest_dirty = true
-				else
-					failures[#failures + 1] = { id = id, err = ("move failed: %s"):format(tostring(err)) }
-				end
-				installed = installed_entry(entry, opts)
+			-- Never replace a plain (non-git) directory unless a lockfile entry proves yap installed it.
+			if path_exists and not installed and data == nil then
+				failures[#failures + 1] = { id = id, err = "install path exists and is not a yap-managed checkout" }
+				skip = true
 			end
 
-			-- An existing partial/promisor checkout is a legacy install that cannot be locally cloned safely (and
-			-- may already have missing working-tree files); reinstall it as a full clone at its locked revision.
-			local partial = installed and data ~= nil and data.src == entry.src and git.is_partial(path)
+			-- A lockless existing checkout can only be adopted when its origin matches the declared source.
+			if not skip and installed and data == nil and not origin_matches(path, entry.src) then
+				failures[#failures + 1] = {
+					id = id,
+					err = "existing checkout origin does not match declared source",
+				}
+				skip = true
+			end
 
-			if changed then
-				source_changed[id] = true
-				installs[#installs + 1] = entry
-			elseif not installed or partial then
-				installs[#installs + 1] = entry
-			else
-				-- Existing install: check lock metadata against HEAD without reinstalling.
-				existing[#existing + 1] = entry
+			-- A plugin that changed start/opt placement can be moved without a network round trip. Only move a
+			-- checkout recorded in the lockfile; leave unmanaged directories alone.
+			if not skip and not path_exists and exists(other) and not changed and git.is_repo(other) then
+				if data ~= nil then
+					vim.fn.mkdir(vim.fs.dirname(path), "p")
+					local ok, err = uv.fs_rename(other, path)
+					if ok then
+						manifest_dirty = true
+					else
+						failures[#failures + 1] = { id = id, err = ("move failed: %s"):format(tostring(err)) }
+						skip = true
+					end
+					installed = installed_entry(entry, opts)
+				else
+					failures[#failures + 1] = {
+						id = id,
+						err = "install path exists at the other package kind and is not yap-managed",
+					}
+					skip = true
+				end
+			end
+
+			if not skip then
+				-- An existing partial/promisor checkout is a legacy install that cannot be locally cloned safely (and
+				-- may already have missing working-tree files); reinstall it as a full clone at its locked revision.
+				local partial = installed and data ~= nil and data.src == entry.src and git.is_partial(path)
+
+				if changed then
+					source_changed[id] = true
+					installs[#installs + 1] = entry
+				elseif not installed or partial then
+					installs[#installs + 1] = entry
+				else
+					-- Existing install: check lock metadata against HEAD without reinstalling.
+					existing[#existing + 1] = entry
+				end
 			end
 		end
 	end
@@ -418,26 +512,36 @@ function M.sync(compiled, opts)
 	local installed = {}
 	for i, entry in ipairs(installs) do
 		local r = prep_results[i]
-		if r.ok then
+		if not r then
+			failures[#failures + 1] = { id = entry.id, err = "preparation did not complete" }
+		elseif r.ok then
 			local prep = r.res
-			local built, build_err = run_build(entry, prep.temp)
-			if built then
-				swap(prep.temp, M.install_path(entry, opts))
-				if source_changed[entry.id] then
-					local other = other_kind_path(entry, opts)
-					if exists(other) then
-						rm(other)
+			local build_ok, built, build_err = pcall(run_build, entry, prep.temp)
+			if build_ok and built then
+				local swap_ok, swap_err = pcall(swap, prep.temp, M.install_path(entry, opts))
+				if swap_ok then
+					if source_changed[entry.id] then
+						local other = other_kind_path(entry, opts)
+						if exists(other) and git.is_repo(other) then
+							rm(other)
+						end
 					end
+					local data = lock.plugins[entry.id] or {}
+					update_lock_entry(entry, data, prep.rev)
+					lock.plugins[entry.id] = data
+					lock_dirty = true
+					manifest_dirty = true
+					installed[#installed + 1] = entry.id
+				else
+					rm(prep.temp)
+					failures[#failures + 1] = { id = entry.id, err = tostring(swap_err) }
 				end
-				local data = lock.plugins[entry.id] or {}
-				update_lock_entry(entry, data, prep.rev)
-				lock.plugins[entry.id] = data
-				lock_dirty = true
-				manifest_dirty = true
-				installed[#installed + 1] = entry.id
 			else
 				rm(prep.temp)
-				failures[#failures + 1] = { id = entry.id, err = "build failed: " .. tostring(build_err) }
+				failures[#failures + 1] = {
+					id = entry.id,
+					err = "build failed: " .. tostring(build_ok and build_err or built),
+				}
 			end
 		else
 			failures[#failures + 1] = { id = entry.id, err = tostring(r.res) }
@@ -457,6 +561,7 @@ function M.sync(compiled, opts)
 				update_lock_entry(entry, data, head)
 				lock.plugins[entry.id] = data
 				lock_dirty = true
+				manifest_dirty = true
 				repaired[#repaired + 1] = entry.id
 			end
 		else
@@ -497,6 +602,8 @@ function M.update(compiled, names, opts)
 	local manifestlib = require("yap.internal.manifest")
 	local registry = compiled.registry
 	local selflib = require("yap.internal.self")
+	local lock_dirty = false
+	local manifest_dirty = false
 	-- yap itself, when installed as a git clone, is updated in place alongside the plugins (disable with `self = false`).
 	-- Skipped for `target = "lockfile"`: a revert run must not advance anything.
 	local self_entry = opts.self ~= false and opts.target ~= "lockfile" and selflib.detect(opts) or nil
@@ -544,13 +651,40 @@ function M.update(compiled, names, opts)
 					missing_lock = true
 				end
 			end
-			local is_installed = installed_entry(entry, opts)
 			local path = M.install_path(entry, opts)
+			local other = other_kind_path(entry, opts)
+			local path_exists = exists(path)
+			local is_installed = path_exists and git.is_repo(path)
+			local fail_err
+			if path_exists and not is_installed and data.src == nil then
+				fail_err = "install path exists and is not a yap-managed checkout"
+			end
+			if not fail_err and not is_installed and exists(other) and git.is_repo(other) then
+				if data.src == entry.src then
+					vim.fn.mkdir(vim.fs.dirname(path), "p")
+					local ok, err = uv.fs_rename(other, path)
+					if ok then
+						is_installed = true
+						manifest_dirty = true
+					else
+						fail_err = ("move failed: %s"):format(tostring(err))
+					end
+				elseif data.src == nil then
+					fail_err = "install path exists at the other package kind and is not yap-managed"
+				end
+			end
+			if not fail_err and is_installed and data.src == nil and not origin_matches(path, entry.src) then
+				fail_err = "existing checkout origin does not match declared source"
+			end
 			local source_switched = is_installed and data.src ~= nil and data.src ~= entry.src
 			-- Legacy partial checkouts are always replaced by a fresh full clone, even at the same revision.
 			local partial = is_installed and git.is_partial(path)
 
 			tasks[i] = function()
+				if fail_err then
+					results[i] = { kind = "fail", err = fail_err }
+					return
+				end
 				if missing_lock then
 					results[i] = { kind = "fail", err = ("plugin %s has no lockfile revision to revert to"):format(id) }
 					return
@@ -581,18 +715,16 @@ function M.update(compiled, names, opts)
 					local old_rev = git.head(path)
 					local new_rev, label = git.resolve(entry, path, { locked_rev = locked })
 					if new_rev == old_rev and not partial then
-						return { kind = "unchanged" }
+						return { kind = "unchanged", old_rev = old_rev }
 					end
 					if partial and opts.offline then
-						if new_rev == old_rev then
-							return { kind = "unchanged" }
-						end
 						error(("plugin %s is a partial checkout and needs an online reinstall"):format(id), 0)
 					end
 					local temp = temp_path(entry, opts)
 					rm(temp)
 					local clone_ok, clone_err = pcall(function()
 						git.clone(entry.src, temp, { existing = path })
+						copy_remote_refs(path, temp)
 						git.checkout(temp, new_rev)
 					end)
 					if not clone_ok then
@@ -638,8 +770,18 @@ function M.update(compiled, names, opts)
 	local failures = {} ---@type table[]
 	for i, entry in ipairs(candidates) do
 		local r = results[i]
-		if r.kind == "unchanged" then
+		if not r then
+			failures[#failures + 1] = { id = entry.id, err = "preparation did not complete" }
+		elseif r.kind == "unchanged" then
 			unchanged[#unchanged + 1] = entry.id
+			local data = lock.plugins[entry.id]
+			if not lock_entry_matches(entry, data, r.old_rev) then
+				data = data or {}
+				update_lock_entry(entry, data, r.old_rev)
+				lock.plugins[entry.id] = data
+				lock_dirty = true
+				manifest_dirty = true
+			end
 		elseif r.kind == "change" then
 			changes[#changes + 1] = r
 		else
@@ -651,8 +793,11 @@ function M.update(compiled, names, opts)
 	local self_report = self_result
 
 	if #changes == 0 and not self_change then
-		if not exists(manifestlib.path(root)) then
+		if manifest_dirty or not exists(manifestlib.path(root)) then
 			manifestlib.rebuild(root)
+		end
+		if lock_dirty then
+			locklib.write(opts.lock_path, lock)
 		end
 		for _, f in ipairs(failures) do
 			require("yap.internal.diag").warn(("update failed for %s: %s"):format(f.id, f.err))
@@ -680,6 +825,12 @@ function M.update(compiled, names, opts)
 			for _, c in ipairs(changes) do
 				rm(c.temp)
 			end
+			if manifest_dirty or not exists(manifestlib.path(root)) then
+				manifestlib.rebuild(root)
+			end
+			if lock_dirty then
+				locklib.write(opts.lock_path, lock)
+			end
 			return {
 				updated = {},
 				unchanged = unchanged,
@@ -703,12 +854,17 @@ function M.update(compiled, names, opts)
 			local path = M.install_path(c.entry, opts)
 			local ok, err = pcall(function()
 				swap(c.temp, path)
+				local other = other_kind_path(c.entry, opts)
+				if exists(other) and git.is_repo(other) then
+					rm(other)
+				end
 				local data = lock.plugins[c.entry.id] or {}
 				update_lock_entry(c.entry, data, c.new_rev)
 				lock.plugins[c.entry.id] = data
 			end)
 			if ok then
 				dirty = true
+				manifest_dirty = true
 				if c.install then
 					installed[#installed + 1] = c.entry.id
 				else
@@ -737,11 +893,11 @@ function M.update(compiled, names, opts)
 		end
 	end
 
-	if dirty then
+	if dirty or manifest_dirty or not exists(manifestlib.path(root)) then
 		manifestlib.rebuild(root)
+	end
+	if dirty or lock_dirty then
 		locklib.write(opts.lock_path, lock)
-	elseif not exists(manifestlib.path(root)) then
-		manifestlib.rebuild(root)
 	end
 	for _, f in ipairs(failures) do
 		require("yap.internal.diag").warn(("update failed for %s: %s"):format(f.id, f.err))
@@ -817,14 +973,19 @@ function M.status(compiled, opts)
 				installed = exists(path),
 			}
 			if info.installed then
-				local ok, head = pcall(git.head, path)
+				local is_repo = git.is_repo(path)
+				local ok, head = false, nil
+				if is_repo then
+					ok, head = pcall(git.head, path)
+				end
 				info.rev = ok and head or nil
 				info.locked_rev = data and data.rev or nil
 				info.state = "ok"
-				if not ok then
-					-- A directory that exists but is not a readable git checkout (interrupted install, deleted objects).
+				if not is_repo or not ok then
+					-- A directory that exists but is not a readable git checkout (foreign dir, interrupted install,
+					-- deleted objects). Avoid letting git walk up into an enclosing repository.
 					info.state = "error"
-					info.error = tostring(head)
+					info.error = not is_repo and "not a git checkout" or tostring(head)
 					errors[#errors + 1] = id
 				elseif not data then
 					info.state = "unmanaged"
@@ -871,6 +1032,11 @@ function M.status(compiled, opts)
 	-- yap itself as an ordinary checkout: report (offline) so `:Yap status` shows whether an update is pending.
 	local selflib = require("yap.internal.self")
 	local self_entry = opts.self ~= false and selflib.detect(opts) or nil
+	local self_state
+	if self_entry then
+		local ok, res = pcall(selflib.state, self_entry.dir)
+		self_state = ok and res or { id = "yap", dir = self_entry.dir, state = "error", error = tostring(res) }
+	end
 
 	return {
 		plugins = plugins,
@@ -879,7 +1045,7 @@ function M.status(compiled, opts)
 		unmanaged = unmanaged,
 		errors = errors,
 		stale = stale,
-		self = self_entry and selflib.state(self_entry.dir) or nil,
+		self = self_state,
 		summary = {
 			total = #plugins,
 			installed = #vim.tbl_filter(function(p)

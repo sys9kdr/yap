@@ -1,8 +1,9 @@
 --- Install-time package manifest. Written during sync/update/clean and read lazily at runtime only when a plugin
 --- needs main-module resolution or after/plugin sourcing, avoiding runtime filesystem scans and globbing.
-local M = {}
-
+local atomic = require("yap.internal.atomic")
 local uv = vim.uv
+
+local M = {}
 local MANIFEST_NAME = ".yap-manifest.json"
 local MANIFEST_VERSION = 1
 
@@ -97,7 +98,7 @@ function M.build(pack_dir, broken)
 				if not name then
 					break
 				end
-				if not name:find(".yap-tmp-", 1, true) and not name:find(".yap-old-", 1, true) then
+				if not atomic.parse_temp_name(name) then
 					local full = root .. "/" .. name
 					if t == nil then
 						local st = uv.fs_stat(full)
@@ -117,31 +118,10 @@ function M.build(pack_dir, broken)
 	return { version = MANIFEST_VERSION, plugins = plugins }
 end
 
---- Read a small metadata file without a stat: one bounded read covers it, and only a file that filled the first
---- chunk pays for an `fstat` + full re-read. Saves one syscall per read on the normal path.
----@param fd integer
----@return string?
-local function read_all(fd)
-	local chunk = 4096
-	local raw = uv.fs_read(fd, chunk, 0)
-	if raw and #raw == chunk then
-		local stat = uv.fs_fstat(fd)
-		if stat and stat.size > chunk then
-			raw = uv.fs_read(fd, stat.size, 0)
-		end
-	end
-	return raw
-end
-
 ---@param pack_dir string
 ---@return table?
 function M.read(pack_dir)
-	local fd = uv.fs_open(M.path(pack_dir), "r", 438)
-	if not fd then
-		return nil
-	end
-	local raw = read_all(fd)
-	uv.fs_close(fd)
+	local raw = atomic.read_all(M.path(pack_dir))
 	if not raw or raw == "" then
 		return nil
 	end
@@ -149,32 +129,41 @@ function M.read(pack_dir)
 	if not ok or type(decoded) ~= "table" or decoded.version ~= MANIFEST_VERSION or type(decoded.plugins) ~= "table" then
 		return nil
 	end
+	for _, entry in pairs(decoded.plugins) do
+		if type(entry) ~= "table" then
+			return nil
+		end
+		if entry.kind ~= "start" and entry.kind ~= "opt" then
+			return nil
+		end
+		if entry.main ~= nil and entry.main ~= false and type(entry.main) ~= "string" then
+			return nil
+		end
+		if type(entry.has_after_dir) ~= "boolean" then
+			return nil
+		end
+		if entry.after_files ~= nil then
+			if type(entry.after_files) ~= "table" then
+				return nil
+			end
+			for i = 1, #entry.after_files do
+				if type(entry.after_files[i]) ~= "string" then
+					return nil
+				end
+			end
+		end
+		if entry.broken ~= nil and type(entry.broken) ~= "string" then
+			return nil
+		end
+	end
 	return decoded
 end
 
 ---@param pack_dir string
 ---@param manifest table
 function M.write(pack_dir, manifest)
-	local path = M.path(pack_dir)
-	local tmp = path .. ".tmp-" .. tostring(uv.os_getpid())
-	vim.fn.mkdir(pack_dir, "p")
 	local data = vim.json.encode(manifest, { sort_keys = true }) .. "\n"
-	local fd = uv.fs_open(tmp, "w", 438)
-	if not fd then
-		return
-	end
-	local ok = pcall(function()
-		assert(uv.fs_write(fd, data))
-	end)
-	uv.fs_close(fd)
-	if ok then
-		local renamed = uv.fs_rename(tmp, path)
-		if not renamed then
-			uv.fs_unlink(tmp)
-		end
-	else
-		uv.fs_unlink(tmp)
-	end
+	return atomic.write(M.path(pack_dir), data)
 end
 
 ---@param pack_dir string
