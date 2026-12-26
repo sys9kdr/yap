@@ -7,6 +7,8 @@
 ---   1. only the documented hot-path yap modules are loaded at startup
 ---   2. wrapper self time, total startup and yap require self time stay within
 ---      conservative budgets (median of several warm fresh processes)
+---   3. offline smoke children (not timed, after the fixture) cover failed
+---      setup/reload rollback and special-character pack_dir/runtimepath escaping
 local uv = vim.uv
 
 local function dirname(path)
@@ -128,6 +130,13 @@ end
 
 local function lua_quote(value)
 	return string.format("%q", value)
+end
+
+local function rtp_escape(path)
+	if not path:find("[\\,%[%]{}*?$]") then
+		return path
+	end
+	return (path:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1"))
 end
 
 local function env_number(name, default, integer, minimum)
@@ -433,6 +442,49 @@ local ok, err = xpcall(function()
 		end
 	end
 
+	local function run_smoke_child(label, smoke_init, mode)
+		local res = run_child(child_env(base_dir, mode), { "--headless", "-u", smoke_init, "-i", "NONE" }, 60000)
+		if res.code ~= 0 then
+			error(
+				("startup-audit: smoke check %s failed (code %s, signal %s)\nstdout:\n%s\nstderr:\n%s"):format(
+					label,
+					tostring(res.code),
+					tostring(res.signal),
+					res.stdout,
+					res.stderr
+				),
+				0
+			)
+		end
+		check_no_yap_diagnostics(res, "smoke check " .. label)
+		local done = false
+		local fail
+		for line in res.stdout:gmatch("[^\r\n]+") do
+			if line == "YAP_AUDIT_SMOKE_DONE" then
+				done = true
+			else
+				local f = line:match("^YAP_AUDIT_FAIL (.+)$")
+				if f then
+					fail = f
+				end
+			end
+		end
+		if fail then
+			error(("startup-audit: smoke check %s failed: %s"):format(label, fail), 0)
+		end
+		if not done then
+			error(
+				("startup-audit: smoke check %s did not complete\nstdout:\n%s\nstderr:\n%s"):format(
+					label,
+					res.stdout,
+					res.stderr
+				),
+				0
+			)
+		end
+		print("startup audit smoke: " .. label .. " passed")
+	end
+
 	-- Warm vim.loader's bytecode cache in the isolated XDG cache root before any
 	-- measured process. Two warmups also settle the filesystem cache for the fixture.
 	for i = 1, warmups do
@@ -632,6 +684,227 @@ local ok, err = xpcall(function()
 	if #failures > 0 then
 		error("startup audit failed:\n  - " .. table.concat(failures, "\n  - "), 0)
 	end
+
+	-- Offline smoke checks for recent regression classes. These run in separate,
+	-- non-timed children after the timed fixture so they cannot affect the
+	-- require-graph allowlist or timing budgets above.
+	local smoke_dir = base_dir .. "/smoke"
+
+	-- 1. Failed setup/reload rollback: old triggers, keymaps, command stubs and
+	-- module preloads survive; partially applied new triggers do not leak.
+	local rollback_old_dir = smoke_dir .. "/rollback-old-plugin"
+	write_file(
+		rollback_old_dir .. "/plugin/plugin.lua",
+		table.concat({
+			"vim.g.audit_rollback_old_plugin = (vim.g.audit_rollback_old_plugin or 0) + 1",
+			"vim.api.nvim_create_user_command('YapAuditRollbackOldCmd', function()",
+			"  vim.g.audit_rollback_old_cmd = (vim.g.audit_rollback_old_cmd or 0) + 1",
+			"end, { force = true })",
+		}, "\n")
+	)
+	write_file(rollback_old_dir .. "/lua/auditrollbackoldmod.lua", "return { value = 'old' }\n")
+	local rollback_bad_dir = smoke_dir .. "/rollback-late-bad-plugin"
+	write_file(rollback_bad_dir .. "/plugin/plugin.lua", "error('audit rollback late plugin boom')\n")
+	local rollback_old_pack = smoke_dir .. "/rollback-old-pack/pack/yap"
+	local rollback_new_pack = smoke_dir .. "/rollback-new-pack/pack/yap"
+	local rollback_init = smoke_dir .. "/rollback-init.lua"
+	write_file(
+		rollback_init,
+		table.concat({
+			"vim.opt.rtp:prepend(" .. lua_quote(ROOT) .. ")",
+			"vim.loader.enable()",
+			"vim.opt.swapfile = false",
+			"local yap = require('yap')",
+			"yap.setup({",
+			"  {",
+			"    dir = " .. lua_quote(rollback_old_dir) .. ",",
+			"    name = 'audit-rollback-old',",
+			"    cmd = 'YapAuditRollbackOldCmd',",
+			"    keys = { '<F5>' },",
+			"    event = 'User YapAuditRollbackOldEvent',",
+			"    module = 'auditrollbackoldmod',",
+			"    config = function() vim.g.audit_rollback_old_config = (vim.g.audit_rollback_old_config or 0) + 1 end,",
+			"  },",
+			"}, { pack_dir = " .. lua_quote(rollback_old_pack) .. " })",
+			"vim.api.nvim_create_autocmd('VimEnter', {",
+			"  once = true,",
+			"  callback = function()",
+			"    local ok, err = pcall(function()",
+			"      vim.api.nvim_exec_autocmds('CmdlineEnter', {})",
+			"      local old_preload = package.preload.auditrollbackoldmod",
+			"      assert(vim.fn.maparg('<F5>', 'n') ~= '', 'old keymap missing before failed reload')",
+			"      assert(old_preload ~= nil, 'old module preload missing before failed reload')",
+			"      assert(vim.fn.exists(':YapAuditRollbackOldCmd') == 2, 'old command stub missing before failed reload')",
+			"      local old_compiled = yap.get_compiled()",
+			"      local old_packpath = vim.o.packpath",
+			"      local old_rtp = vim.o.runtimepath",
+			"      local ok_bad, err_bad = pcall(yap.setup, {",
+			"        { dir = "
+				.. lua_quote(rollback_old_dir)
+				.. ", name = 'audit-rollback-new', module = 'auditrollbacknewmod', event = 'User YapAuditRollbackNewEvent', keys = { { '<F6>', mode = 'z' } } },",
+			"      }, { pack_dir = " .. lua_quote(rollback_new_pack) .. " })",
+			"      assert(not ok_bad, 'invalid key mode accepted')",
+			"      assert(tostring(err_bad):find('Invalid mode', 1, true) or tostring(err_bad):find('load plan', 1, true), tostring(err_bad))",
+			"      assert(vim.o.packpath == old_packpath, 'failed reload changed packpath')",
+			"      assert(vim.o.runtimepath == old_rtp, 'failed reload changed runtimepath')",
+			"      assert(vim.fn.maparg('<F5>', 'n') ~= '', 'old keymap lost on failed reload')",
+			"      assert(vim.fn.maparg('<F6>', 'n') == '', 'new keymap leaked after failed reload')",
+			"      assert(package.preload.auditrollbackoldmod == old_preload, 'old module preload changed on failed reload')",
+			"      assert(package.preload.auditrollbacknewmod == nil, 'new module preload leaked after failed reload')",
+			"      assert(vim.fn.exists(':YapAuditRollbackOldCmd') == 2, 'old command stub lost on failed reload')",
+			"      assert(yap.get_compiled() == old_compiled, 'last plan replaced on failed reload')",
+			"      vim.bo.filetype = 'lua'",
+			"      local ok_late, err_late = pcall(yap.setup, {",
+			"        { dir = "
+				.. lua_quote(rollback_bad_dir)
+				.. ", name = 'audit-rollback-late-bad', ft = 'lua', module = 'auditrollbackoldmod', event = 'User YapAuditRollbackLateEvent', keys = { '<F7>' } },",
+			"      }, { pack_dir = " .. lua_quote(rollback_new_pack) .. " })",
+			"      assert(not ok_late and tostring(err_late):find('audit rollback late plugin boom', 1, true), tostring(err_late))",
+			"      assert(vim.o.packpath == old_packpath, 'late failure changed packpath')",
+			"      assert(vim.o.runtimepath == old_rtp, 'late failure changed runtimepath')",
+			"      assert(vim.fn.maparg('<F5>', 'n') ~= '', 'old keymap lost on late failure')",
+			"      assert(vim.fn.maparg('<F7>', 'n') == '', 'new keymap leaked after late failure')",
+			"      assert(package.preload.auditrollbackoldmod == old_preload, 'old module preload changed on late failure')",
+			"      assert(vim.fn.exists(':YapAuditRollbackOldCmd') == 2, 'old command stub lost on late failure')",
+			"      assert(yap.get_compiled() == old_compiled, 'last plan replaced on late failure')",
+			"      vim.api.nvim_exec_autocmds('User', { pattern = 'YapAuditRollbackNewEvent' })",
+			"      vim.api.nvim_exec_autocmds('User', { pattern = 'YapAuditRollbackLateEvent' })",
+			"      assert(vim.g.audit_rollback_old_plugin == nil, 'failed reload leaked a new event trigger')",
+			"      vim.api.nvim_exec_autocmds('User', { pattern = 'YapAuditRollbackOldEvent' })",
+			"      assert(vim.g.audit_rollback_old_plugin == 1, 'old event trigger lost: ' .. tostring(vim.g.audit_rollback_old_plugin))",
+			"      assert(vim.g.audit_rollback_old_config == 1, 'old config did not run: ' .. tostring(vim.g.audit_rollback_old_config))",
+			"      vim.cmd('YapAuditRollbackOldCmd')",
+			"      assert(vim.g.audit_rollback_old_cmd == 1, 'old command route lost: ' .. tostring(vim.g.audit_rollback_old_cmd))",
+			"      vim.api.nvim_exec_autocmds('User', { pattern = 'YapAuditRollbackNewEvent' })",
+			"      vim.api.nvim_exec_autocmds('User', { pattern = 'YapAuditRollbackLateEvent' })",
+			"      assert(vim.g.audit_rollback_old_plugin == 1, 'new event trigger leaked after failed reload')",
+			"    end)",
+			"    if not ok then",
+			"      print('YAP_AUDIT_FAIL ' .. tostring(err))",
+			"      vim.cmd('cq')",
+			"      return",
+			"    end",
+			"    print('YAP_AUDIT_SMOKE_DONE')",
+			"    vim.cmd('qa!')",
+			"  end,",
+			"})",
+			"",
+		}, "\n")
+	)
+	run_smoke_child("failed reload/setup rollback", rollback_init, "rollback")
+
+	-- 2. Special-character pack_dir / runtimepath escaping: a managed package
+	-- under a comma/$/glob pack_dir and a local plugin under such a path both
+	-- load, and option strings keep exactly one escaped entry per path.
+	local special_root = smoke_dir .. "/special,weird$HOME#%[]{}*?"
+	local special_pack_dir = special_root .. "/pack/yap"
+	local special_managed_dir = special_pack_dir .. "/start/audit-special"
+	local special_local_dir = special_root .. "/local-plugin"
+	write_file(
+		special_managed_dir .. "/plugin/plugin.lua",
+		"vim.g.audit_special_managed_plugin = (vim.g.audit_special_managed_plugin or 0) + 1\n"
+	)
+	write_file(
+		special_managed_dir .. "/after/plugin/plugin.lua",
+		"vim.g.audit_special_managed_after = (vim.g.audit_special_managed_after or 0) + 1\n"
+	)
+	write_file(special_managed_dir .. "/lua/auditspecialmod.lua", "return { value = 'managed-ok' }\n")
+	write_file(
+		special_local_dir .. "/plugin/plugin.lua",
+		"vim.g.audit_special_local_plugin = (vim.g.audit_special_local_plugin or 0) + 1\n"
+	)
+	write_file(
+		special_local_dir .. "/after/plugin/plugin.lua",
+		"vim.g.audit_special_local_after = (vim.g.audit_special_local_after or 0) + 1\n"
+	)
+	write_file(special_local_dir .. "/lua/auditspeciallocalmod.lua", "return { value = 'local-ok' }\n")
+	local special_site = dirname(dirname(special_pack_dir))
+	local escaped_special_site = rtp_escape(special_site)
+	local escaped_special_local_dir = rtp_escape(special_local_dir)
+	local escaped_special_local_after = rtp_escape(special_local_dir .. "/after")
+	local escaped_special_managed_dir = rtp_escape(special_managed_dir)
+	local escaped_special_managed_after = rtp_escape(special_managed_dir .. "/after")
+	local special_init = smoke_dir .. "/special-init.lua"
+	-- Keep vim.loader's cache_loader out of this smoke: its runtimepath lookup does not resolve modules under
+	-- escaped special-character paths, which is outside yap's escaping contract.
+	write_file(
+		special_init,
+		table.concat({
+			"vim.opt.rtp:prepend(" .. lua_quote(ROOT) .. ")",
+			"vim.opt.swapfile = false",
+			"local yap = require('yap')",
+			"yap.setup({",
+			"  {",
+			"    dir = " .. lua_quote(special_local_dir) .. ",",
+			"    name = 'audit-special-local',",
+			"    config = function() vim.g.audit_special_local_config = require('auditspeciallocalmod').value end,",
+			"  },",
+			"  {",
+			"    url = 'https://example.invalid/audit-special',",
+			"    name = 'audit-special',",
+			"    config = function() vim.g.audit_special_managed_config = require('auditspecialmod').value end,",
+			"  },",
+			"}, { pack_dir = " .. lua_quote(special_pack_dir) .. " })",
+			"local packpath_before_reload = vim.o.packpath",
+			"local rtp_before_reload = vim.o.runtimepath",
+			"yap.reload()",
+			"local packpath_after_reload = vim.o.packpath",
+			"local rtp_after_reload = vim.o.runtimepath",
+			"vim.api.nvim_create_autocmd('VimEnter', {",
+			"  once = true,",
+			"  callback = function()",
+			"    local ok, err = pcall(function()",
+			"      assert(packpath_before_reload == packpath_after_reload, 'reload changed escaped packpath')",
+			"      assert(rtp_before_reload == rtp_after_reload, 'reload changed escaped runtimepath')",
+			"      local function escaped_once(value, escaped, label)",
+			"        local count, pos = 0, 1",
+			"        while true do",
+			"          local first = value:find(escaped, pos, true)",
+			"          if not first then break end",
+			"          local before = first > 1 and value:sub(first - 1, first - 1) or ''",
+			"          local after = first + #escaped <= #value and value:sub(first + #escaped, first + #escaped) or ''",
+			"          if (first == 1 or before == ',') and (after == '' or after == ',') then count = count + 1 end",
+			"          pos = first + 1",
+			"        end",
+			"        assert(count == 1, label .. ' expected one escaped entry, found ' .. count .. ': ' .. escaped)",
+			"      end",
+			"      local function literal_once(list, path, label)",
+			"        local count = 0",
+			"        for _, entry in ipairs(list) do if entry == path then count = count + 1 end end",
+			"        assert(count == 1, label .. ' expected one literal entry, found ' .. count .. ': ' .. path)",
+			"      end",
+			"      escaped_once(vim.o.packpath, " .. lua_quote(escaped_special_site) .. ", 'packpath')",
+			"      escaped_once(vim.o.runtimepath, " .. lua_quote(escaped_special_local_dir) .. ", 'runtimepath')",
+			"      escaped_once(vim.o.runtimepath, " .. lua_quote(escaped_special_local_after) .. ", 'runtimepath')",
+			"      local runtime_paths = vim.api.nvim_list_runtime_paths()",
+			"      literal_once(runtime_paths, " .. lua_quote(special_local_dir) .. ", 'runtimepath')",
+			"      literal_once(runtime_paths, " .. lua_quote(special_local_dir .. "/after") .. ", 'runtimepath')",
+			"      assert(vim.g.audit_special_local_plugin == 1, 'special local plugin count ' .. tostring(vim.g.audit_special_local_plugin))",
+			"      assert(vim.g.audit_special_local_after == 1, 'special local after count ' .. tostring(vim.g.audit_special_local_after))",
+			"      assert(vim.g.audit_special_local_config == 'local-ok', 'special local config ' .. tostring(vim.g.audit_special_local_config))",
+			"      assert(vim.g.audit_special_managed_plugin == 1, 'special managed plugin count ' .. tostring(vim.g.audit_special_managed_plugin))",
+			"      assert(vim.g.audit_special_managed_after == 1, 'special managed after count ' .. tostring(vim.g.audit_special_managed_after))",
+			"      assert(vim.g.audit_special_managed_config == 'managed-ok', 'special managed config ' .. tostring(vim.g.audit_special_managed_config))",
+			"      escaped_once(vim.o.runtimepath, " .. lua_quote(escaped_special_managed_dir) .. ", 'runtimepath')",
+			"      escaped_once(vim.o.runtimepath, " .. lua_quote(escaped_special_managed_after) .. ", 'runtimepath')",
+			"      runtime_paths = vim.api.nvim_list_runtime_paths()",
+			"      literal_once(runtime_paths, " .. lua_quote(special_managed_dir) .. ", 'runtimepath')",
+			"      literal_once(runtime_paths, " .. lua_quote(special_managed_dir .. "/after") .. ", 'runtimepath')",
+			"    end)",
+			"    if not ok then",
+			"      print('YAP_AUDIT_FAIL ' .. tostring(err))",
+			"      vim.cmd('cq')",
+			"      return",
+			"    end",
+			"    print('YAP_AUDIT_SMOKE_DONE')",
+			"    vim.cmd('qa!')",
+			"  end,",
+			"})",
+			"",
+		}, "\n")
+	)
+	run_smoke_child("special-character pack_dir/runtimepath escaping", special_init, "special")
+
 	print("startup audit passed")
 end, debug.traceback)
 
