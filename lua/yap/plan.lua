@@ -255,15 +255,6 @@ local has_run_plan = false
 -- Loader.did_ftdetect so reloading a plan does not run the same detection scripts again.
 local sourced_ftdetect = {}
 
--- Vim's glob magic for one literal path segment. Neovim has no globescape(): prefix every metacharacter (and the
--- backslash itself) so a pkg dir containing e.g. brackets or `$HOME` still matches by name instead of being read as a
--- pattern or environment variable.
----@param segment string
----@return string
-local function glob_escape(segment)
-	return (segment:gsub("[\\%[%]{}*?$]", "\\%0"))
-end
-
 --- Neovim's runtime-file lookup expands `$VAR` and treats some glob bracket/brace characters specially even when
 --- 'runtimepath' entries are escaped, so plugin/ and after/plugin/ files in such a local directory are not resolved by
 --- Neovim's startup passes and must be sourced explicitly by yap.
@@ -271,84 +262,6 @@ end
 ---@return boolean
 local function local_dir_native_runtime_ok(dir)
 	return not dir:find("[%$%[%]{}]")
-end
-
-local source_env_counter = 0
-
--- `:source` expands `$VAR`/`${VAR}` even with `magic.file = false`, which breaks literal paths containing `$`.
--- Rewrite each `$` token to a temporary environment variable whose value is the original literal token, then source
--- the resulting path through the structured command API. Values are not re-expanded, so the literal path is opened;
--- `magic.file = false, bar = false` protects `#`, `%`, wildcards and `|` at the same time.
----@param path string
-local function safe_source(path)
-	local target = path
-	local saved
-	if path:find("$", 1, true) then
-		saved = {}
-		local out = {}
-		local i = 1
-		local len = #path
-		while i <= len do
-			if path:sub(i, i) == "$" then
-				local token_end
-				local brace_name, brace_stop = path:match("^%$%{([A-Za-z_][A-Za-z0-9_]*)%}()", i)
-				if brace_name then
-					token_end = brace_stop - 1
-				else
-					local name, name_stop = path:match("^%$([A-Za-z_][A-Za-z0-9_]*)()", i)
-					token_end = name and (name_stop - 1) or i
-				end
-				source_env_counter = source_env_counter + 1
-				local tmp = "YAPSRC" .. source_env_counter
-				while vim.env[tmp] ~= nil do
-					tmp = tmp .. "X"
-				end
-				vim.env[tmp] = path:sub(i, token_end)
-				saved[#saved + 1] = tmp
-				out[#out + 1] = "${" .. tmp .. "}"
-				i = token_end + 1
-			else
-				local next_dollar = path:find("$", i + 1, true)
-				if next_dollar then
-					out[#out + 1] = path:sub(i, next_dollar - 1)
-					i = next_dollar
-				else
-					out[#out + 1] = path:sub(i)
-					break
-				end
-			end
-		end
-		target = table.concat(out)
-	end
-	local ok, err = pcall(vim.cmd.source, { target, magic = { file = false, bar = false } })
-	if saved then
-		for _, tmp in ipairs(saved) do
-			vim.env[tmp] = nil
-		end
-	end
-	return ok, err
-end
-
---- Source a plugin's ftdetect files so a lazy `ft` trigger can see filetypes the plugin itself defines. Mirrors
---- lazy.nvim's handler setup: ftdetect scripts run in the `filetypedetect` augroup. Native `:packadd` runs them again
---- when the plugin activates, so detection scripts must tolerate a second execution (most use vim.filetype.add or
---- idempotent autocmds; yap does not claim exactly-once execution of plugin scripts).
----@param dir string
-local function source_ftdetect(dir)
-	if sourced_ftdetect[dir] or not uv.fs_stat(dir .. "/ftdetect") then
-		return
-	end
-	local files = vim.fn.glob(glob_escape(dir) .. "/ftdetect/**/*.{lua,vim}", true, true)
-	if #files == 0 then
-		return
-	end
-	sourced_ftdetect[dir] = true
-	table.sort(files)
-	pcall(vim.cmd, "augroup filetypedetect")
-	for _, file in ipairs(files) do
-		safe_source(file)
-	end
-	pcall(vim.cmd, "augroup END")
 end
 
 ---@param path string
@@ -363,51 +276,15 @@ local function in_rtp(path)
 	return false
 end
 
---- True when an active 'runtimepath' entry provides `name` as `colors/<name>.{vim,lua}`. Equivalent to the
---- direct-name part of `getcompletion("", "color")` (which scans the same runtime dirs and returns basenames only)
---- without the Vimscript completion machinery: ~20us vs ~400us per ColorSchemePre invocation.
----@param name string
----@return boolean
-local function active_color_exists(name)
-	-- nvim_list_runtime_paths includes active pack/*/start directories even before packloadall adds them to the
-	-- 'runtimepath' option, so an installed start package's colorscheme wins over a lazy duplicate during init.lua.
-	local paths = vim.api.nvim_list_runtime_paths()
-	local suffix = "/colors/" .. name
-	for i = 1, #paths do
-		local dir = paths[i]
-		if dir == "" then
-			dir = "."
-		end
-		if uv.fs_stat(dir .. suffix .. ".vim") or uv.fs_stat(dir .. suffix .. ".lua") then
-			return true
-		end
-	end
-	return false
-end
-
+--- Source a lazy ft plugin's ftdetect files so its own filetype detection runs before activation.
 ---@param dir string
----@return table<string, boolean>
-local function scan_dir_names(dir)
-	local set = {}
-	local handle = uv.fs_scandir(dir)
-	if not handle then
-		return set
+local function source_ftdetect(dir)
+	if sourced_ftdetect[dir] or not uv.fs_stat(dir .. "/ftdetect") then
+		return
 	end
-	while true do
-		local name, t = uv.fs_scandir_next(handle)
-		if not name then
-			break
-		end
-		local generated_temp = name:match("^.+%.yap%-tmp%-%d+%-%d+$") or name:match("^.+%.yap%-old%-%d+%-%d+$")
-		if (t == "directory" or t == "link" or t == nil) and not generated_temp then
-			set[name] = true
-		end
-	end
-	return set
+	require("yap.internal.plan_cold").source_ftdetect(dir, sourced_ftdetect)
 end
 
---- The plugin table handed to `init`, `cond`, `opts` functions and `config` (lazy.nvim passes its LazyPlugin).
---- Before installation `dir` is the planned path; `config` overrides it with the actual loaded directory.
 ---@param id string
 ---@param entry YapEntry
 ---@param pack_dir string
@@ -1004,8 +881,9 @@ local function build_plan(compiled, opts)
 				if not m.after_files then
 					return
 				end
+				local path = require("yap.internal.path")
 				for i = 1, #m.after_files do
-					safe_source(dir .. "/" .. m.after_files[i])
+					path.safe_source(dir .. "/" .. m.after_files[i])
 				end
 				return
 			end
@@ -1013,10 +891,11 @@ local function build_plan(compiled, opts)
 		if not uv.fs_stat(dir .. "/after/plugin") then
 			return
 		end
-		local files = vim.fn.glob(glob_escape(dir) .. "/after/plugin/**/*.{lua,vim}", true, true)
+		local path = require("yap.internal.path")
+		local files = vim.fn.glob(path.glob_escape(dir) .. "/after/plugin/**/*.{lua,vim}", true, true)
 		table.sort(files)
 		for _, file in ipairs(files) do
-			safe_source(file)
+			path.safe_source(file)
 		end
 	end
 
@@ -1024,8 +903,9 @@ local function build_plan(compiled, opts)
 		if not uv.fs_stat(dir .. subdir) then
 			return
 		end
-		for _, file in ipairs(vim.fn.glob(glob_escape(dir) .. pattern, true, true)) do
-			safe_source(file)
+		local path = require("yap.internal.path")
+		for _, file in ipairs(vim.fn.glob(path.glob_escape(dir) .. pattern, true, true)) do
+			path.safe_source(file)
 		end
 	end
 
@@ -2088,7 +1968,11 @@ local function build_plan(compiled, opts)
 				local before = current_phase() == "before"
 				-- Direct active-runtimepath colorschemes win over lazy plugins in every phase; pending init-time plugins
 				-- whose main rtp entry is temporarily hidden are not visible here and still fall through to the scan.
-				if not name:find("/", 1, true) and not name:find("\\", 1, true) and active_color_exists(name) then
+				if
+					not name:find("/", 1, true)
+					and not name:find("\\", 1, true)
+					and require("yap.internal.plan_cold").active_color_exists(name)
+				then
 					return
 				end
 				local best_id, best_dir
@@ -2587,7 +2471,7 @@ local function build_plan(compiled, opts)
 		local function native_start_set()
 			if native_start_ready == nil then
 				if vim.v.vim_did_init == 0 and vim.go.loadplugins and not opts.packloadall_ran then
-					native_start_ready = scan_dir_names(pack_dir .. "/start")
+					native_start_ready = require("yap.internal.plan_cold").scan_dir_names(pack_dir .. "/start")
 				else
 					native_start_ready = false
 				end
