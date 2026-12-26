@@ -3255,6 +3255,62 @@ test("startup: direct build_plan guards unknown/disabled/cond ids and falls back
 	)
 end)
 
+test("startup: direct build_plan falls back for precomputed entry/key metadata", function()
+	local opts_dir = new_dir("direct-meta-opts")
+	write(
+		vim.fs.joinpath(opts_dir, "plugin/plugin.lua"),
+		"vim.g.direct_meta_opts_plugin = (vim.g.direct_meta_opts_plugin or 0) + 1\n"
+	)
+	local keys_dir = new_dir("direct-meta-keys")
+	write(
+		vim.fs.joinpath(keys_dir, "plugin/plugin.lua"),
+		"vim.g.direct_meta_keys_plugin = (vim.g.direct_meta_keys_plugin or 0) + 1\n"
+	)
+	local pack_dir = vim.fs.joinpath(new_dir("pack-direct-meta"), "pack", "yap")
+	run_child(
+		"direct-meta",
+		table.concat({
+			"local spec_lib = require('yap.spec')",
+			"local plan_lib = require('yap.plan')",
+			("local compiled = spec_lib.compile({ { dir = %q, name = 'direct-meta-opts', lazy = true, event = 'User DirectMetaOpts', opts = function(plugin, base) base.via = 'fn'; base.name = plugin.name; return base end, config = function(plugin, opts) vim.g.direct_meta_opts = opts.via .. ':' .. opts.name .. ':' .. tostring(plugin.lazy) end }, { dir = %q, name = 'direct-meta-static', lazy = true, keys = { { '<F7>', rhs = '' }, { '<F8>', rhs = '<Nop>' } } }, { dir = %q, name = 'direct-meta-declared', lazy = true, keys = { { '<F10>', rhs = '<cmd>let g:direct_meta_rhs = 1<cr>', desc = 'direct', silent = true, nowait = true } } } })"):format(
+				opts_dir,
+				keys_dir,
+				keys_dir
+			),
+			"-- Simulate direct build_plan callers whose entries lack annotate()/compile() metadata.",
+			"for _, entry in pairs(compiled.registry) do",
+			"  entry.view_lazy = nil",
+			"  entry.needs_manifest_main = nil",
+			"  entry.opts_is_function = nil",
+			"  entry.opts_is_table = nil",
+			"  entry.modules = nil",
+			"  entry.local_native_runtime_ok = nil",
+			"end",
+			("local enabled_ok, cond_ok = plan_lib.resolve_verdicts(compiled.registry, %q)"):format(pack_dir),
+			("local plan = plan_lib.build_plan(compiled, { pack_dir = %q, enabled_ok = enabled_ok, cond_ok = cond_ok })"):format(
+				pack_dir
+			),
+			"plan()",
+		}, "\n"),
+		table.concat({
+			"assert(vim.fn.maparg('<F7>', 'n') ~= '' and vim.fn.maparg('<F8>', 'n') ~= '', 'static key maps missing')",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F7>', true, false, true), 'mx', false)",
+			"assert(vim.g.direct_meta_keys_plugin == nil, 'static nop loaded the direct plugin')",
+			"local declared = vim.fn.maparg('<F10>', 'n', false, true)",
+			"assert(",
+			"  declared and declared.desc == 'direct' and declared.silent == 1 and declared.nowait == 1,",
+			"  'declared key opts lost: ' .. vim.inspect(declared)",
+			")",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'DirectMetaOpts' })",
+			"assert(vim.g.direct_meta_opts_plugin == 1, 'direct opts plugin did not load')",
+			"assert(",
+			"  vim.g.direct_meta_opts == 'fn:direct-meta-opts:true',",
+			"  'opts/lazy fallback failed: ' .. tostring(vim.g.direct_meta_opts)",
+			")",
+		}, "\n")
+	)
+end)
+
 test("startup: static nop and false key entries do not load the plugin", function()
 	local dir = new_dir("keys-static")
 	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.keys_static_loaded = (vim.g.keys_static_loaded or 0) + 1\n")

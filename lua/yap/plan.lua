@@ -399,11 +399,15 @@ end
 ---@param overrides? { dir?: string, manifest_main?: string }
 ---@return YapPluginView
 local function plugin_view(id, entry, pack_dir, overrides)
-	local lazy = entry.lazy
+	local lazy = entry.view_lazy
 	if lazy == nil then
-		-- An inline dependency defaults to lazy in lazy.nvim even when its eager parent activates it at startup.
-		lazy = entry.inline_dep == true or not entry.eager
+		lazy = entry.lazy
+		if lazy == nil then
+			-- An inline dependency defaults to lazy in lazy.nvim even when its eager parent activates it at startup.
+			lazy = entry.inline_dep == true or not entry.eager
+		end
 	end
+	local spec = entry.spec
 	return {
 		name = id,
 		dir = (overrides and overrides.dir)
@@ -431,12 +435,12 @@ local function plugin_view(id, entry, pack_dir, overrides)
 		build = entry.build,
 		module = entry.module,
 		data = entry.data,
-		config = entry.spec and entry.spec.config,
+		config = spec and spec.config,
 		init = entry.init,
-		event = entry.spec and entry.spec.event,
-		cmd = entry.spec and entry.spec.cmd,
-		ft = entry.spec and entry.spec.ft,
-		keys = entry.spec and entry.spec.keys,
+		event = spec and spec.event,
+		cmd = spec and spec.cmd,
+		ft = spec and spec.ft,
+		keys = spec and spec.keys,
 		dependencies = entry.dependencies,
 	}
 end
@@ -585,7 +589,8 @@ local function snapshot_keymap(mode, lhs, buf)
 	if not active_key_txn then
 		return
 	end
-	local want = vim.api.nvim_replace_termcodes(lhs, true, true, true)
+	-- Only `<...>` key notation changes under termcode expansion; plain lhs values are already canonical.
+	local want = lhs:find("<", 1, true) and vim.api.nvim_replace_termcodes(lhs, true, true, true) or lhs
 	local id = mode .. "\0" .. tostring(buf or 0) .. "\0" .. want
 	if active_key_txn.seen[id] then
 		return
@@ -687,6 +692,69 @@ local function set_keymap(mode, lhs, rhs, callback, opts)
 	else
 		vim.api.nvim_set_keymap(mode, lhs, rhs, opts)
 	end
+end
+
+--- Build the immutable option table for one key route group. Loader trigger maps only honor desc/silent/nowait
+--- (lazy.nvim likewise ignores noremap/remap/expr on the loader wrapper); declared rhs maps get every spec option.
+---@param group_entry table
+---@param declared boolean
+---@return table
+local function build_key_opts(group_entry, declared)
+	local map_options = {}
+	local desc = group_entry.desc
+	if not declared and desc == nil then
+		desc = "yap: load on key"
+	end
+	if desc ~= nil then
+		map_options.desc = desc
+	end
+	if group_entry.silent ~= nil then
+		map_options.silent = group_entry.silent
+	end
+	if group_entry.nowait ~= nil then
+		map_options.nowait = group_entry.nowait
+	end
+	if not declared then
+		-- lazy.nvim's loader wrapper is an expr mapping (it returns nothing) so operator-pending mappings
+		-- still work; the replay itself is queued with feedkeys.
+		map_options.expr = true
+	else
+		if group_entry.noremap ~= nil then
+			map_options.noremap = group_entry.noremap
+		end
+		if group_entry.remap ~= nil then
+			map_options.remap = group_entry.remap
+		end
+		if group_entry.expr ~= nil then
+			map_options.expr = group_entry.expr
+		end
+		if group_entry.script ~= nil then
+			map_options.script = group_entry.script
+		end
+		if group_entry.replace_keycodes ~= nil then
+			map_options.replace_keycodes = group_entry.replace_keycodes
+		end
+		if group_entry.unique ~= nil then
+			map_options.unique = group_entry.unique
+		end
+	end
+	return map_options
+end
+
+--- Copy a precomputed key option table for one install. set_keymap normalizes its input in place, so every map gets
+--- a fresh table; the immutable base is computed once per key group at plan build.
+---@param base table
+---@param buf? integer
+---@return table
+local function copy_key_opts(base, buf)
+	local opts = {}
+	for k, v in pairs(base) do
+		opts[k] = v
+	end
+	if buf then
+		opts.buffer = buf
+	end
+	return opts
 end
 
 ---@param compiled YapCompiled
@@ -921,6 +989,89 @@ local function build_plan(compiled, opts)
 		local live = allowed_ids(ids)
 		if #live > 0 then
 			module_routes[modname] = live
+		end
+	end
+
+	-- Precompute key trigger groups once at plan build. Grouping by canonical key/mode/ft (and filtering disabled
+	-- plugins) is static for this plan; only per-run state (trigger maps/cleaned flags) is reset in run_plan. The
+	-- static rhs verdict and declared/loader map option bases are computed here so a FileType map install does not
+	-- repeat them per buffer.
+	local key_groups, key_order = {}, {}
+	do
+		local lhs_names = {}
+		for lhs in pairs(routes.keys) do
+			lhs_names[#lhs_names + 1] = lhs
+		end
+		table.sort(lhs_names)
+		for _, lhs in ipairs(lhs_names) do
+			for _, entry in ipairs(routes.keys[lhs]) do
+				-- Only entries with at least one active plugin may choose the shared map's rhs/options; otherwise a
+				-- disabled plugin's declaration would leak onto the active plugin sharing the key.
+				local active_ids = {}
+				for _, id in ipairs(entry.ids) do
+					if enabled_ok[id] and cond_ok[id] then
+						active_ids[#active_ids + 1] = id
+					end
+				end
+				if #active_ids > 0 then
+					local canon = lhs:find("[<>]") and vim.api.nvim_replace_termcodes(lhs, true, true, true) or lhs
+					local group_id = canon .. "\0" .. entry.mode .. "\0" .. (entry.ft and table.concat(entry.ft, "\0") or "")
+					local group_entry = key_groups[group_id]
+					if not group_entry then
+						local rhs = entry.rhs
+						local is_static = type(rhs) == "string" and (rhs == "" or rhs:lower() == "<nop>")
+						group_entry = {
+							lhs = lhs,
+							mode = entry.mode,
+							rhs = rhs,
+							is_static = is_static,
+							rhs_is_function = type(rhs) == "function",
+							desc = entry.desc,
+							silent = entry.silent,
+							nowait = entry.nowait,
+							noremap = entry.noremap,
+							remap = entry.remap,
+							expr = entry.expr,
+							script = entry.script,
+							replace_keycodes = entry.replace_keycodes,
+							unique = entry.unique,
+							ft = entry.ft,
+							ids = {},
+						}
+						-- A static no-op map only installs declared opts; a plain trigger map (rhs nil) only installs
+						-- loader opts. Build only the bases that path can actually use.
+						if is_static then
+							group_entry.declared_opts = build_key_opts(group_entry, true)
+						else
+							group_entry.loader_opts = build_key_opts(group_entry, false)
+							if rhs ~= nil then
+								group_entry.declared_opts = build_key_opts(group_entry, true)
+							end
+						end
+						key_groups[group_id] = group_entry
+						table.insert(key_order, group_entry)
+					end
+					for _, id in ipairs(active_ids) do
+						if not vim.list_contains(group_entry.ids, id) then
+							table.insert(group_entry.ids, id)
+						end
+					end
+				end
+			end
+		end
+	end
+	local key_groups_by_id = {}
+	for _, group_entry in ipairs(key_order) do
+		local ids = group_entry.ids
+		if #ids > 0 and group_entry.rhs ~= false then
+			for _, id in ipairs(ids) do
+				local list = key_groups_by_id[id]
+				if not list then
+					list = {}
+					key_groups_by_id[id] = list
+				end
+				list[#list + 1] = group_entry
+			end
 		end
 	end
 
@@ -1172,7 +1323,11 @@ local function build_plan(compiled, opts)
 	---@return table
 	local function resolve_opts(entry, plugin)
 		local entry_opts = entry.opts
-		if type(entry_opts) == "function" then
+		local is_function = entry.opts_is_function
+		if is_function == nil then
+			is_function = type(entry_opts) == "function"
+		end
+		if is_function then
 			local base = {}
 			local res = entry_opts(plugin, base)
 			if type(res) == "table" then
@@ -1182,7 +1337,30 @@ local function build_plan(compiled, opts)
 			end
 			return base
 		end
-		return type(entry_opts) == "table" and entry_opts or {}
+		local is_table = entry.opts_is_table
+		if is_table == nil then
+			is_table = type(entry_opts) == "table"
+		end
+		return is_table and entry_opts or {}
+	end
+
+	-- Build the plugin view lazily only when a config hook needs it; most loaded plugins have no config hook.
+	local function plugin_for_hooks(id, entry, plugin_dir)
+		local manifest_main
+		local needs_manifest_main = entry.needs_manifest_main
+		if needs_manifest_main == nil then
+			needs_manifest_main = entry.config ~= nil
+				and entry.auto_main == true
+				and entry.main == nil
+				and not entry.local_plugin
+		end
+		if needs_manifest_main then
+			local m = get_manifest_entry(id)
+			if m and type(m.main) == "string" then
+				manifest_main = m.main
+			end
+		end
+		return plugin_view(id, entry, pack_dir, { dir = plugin_dir, manifest_main = manifest_main })
 	end
 
 	-- `partial` runs the hooks but keeps the plugin pending for the startup finalizer, for a startup require() that needs
@@ -1192,24 +1370,17 @@ local function build_plan(compiled, opts)
 		return r ~= nil and r.pending ~= nil and not r.hooks and not r.failed
 	end
 
+	-- Terminal for the deferral too (the former `loaded[id] = "failed"` overwrote pending_startup): the finalizer must
+	-- not re-run a load that already threw. processed already blocks re-entry.
+	local function mark_failed(r, id, entry, err)
+		r.failed = true
+		if not entry.silent then
+			require("yap.internal.diag").warn("failed to load " .. id .. ": " .. tostring(err))
+		end
+	end
+
 	local function run_hooks(id, entry, start, plugin_dir, hook_opts)
 		local r = loader:record(id)
-		local function mark_failed(err)
-			-- Terminal for the deferral too (the former `loaded[id] = "failed"` overwrote pending_startup): the
-			-- finalizer must not re-run a load that already threw. processed already blocks re-entry.
-			r.failed = true
-			if not entry.silent then
-				require("yap.internal.diag").warn("failed to load " .. id .. ": " .. tostring(err))
-			end
-		end
-		local manifest_main
-		if entry.config and entry.auto_main and not entry.main and not entry.local_plugin then
-			local m = get_manifest_entry(id)
-			if m and type(m.main) == "string" then
-				manifest_main = m.main
-			end
-		end
-		local plugin = plugin_view(id, entry, pack_dir, { dir = plugin_dir, manifest_main = manifest_main })
 		local pending = r.pending
 		if pending and pending.hooks_ran then
 			if not (hook_opts and hook_opts.partial) then
@@ -1231,11 +1402,12 @@ local function build_plan(compiled, opts)
 					end
 				end)
 				if not ok_req then
-					mark_failed(err_req)
+					mark_failed(r, id, entry, err_req)
 					return
 				end
 			end
 			if entry.config then
+				local plugin = plugin_for_hooks(id, entry, plugin_dir)
 				local ok_cfg, err_cfg = pcall(function()
 					entry.config(plugin, resolve_opts(entry, plugin))
 				end)
@@ -1257,7 +1429,7 @@ local function build_plan(compiled, opts)
 				end
 			end)
 			if not ok_req then
-				mark_failed(err_req)
+				mark_failed(r, id, entry, err_req)
 				if on_fail then
 					on_fail(id, tostring(err_req))
 				end
@@ -1265,6 +1437,7 @@ local function build_plan(compiled, opts)
 			end
 		end
 		if entry.config then
+			local plugin = plugin_for_hooks(id, entry, plugin_dir)
 			local ok_cfg, err_cfg = pcall(function()
 				entry.config(plugin, resolve_opts(entry, plugin))
 			end)
@@ -1880,23 +2053,20 @@ local function build_plan(compiled, opts)
 		end
 
 		-- Post-load_plugins() (including `after_round`, `--noplugin`, CLI FileType/BufRead, `-c`, and post-VimEnter):
-		-- source after/plugin/ and run hooks immediately.
-		if plugin_dir then
-			source_after_plugin(plugin_dir, id)
-			r.sourced = true
-		end
+		-- source after/plugin/ and run hooks immediately. plugin_dir was checked non-nil above.
+		source_after_plugin(plugin_dir, id)
+		r.sourced = true
 
 		run_hooks(id, entry, start, plugin_dir)
 		return r.hooks == true
 	end
 
 	-- Pass 2 of a post-startup tree load: source the runtime files and run hooks for a plugin that
-	-- activate_only left on 'runtimepath' but untouched (see load_with_deps).
+	-- activate_only left on 'runtimepath' but untouched (see load_with_deps). load_plugin returns ctx only after
+	-- verifying the plugin directory, so ctx.dir is always set here.
 	local function finish_plugin(id, entry, ctx)
-		if ctx.dir then
-			source_plugin_files(ctx.dir, id)
-			loader.by_id[id].sourced = true
-		end
+		source_plugin_files(ctx.dir, id)
+		loader.by_id[id].sourced = true
 		run_hooks(id, entry, ctx.start, ctx.dir)
 		return loader.by_id[id].hooks == true
 	end
@@ -2623,110 +2793,14 @@ local function build_plan(compiled, opts)
 			})
 		end
 
-		-- One map per effective key. compile keys routes by the raw lhs, but Neovim stores one mapping per (mode, key):
-		-- `<C-h>` and `<c-H>` (or `<Tab>` and `<C-i>`) are the same key, so two spellings would leave only the last map and
-		-- silently drop the other plugin's trigger. lazy.nvim keys its handlers by the expanded lhs; group the same way,
-		-- keeping one spelling (sorted, so rebuilds are deterministic) and unioning the ids.
-		local key_groups, key_order = {}, {}
-		local lhs_names = {}
-		for lhs in pairs(routes.keys) do
-			table.insert(lhs_names, lhs)
-		end
-		table.sort(lhs_names)
-		for _, lhs in ipairs(lhs_names) do
-			for _, entry in ipairs(routes.keys[lhs]) do
-				-- Only entries with at least one active plugin may choose the shared map's rhs/options; otherwise a
-				-- disabled plugin's declaration would leak onto the active plugin sharing the key.
-				local active_ids = {}
-				for _, id in ipairs(entry.ids) do
-					if enabled_ok[id] and cond_ok[id] then
-						active_ids[#active_ids + 1] = id
-					end
-				end
-				if #active_ids > 0 then
-					local canon = lhs:find("[<>]") and vim.api.nvim_replace_termcodes(lhs, true, true, true) or lhs
-					local group_id = canon .. "\0" .. entry.mode .. "\0" .. (entry.ft and table.concat(entry.ft, "\0") or "")
-					local group_entry = key_groups[group_id]
-					if not group_entry then
-						group_entry = {
-							lhs = lhs,
-							mode = entry.mode,
-							rhs = entry.rhs,
-							desc = entry.desc,
-							silent = entry.silent,
-							nowait = entry.nowait,
-							noremap = entry.noremap,
-							remap = entry.remap,
-							expr = entry.expr,
-							script = entry.script,
-							replace_keycodes = entry.replace_keycodes,
-							unique = entry.unique,
-							ft = entry.ft,
-							ids = {},
-						}
-						key_groups[group_id] = group_entry
-						table.insert(key_order, group_entry)
-					end
-					for _, id in ipairs(active_ids) do
-						if not vim.list_contains(group_entry.ids, id) then
-							table.insert(group_entry.ids, id)
-						end
-					end
-				end
-			end
-		end
-
-		local key_groups_by_id = {}
-		-- Map options for a group. Trigger maps only honor desc/silent/nowait (lazy.nvim likewise ignores
-		-- noremap/remap/expr on the loader wrapper); declared rhs maps get every spec option.
-		---@param group_entry table
-		---@param buf? integer
-		---@param declared boolean
-		---@return table
+		-- Key groups, their static rhs verdicts and the option bases each install path needs were precomputed in
+		-- build_plan; build_key_opts covers a skipped base if a later cleanup/install path asks for it.
 		local function key_map_opts(group_entry, buf, declared)
-			local map_options = {}
-			local desc = group_entry.desc
-			if not declared and desc == nil then
-				desc = "yap: load on key"
+			local base = declared and group_entry.declared_opts or group_entry.loader_opts
+			if not base then
+				base = build_key_opts(group_entry, declared)
 			end
-			if desc ~= nil then
-				map_options.desc = desc
-			end
-			if group_entry.silent ~= nil then
-				map_options.silent = group_entry.silent
-			end
-			if group_entry.nowait ~= nil then
-				map_options.nowait = group_entry.nowait
-			end
-			if not declared then
-				-- lazy.nvim's loader wrapper is an expr mapping (it returns nothing) so operator-pending mappings
-				-- still work; the replay itself is queued with feedkeys.
-				map_options.expr = true
-			end
-			if declared then
-				if group_entry.noremap ~= nil then
-					map_options.noremap = group_entry.noremap
-				end
-				if group_entry.remap ~= nil then
-					map_options.remap = group_entry.remap
-				end
-				if group_entry.expr ~= nil then
-					map_options.expr = group_entry.expr
-				end
-				if group_entry.script ~= nil then
-					map_options.script = group_entry.script
-				end
-				if group_entry.replace_keycodes ~= nil then
-					map_options.replace_keycodes = group_entry.replace_keycodes
-				end
-				if group_entry.unique ~= nil then
-					map_options.unique = group_entry.unique
-				end
-			end
-			if buf then
-				map_options.buffer = buf
-			end
-			return map_options
+			return copy_key_opts(base, buf)
 		end
 
 		-- compile already expands a `mode` array, so a takeover below touches only its own mode.
@@ -2735,8 +2809,7 @@ local function build_plan(compiled, opts)
 			local mode = group_entry.mode
 			local rhs = group_entry.rhs
 			local ids = group_entry.ids
-			local is_static = type(rhs) == "string" and (rhs == "" or rhs:lower() == "<nop>")
-			if is_static then
+			if group_entry.is_static then
 				-- lazy.nvim: an empty rhs / <nop> is a static no-op mapping, not a load trigger.
 				local key_opts = key_map_opts(group_entry, buf, true)
 				set_keymap(mode, lhs, rhs, nil, key_opts)
@@ -2771,7 +2844,7 @@ local function build_plan(compiled, opts)
 					desc = group_entry.desc,
 					buf = buf,
 					rhs = rhs,
-					callback = type(rhs) == "function" and rhs or nil,
+					callback = group_entry.rhs_is_function and rhs or nil,
 				})
 				return
 			end
@@ -2794,17 +2867,9 @@ local function build_plan(compiled, opts)
 		end
 
 		for _, group_entry in ipairs(key_order) do
-			local ids = group_entry.ids
-			if #ids > 0 and group_entry.rhs ~= false then
+			if #group_entry.ids > 0 and group_entry.rhs ~= false then
 				group_entry.trigger_maps = {}
-				for _, id in ipairs(ids) do
-					local list = key_groups_by_id[id]
-					if not list then
-						list = {}
-						key_groups_by_id[id] = list
-					end
-					list[#list + 1] = group_entry
-				end
+				group_entry.cleaned = nil
 				if group_entry.ft then
 					-- lazy.nvim installs the buffer-local map only in buffers of the declared filetype(s), and does not
 					-- retrofit buffers that already had it.
@@ -2843,7 +2908,7 @@ local function build_plan(compiled, opts)
 							if dispatch.clear({ record }) > 0 then
 								if record.rhs ~= nil then
 									record.desc = group_entry.desc
-									record.callback = type(record.rhs) == "function" and record.rhs or nil
+									record.callback = group_entry.rhs_is_function and record.rhs or nil
 									set_keymap(record.mode, record.lhs, record.rhs, nil, key_map_opts(group_entry, record.buf, true))
 								else
 									-- Trigger is gone; make the stale record match nothing on a later reload sweep.
@@ -3067,8 +3132,10 @@ local function build_plan(compiled, opts)
 		for i = #dst, 1, -1 do
 			dst[i] = nil
 		end
-		for i = 1, #src do
-			dst[i] = src[i]
+		if src then
+			for i = 1, #src do
+				dst[i] = src[i]
+			end
 		end
 	end
 
@@ -3076,9 +3143,29 @@ local function build_plan(compiled, opts)
 		for k in pairs(dst) do
 			dst[k] = nil
 		end
-		for k, v in pairs(src) do
-			dst[k] = v
+		if src then
+			for k, v in pairs(src) do
+				dst[k] = v
+			end
 		end
+	end
+
+	local function copy_record(rec)
+		local rcopy = {}
+		for k, v in pairs(rec) do
+			if k == "pending" and type(v) == "table" then
+				local pending = {}
+				for pk, pv in pairs(v) do
+					pending[pk] = pv
+				end
+				rcopy[k] = pending
+			elseif k == "rtp_added" and type(v) == "table" then
+				rcopy[k] = copy_array(v)
+			else
+				rcopy[k] = v
+			end
+		end
+		return rcopy
 	end
 
 	return function()
@@ -3089,44 +3176,56 @@ local function build_plan(compiled, opts)
 		local old_submodule_triggers = submodule_triggers
 		local old_auto_module_loader = auto_module_loader
 		local old_installed_preloads = installed_preloads
-		local old_preload_present, old_preload_values = {}, {}
-		for name in pairs(old_installed_preloads) do
-			old_preload_present[name] = true
-			old_preload_values[name] = package.preload[name]
-		end
-		for name in pairs(new_preload_functions) do
-			if not old_preload_present[name] then
+		local old_preload_present, old_preload_values
+		if next(old_installed_preloads) ~= nil or next(new_preload_functions) ~= nil then
+			old_preload_present, old_preload_values = {}, {}
+			for name in pairs(old_installed_preloads) do
 				old_preload_present[name] = true
 				old_preload_values[name] = package.preload[name]
 			end
-		end
-		local old_had_searcher = vim.list_contains(package.loaders, submodule_searcher)
-		searcher_added_by_plan = false
-		local old_ran_inits = copy_map(ran_inits)
-		local old_sourced_ftdetect = copy_map(sourced_ftdetect)
-		local old_pending_order = copy_array(loader.pending_order or {})
-		local old_by_id = {}
-		for id, rec in pairs(loader.by_id or {}) do
-			local rcopy = {}
-			for k, v in pairs(rec) do
-				if k == "pending" and type(v) == "table" then
-					local pending = {}
-					for pk, pv in pairs(v) do
-						pending[pk] = pv
-					end
-					rcopy[k] = pending
-				elseif k == "rtp_added" and type(v) == "table" then
-					rcopy[k] = copy_array(v)
-				else
-					rcopy[k] = v
+			for name in pairs(new_preload_functions) do
+				if not old_preload_present[name] then
+					old_preload_present[name] = true
+					old_preload_values[name] = package.preload[name]
 				end
 			end
-			old_by_id[id] = rcopy
+		end
+		-- `searcher_added_by_plan` is set only when apply_module_triggers had to append the searcher this run; a
+		-- searcher left by an earlier plan makes that flag false, so no pre-run package.loaders scan is needed.
+		searcher_added_by_plan = false
+		-- Lazy snapshots: first setup has empty init/ftdetect/pending/replay/rtp/loader maps, so avoid copying empty
+		-- tables on the common startup path. In-place restore still clears anything the failed plan added.
+		local old_ran_inits_ref = ran_inits
+		local old_ran_inits = next(ran_inits) ~= nil and copy_map(ran_inits) or nil
+		local old_sourced_ftdetect_ref = sourced_ftdetect
+		local old_sourced_ftdetect = next(sourced_ftdetect) ~= nil and copy_map(sourced_ftdetect) or nil
+		local old_pending_order_ref = loader.pending_order or {}
+		local old_pending_order = #old_pending_order_ref > 0 and copy_array(old_pending_order_ref) or nil
+		local old_by_id
+		if next(loader.by_id) ~= nil then
+			old_by_id = {}
+			for id, rec in pairs(loader.by_id) do
+				-- Only records run_plan can mutate need a copy: failed records are reset, pending records get
+				-- progress/rtp updates, unprocessed records may become processed, and an enabled eager entry can
+				-- re-enter the native-start bookkeeping branch. Other loaded records are immutable during a plan
+				-- run, so keep their reference instead of deep-copying every record on reload.
+				local entry = registry[id]
+				local eager_native = entry ~= nil and entry.eager and enabled_ok[id] and cond_ok[id]
+				if not rec.processed or rec.failed or rec.pending or eager_native then
+					old_by_id[id] = copy_record(rec)
+				else
+					old_by_id[id] = rec
+				end
+			end
 		end
 		local old_pending_replays_ref = loader.pending_replays
-		local old_pending_replays = copy_array(old_pending_replays_ref or {})
+		local old_pending_replays = old_pending_replays_ref
+				and next(old_pending_replays_ref) ~= nil
+				and copy_array(old_pending_replays_ref)
+			or nil
 		local old_pre_sourced_ref = loader.pre_sourced_rtp
-		local old_pre_sourced = copy_map(old_pre_sourced_ref or {})
+		local old_pre_sourced = old_pre_sourced_ref and next(old_pre_sourced_ref) ~= nil and copy_map(old_pre_sourced_ref)
+			or nil
 		local old_finalizer_installed = loader.finalizer_installed
 		local old_groups = active_plan_groups
 		local loaded_dispatch = package.loaded["yap.internal.dispatch"]
@@ -3150,55 +3249,69 @@ local function build_plan(compiled, opts)
 			submodule_triggers = old_submodule_triggers
 			auto_module_loader = old_auto_module_loader
 			installed_preloads = old_installed_preloads
-			for name in pairs(old_preload_present) do
-				package.preload[name] = old_preload_values[name]
+			if old_preload_present then
+				for name in pairs(old_preload_present) do
+					package.preload[name] = old_preload_values[name]
+				end
 			end
-			if searcher_added_by_plan and not old_had_searcher then
+			if searcher_added_by_plan then
 				for i = #package.loaders, 1, -1 do
 					if package.loaders[i] == submodule_searcher then
 						table.remove(package.loaders, i)
 					end
 				end
 			end
-			ran_inits = old_ran_inits
-			sourced_ftdetect = old_sourced_ftdetect
+			restore_map_in_place(old_ran_inits_ref, old_ran_inits)
+			ran_inits = old_ran_inits_ref
+			restore_map_in_place(old_sourced_ftdetect_ref, old_sourced_ftdetect)
+			sourced_ftdetect = old_sourced_ftdetect_ref
 			-- A failed plan may have partially run hooks or early-sourced plugin/ files for a plugin that was already
 			-- pending in the old plan (for example an init hook required its module). Keep that progress on the old
 			-- pending record so the old plan's finalizer neither runs config twice nor lets the native plugin phase
 			-- source plugin/ files a second time. New plan hook side effects themselves are still not reverted.
-			for id, old_rec in pairs(old_by_id) do
-				local old_pending = old_rec.pending
-				local live = loader.by_id[id]
-				local live_pending = live and live.pending
-				if old_pending and live_pending then
-					if live_pending.hooks_ran and not old_pending.hooks_ran then
-						old_pending.hooks_ran = true
-						if live.config_failed then
-							old_rec.config_failed = true
+			if old_by_id then
+				for id, old_rec in pairs(old_by_id) do
+					local old_pending = old_rec.pending
+					local live = loader.by_id[id]
+					local live_pending = live and live.pending
+					if old_pending and live_pending then
+						if live_pending.hooks_ran and not old_pending.hooks_ran then
+							old_pending.hooks_ran = true
+							if live.config_failed then
+								old_rec.config_failed = true
+							end
 						end
-					end
-					if live_pending.plugin_sourced and not old_pending.plugin_sourced then
-						old_pending.plugin_sourced = true
-						local dir = old_pending.dir
-						if dir then
-							old_pre_sourced[dir] = true
-							-- The old plan now hides this main rtp entry until its finalizer restores it. Keep the hide after
-							-- option rollback restores the pre-setup baseline.
-							local state = option_txn and option_txn.runtimepath
-							if state then
-								local hidden = state.hide_after
-								if not hidden then
-									hidden = {}
-									state.hide_after = hidden
+						if live_pending.plugin_sourced and not old_pending.plugin_sourced then
+							old_pending.plugin_sourced = true
+							local dir = old_pending.dir
+							if dir then
+								if old_pre_sourced_ref then
+									old_pre_sourced = old_pre_sourced or {}
+									old_pre_sourced[dir] = true
 								end
-								hidden[dir] = true
+								-- The old plan now hides this main rtp entry until its finalizer restores it. Keep the hide after
+								-- option rollback restores the pre-setup baseline.
+								local state = option_txn and option_txn.runtimepath
+								if state then
+									local hidden = state.hide_after
+									if not hidden then
+										hidden = {}
+										state.hide_after = hidden
+									end
+									hidden[dir] = true
+								end
 							end
 						end
 					end
 				end
+				loader.by_id = old_by_id
+			else
+				for id in pairs(loader.by_id) do
+					loader.by_id[id] = nil
+				end
 			end
-			loader.by_id = old_by_id
-			loader.pending_order = old_pending_order
+			restore_array_in_place(old_pending_order_ref, old_pending_order)
+			loader.pending_order = old_pending_order_ref
 			if old_pending_replays_ref then
 				restore_array_in_place(old_pending_replays_ref, old_pending_replays)
 				loader.pending_replays = old_pending_replays_ref

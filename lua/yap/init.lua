@@ -130,36 +130,43 @@ local function ensure_after_plugin_hook()
 	end
 end
 
---- Attach the exact desired install path to every managed entry. The planner needs it for `cond`/`init` plugin views
---- and for activation; keeping it on the entry avoids recomputing the layout in three modules.
+--- Attach the exact desired install path to every managed entry and precompute the small per-entry metadata the
+--- load path reads repeatedly (plugin-view lazy verdict, manifest-main need, opts kind). The planner needs these for
+--- `cond`/`init` plugin views, activation and hook loading; keeping them on the entry avoids recomputing/type-checking
+--- them on every load. Direct build_plan callers with manually built entries retain runtime fallbacks.
 ---@param compiled YapCompiled
 ---@param pack_dir string
 local function annotate(compiled, pack_dir)
 	-- Fast path: a normal pack_dir has no duplicate or trailing separators, so joining is plain concatenation. The
 	-- fallback keeps vim.fs.joinpath's normalization for unusual custom roots.
+	local base
 	if #pack_dir > 0 and not pack_dir:find("//", 1, true) and not pack_dir:find("\\", 1, true) then
-		local last_byte = pack_dir:byte(-1)
-		if last_byte ~= 47 then -- "/"
-			local base = pack_dir .. "/"
-			for _, entry in pairs(compiled.registry) do
-				if not entry.local_plugin and entry.pkg then
-					local install_dir = base .. entry.pack_kind .. "/" .. entry.pkg
-					entry.install_dir = install_dir
-					local special = install_dir:find("[%$%[%]{}]")
-					entry.managed_native_start_ok = not special and not install_dir:find(",", 1, true)
-					entry.managed_start_native_plugin_ok = not special
-				end
-			end
-			return
+		if pack_dir:byte(-1) ~= 47 then -- "/"
+			base = pack_dir .. "/"
 		end
 	end
 	for _, entry in pairs(compiled.registry) do
 		if not entry.local_plugin and entry.pkg then
-			local install_dir = vim.fs.joinpath(pack_dir, entry.pack_kind, entry.pkg)
+			local install_dir = base and (base .. entry.pack_kind .. "/" .. entry.pkg)
+				or vim.fs.joinpath(pack_dir, entry.pack_kind, entry.pkg)
 			entry.install_dir = install_dir
 			local special = install_dir:find("[%$%[%]{}]")
 			entry.managed_native_start_ok = not special and not install_dir:find(",", 1, true)
 			entry.managed_start_native_plugin_ok = not special
+		end
+		-- Only entries with init/config hooks build plugin views or resolve opts at load time; keep the common
+		-- trigger-only entry free of extra per-entry work here.
+		if entry.config ~= nil or entry.init ~= nil then
+			local lazy = entry.lazy
+			if lazy == nil then
+				lazy = entry.inline_dep == true or not entry.eager
+			end
+			entry.view_lazy = lazy
+			if entry.config ~= nil then
+				entry.needs_manifest_main = entry.auto_main == true and entry.main == nil and not entry.local_plugin
+				entry.opts_is_function = type(entry.opts) == "function"
+				entry.opts_is_table = type(entry.opts) == "table"
+			end
 		end
 	end
 end
