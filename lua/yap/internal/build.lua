@@ -125,7 +125,16 @@ function M.run_sync(build, plugin)
 				return false, tostring(err)
 			end
 		elseif type(item) == "string" then
-			local ok, res = pcall(vim.system, { "sh", "-c", item }, { cwd = plugin.dir, text = true })
+			-- Match lazy.nvim: honor the user's shell ($SHELL, falling back to 'shell'), with /c for cmd.exe.
+			local shell = vim.env.SHELL
+			if not shell or shell == "" then
+				shell = vim.o.shell
+			end
+			if not shell or shell == "" then
+				shell = "sh"
+			end
+			local shell_args = shell:lower():find("cmd.exe", 1, true) and "/c" or "-c"
+			local ok, res = pcall(vim.system, { shell, shell_args, item }, { cwd = plugin.dir, text = true })
 			if not ok then
 				return false, tostring(res)
 			end

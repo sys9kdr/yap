@@ -1867,52 +1867,103 @@ local function build_plan(compiled, opts)
 			table.sort(blocked_candidates)
 		end
 		local rel = modname:gsub("%.", "/")
+		local is_windows = vim.fn.has("win32") == 1
+		-- Lower rank wins: Lua files before C libraries, native platform library extension first.
 		local function provides(id)
 			local r = loader.by_id[id]
 			local dir
 			if r and r.processed then
 				dir = hidden_pending_dir(id)
 				if not dir then
-					return false
+					return nil
 				end
 			else
 				dir = find_plugin_dir(registry[id])
 				if not dir then
-					return false
+					return nil
 				end
 			end
 			local lua = dir .. "/lua/" .. rel
-			return uv.fs_stat(lua .. ".lua")
-				or uv.fs_stat(lua .. "/init.lua")
-				or uv.fs_stat(lua .. ".so")
-				or uv.fs_stat(lua .. ".dll")
+			if uv.fs_stat(lua .. ".lua") or uv.fs_stat(lua .. "/init.lua") then
+				return 1
+			end
+			if uv.fs_stat(lua .. (is_windows and ".dll" or ".so")) then
+				return 2
+			end
+			if uv.fs_stat(lua .. (is_windows and ".so" or ".dll")) then
+				return 3
+			end
+			return nil
 		end
+		-- lazy.nvim searches plugins whose normalized name matches the module's top-level name first. Keep that
+		-- preference (with a deterministic id tie-breaker) while also matching native Lua-before-C searcher order.
+		local topmod = modname:match("^[^./]+") or modname
+		local function normname(name)
+			return name:lower():gsub("^n?vim%-", ""):gsub("%.n?vim$", ""):gsub("[%.%-]lua", ""):gsub("[^a-z]+", "")
+		end
+		local want_norm = normname(topmod)
+		local matches = {}
 		for _, id in ipairs(auto_candidates) do
-			if provides(id) then
-				return function()
-					-- require holds an in-flight sentinel in package.loaded while this runs; clear it so a config
-					-- that requires the same module (or load_with_deps' own requires) sees the real file.
-					package.loaded[modname] = nil
-					local hidden_dir = hidden_pending_dir(id)
-					if hidden_dir then
-						-- Already sourced early (colorscheme/earlier require); restore its main rtp entry just for the
-						-- module lookup, keeping hooks in their existing lifecycle (finalizer for colorscheme loads).
-						return with_hidden_rtp(hidden_dir, function()
-							return original_require(modname)
-						end)
-					end
-					load_with_deps(id)
-					local mod = original_require(modname)
-					partial_hooks(id)
-					return mod
-				end
+			local rank = provides(id)
+			if rank then
+				matches[#matches + 1] = {
+					id = id,
+					rank = rank,
+					named = normname(id) == want_norm,
+				}
 			end
 		end
+		if #matches > 1 then
+			table.sort(matches, function(a, b)
+				if a.rank ~= b.rank then
+					return a.rank < b.rank
+				end
+				if a.named ~= b.named then
+					return a.named
+				end
+				return a.id < b.id
+			end)
+		end
+		local match = matches[1]
+		if match then
+			local id = match.id
+			return function()
+				-- require holds an in-flight sentinel in package.loaded while this runs; clear it so a config
+				-- that requires the same module (or load_with_deps' own requires) sees the real file.
+				package.loaded[modname] = nil
+				local hidden_dir = hidden_pending_dir(id)
+				if hidden_dir then
+					-- Already sourced early (colorscheme/earlier require); restore its main rtp entry just for the
+					-- module lookup, keeping hooks in their existing lifecycle (finalizer for colorscheme loads).
+					return with_hidden_rtp(hidden_dir, function()
+						return original_require(modname)
+					end)
+				end
+				load_with_deps(id)
+				local mod = original_require(modname)
+				partial_hooks(id)
+				return mod
+			end
+		end
+		local blocked = {}
 		for _, id in ipairs(blocked_candidates) do
 			if provides(id) then
-				return function()
-					error(("module '%s' is provided by plugin '%s', which sets module = false"):format(modname, id), 0)
+				blocked[#blocked + 1] = id
+			end
+		end
+		if #blocked > 1 then
+			table.sort(blocked, function(a, b)
+				local an, bn = normname(a) == want_norm, normname(b) == want_norm
+				if an ~= bn then
+					return an
 				end
+				return a < b
+			end)
+		end
+		if blocked[1] then
+			local id = blocked[1]
+			return function()
+				error(("module '%s' is provided by plugin '%s', which sets module = false"):format(modname, id), 0)
 			end
 		end
 		return nil

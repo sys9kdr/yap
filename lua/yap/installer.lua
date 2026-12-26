@@ -542,12 +542,45 @@ local function run_build(entry, temp)
 	for name, value in pairs(package.loaded) do
 		loaded_before[name] = value
 	end
-	local sync_ok, ok, err = pcall(build.run_sync, build_spec, {
+	-- Match the plugin table lazy.nvim hands to build functions/files, with `dir` pointing at the temporary checkout.
+	local lazy = entry.lazy
+	if lazy == nil then
+		lazy = entry.inline_dep == true or not entry.eager
+	end
+	local plugin_view = {
 		name = entry.id,
 		dir = temp,
+		url = entry.src,
+		lazy = lazy,
+		opts = entry.opts,
+		main = entry.main,
+		pkg = entry.pkg,
+		dev = entry.dev,
+		dev_path = entry.dev_path,
+		priority = entry.priority,
+		branch = entry.branch,
+		tag = entry.tag,
+		commit = entry.commit,
+		version = entry.version,
+		pin = entry.pin,
+		enabled = entry.enabled,
+		cond = entry.cond,
+		silent = entry.silent,
+		after = entry.after,
+		build = entry.build,
+		module = entry.module,
+		data = entry.data,
+		config = entry.spec and entry.spec.config,
+		init = entry.init,
+		event = entry.spec and entry.spec.event,
+		cmd = entry.spec and entry.spec.cmd,
+		ft = entry.spec and entry.spec.ft,
+		keys = entry.spec and entry.spec.keys,
+		dependencies = entry.dependencies,
 		spec = entry,
 		prepare = ensure_prepared,
-	})
+	}
+	local sync_ok, ok, err = pcall(build.run_sync, build_spec, plugin_view)
 	if not sync_ok then
 		ok, err = false, ok
 	end

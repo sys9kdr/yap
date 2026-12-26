@@ -1922,6 +1922,42 @@ test("startup: requiring a lazy plugin's Lua module loads it automatically", fun
 	)
 end)
 
+test("startup: auto-require prefers normalized-name and Lua providers", function()
+	local named = new_dir("auto-order-named")
+	write(vim.fs.joinpath(named, "plugin/plugin.lua"), "vim.g.auto_order_named = (vim.g.auto_order_named or 0) + 1\n")
+	write(vim.fs.joinpath(named, "lua/sharedmod.lua"), "return { from = 'named' }\n")
+	local other = new_dir("auto-order-other")
+	write(vim.fs.joinpath(other, "plugin/plugin.lua"), "vim.g.auto_order_other = (vim.g.auto_order_other or 0) + 1\n")
+	write(vim.fs.joinpath(other, "lua/sharedmod.lua"), "return { from = 'other' }\n")
+	local bin = new_dir("auto-order-bin")
+	write(vim.fs.joinpath(bin, "plugin/plugin.lua"), "vim.g.auto_order_bin = (vim.g.auto_order_bin or 0) + 1\n")
+	write(vim.fs.joinpath(bin, "lua/mixedmod.so"), "not a real shared object\n")
+	local lua = new_dir("auto-order-lua")
+	write(vim.fs.joinpath(lua, "plugin/plugin.lua"), "vim.g.auto_order_lua = (vim.g.auto_order_lua or 0) + 1\n")
+	write(vim.fs.joinpath(lua, "lua/mixedmod.lua"), "return { from = 'lua' }\n")
+	run_child(
+		"auto-require-order",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'aaa-provider', lazy = true },"):format(other),
+			("  { dir = %q, name = 'sharedmod.nvim', lazy = true },"):format(named),
+			("  { dir = %q, name = 'aaa-bin-provider', lazy = true },"):format(bin),
+			("  { dir = %q, name = 'zzz-lua-provider', lazy = true },"):format(lua),
+			"})",
+		}, "\n"),
+		table.concat({
+			"local shared = require('sharedmod')",
+			"assert(shared.from == 'named', 'normalized-name provider did not win: ' .. tostring(shared.from))",
+			"assert(vim.g.auto_order_named == 1, 'named provider plugin not loaded')",
+			"assert(vim.g.auto_order_other == nil, 'alphabetical provider was loaded')",
+			"local mixed = require('mixedmod')",
+			"assert(mixed.from == 'lua', 'Lua provider did not beat binary: ' .. tostring(mixed.from))",
+			"assert(vim.g.auto_order_lua == 1, 'Lua provider plugin not loaded')",
+			"assert(vim.g.auto_order_bin == nil, 'binary provider was loaded')",
+		}, "\n")
+	)
+end)
+
 test("startup: selecting a lazy plugin's colorscheme loads the plugin", function()
 	local dir = new_dir("auto-colorscheme")
 	write(
@@ -2485,6 +2521,73 @@ test("installer: build list runs shell steps and functions in order in the check
 	local dir = vim.fs.joinpath(pack_dir, "opt/build-list")
 	assert(read(vim.fs.joinpath(dir, "combined.txt")) == "one\ntwo", "build step order/output mismatch")
 	assert(vim.g.build_list_plugin and vim.g.build_list_plugin.name == "build-list", vim.inspect(vim.g.build_list_plugin))
+end)
+
+test("installer: build functions see spec plugin fields and shell builds honor $SHELL", function()
+	local repo = make_repo("build-view", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-build-view"), "pack", "yap")
+	local wrapper_dir = new_dir("build-shell-wrapper")
+	local wrapper = vim.fs.joinpath(wrapper_dir, "fake-shell")
+	write(
+		wrapper,
+		table.concat({
+			"#!/bin/sh",
+			"printf '%s' \"$1\" > shell_arg.txt",
+			'exec /bin/sh "$@"',
+		}, "\n")
+	)
+	assert(vim.uv.fs_chmod(wrapper, 493), "could not make fake shell executable")
+	local opts = setup_opts(pack_dir)
+	local url = "file://" .. repo
+	local seen
+	with_env({ SHELL = wrapper }, function()
+		yap.setup({
+			{
+				url = url,
+				name = "build-view",
+				lazy = true,
+				opts = { x = 1 },
+				module = "buildviewmod",
+				data = { key = "value" },
+				build = {
+					function(plugin)
+						seen = {
+							name = plugin.name,
+							dir = plugin.dir,
+							url = plugin.url,
+							lazy = plugin.lazy,
+							opts = plugin.opts and plugin.opts.x,
+							module = plugin.module,
+							data = plugin.data and plugin.data.key,
+							priority = plugin.priority,
+							build_type = type(plugin.build),
+							spec_name = plugin.spec and plugin.spec.id,
+						}
+						vim.fn.writefile({ "view" }, plugin.dir .. "/view.txt")
+					end,
+					"echo shell > shell.txt",
+				},
+			},
+		}, opts)
+		local report = yap.sync()
+		assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+	end)
+	local dir = vim.fs.joinpath(pack_dir, "opt/build-view")
+	assert(
+		seen and seen.name == "build-view" and seen.dir ~= dir and seen.dir:find("build-view.yap-tmp-", 1, true),
+		"build plugin dir mismatch: " .. vim.inspect(seen)
+	)
+	assert(seen.url == url, "build plugin url mismatch: " .. vim.inspect(seen))
+	assert(seen.lazy == true, "build plugin lazy mismatch: " .. vim.inspect(seen))
+	assert(seen.opts == 1, "build plugin opts mismatch: " .. vim.inspect(seen))
+	assert(seen.module == "buildviewmod", "build plugin module mismatch: " .. vim.inspect(seen))
+	assert(seen.data == "value", "build plugin data mismatch: " .. vim.inspect(seen))
+	assert(seen.priority == 50, "build plugin priority mismatch: " .. vim.inspect(seen))
+	assert(seen.build_type == "table", "build plugin build field mismatch: " .. vim.inspect(seen))
+	assert(seen.spec_name == "build-view", "build plugin spec field mismatch: " .. vim.inspect(seen))
+	assert(read(vim.fs.joinpath(dir, "view.txt")) == "view", "build function output missing")
+	assert(read(vim.fs.joinpath(dir, "shell.txt")) == "shell", "shell build output missing")
+	assert(read(vim.fs.joinpath(dir, "shell_arg.txt")) == "-c", "shell did not receive -c")
 end)
 
 test("compile: function triggers evaluate with plugin table for event/cmd/ft/keys", function()
