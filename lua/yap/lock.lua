@@ -5,6 +5,11 @@ local uv = vim.uv
 
 local M = {}
 
+-- Raw on-disk contents observed when a lock table was read. Writes compare against this snapshot so a concurrent
+-- yap process that updated another plugin's entry is not silently overwritten (best-effort optimistic check; the
+-- lockfile is small enough to re-read before writing). Tables not produced by read() are written without the check.
+local origins = setmetatable({}, { __mode = "k" })
+
 ---@return table
 function M.empty()
 	return { version = 1, plugins = {} }
@@ -92,12 +97,16 @@ function M.read(path)
 	local raw = atomic.read_all(path)
 	if raw == nil then
 		if not uv.fs_stat(path) then
-			return M.empty()
+			local empty = M.empty()
+			origins[empty] = { path = path, raw = nil }
+			return empty
 		end
 		error(("invalid lockfile %s: cannot read"):format(path), 0)
 	end
 	if raw == "" then
-		return M.empty()
+		local empty = M.empty()
+		origins[empty] = { path = path, raw = raw }
+		return empty
 	end
 	local ok, decoded = pcall(vim.json.decode, raw)
 	if not ok or type(decoded) ~= "table" then
@@ -113,18 +122,32 @@ function M.read(path)
 	end
 	decoded.plugins = clean_plugins
 	decoded.version = type(decoded.version) == "number" and decoded.version or 1
+	origins[decoded] = { path = path, raw = raw }
 	return decoded
 end
 
---- Write atomically: a crash or full disk must not truncate the previous lockfile.
+--- Write atomically: a crash or full disk must not truncate the previous lockfile. If this table came from read(), refuse
+--- to overwrite a lockfile another process changed in the meantime. (Direct writes to hand-built tables are not
+--- guarded; concurrent full read-modify-write operations remain last-writer-wins only in that unsupported case.)
 ---@param path string
 ---@param lock table
 function M.write(path, lock)
+	local origin = origins[lock]
+	if origin and origin.path == path then
+		local current = atomic.read_all(path)
+		if current ~= origin.raw then
+			error(
+				("lockfile %s changed on disk since it was read; refusing to overwrite a concurrent update"):format(path),
+				0
+			)
+		end
+	end
 	local data = vim.json.encode(lock, { indent = "  ", sort_keys = true }) .. "\n"
 	local ok, err = atomic.write(path, data)
 	if not ok then
 		error(("could not write lockfile %s: %s"):format(path, tostring(err)), 0)
 	end
+	origins[lock] = { path = path, raw = data }
 end
 
 return M

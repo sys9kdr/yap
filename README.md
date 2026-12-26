@@ -235,7 +235,11 @@ the returned shapes matches string/list triggers.
 Builds run only for managed plugins during `sync()`/`update()`. An explicit `build = "*.lua"`
 path (or an auto-detected `build.lua` / `build/init.lua`) runs with the temporary checkout as
 the plugin directory and with the checkout prepared on `runtimepath`, like a function build.
-Local `dir`/`dev` checkouts never run builds (an explicit `build` warns).
+Local `dir`/`dev` checkouts never run builds (an explicit `build` warns). Preparing a `:`
+build command sources the checkout's `plugin/`/`ftdetect/` files and then restores `runtimepath`
+and unloads Lua modules loaded from the temporary checkout; other side effects of sourced plugin
+code (commands, mappings, autocommands, globals, jobs) cannot be undone safely and remain for the
+current session.
 
 ### Identity and layout
 

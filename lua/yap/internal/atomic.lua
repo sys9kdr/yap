@@ -13,18 +13,20 @@ function M.tmp_path(path)
 end
 
 --- Recognize only yap's generated temp/backup suffixes (`<id>.yap-tmp-<pid>-<n>` / `.yap-old-...`), not arbitrary
---- plugin ids that merely contain those substrings.
+--- plugin ids that merely contain those substrings. The owner pid is returned so cleanup can leave another live
+--- process's in-flight swap alone.
 ---@param name string
 ---@return string? base
 ---@return "tmp"|"old"|nil kind
+---@return integer? pid
 function M.parse_temp_name(name)
-	local base = name:match("^(.-)%.yap%-tmp%-%d+%-%d+$")
+	local base, pid = name:match("^(.-)%.yap%-tmp%-(%d+)%-%d+$")
 	if base and base ~= "" then
-		return base, "tmp"
+		return base, "tmp", tonumber(pid)
 	end
-	base = name:match("^(.-)%.yap%-old%-%d+%-%d+$")
+	base, pid = name:match("^(.-)%.yap%-old%-(%d+)%-%d+$")
 	if base and base ~= "" then
-		return base, "old"
+		return base, "old", tonumber(pid)
 	end
 	return nil, nil
 end
@@ -81,7 +83,10 @@ end
 function M.write(path, data)
 	local parent = vim.fs.dirname(path)
 	if parent and parent ~= "" then
-		vim.fn.mkdir(parent, "p")
+		local ok, err = pcall(vim.fn.mkdir, parent, "p")
+		if not ok then
+			return false, ("could not create directory %s: %s"):format(parent, tostring(err))
+		end
 	end
 	local tmp = M.tmp_path(path)
 	local fd, open_err = uv.fs_open(tmp, "w", 438)

@@ -161,17 +161,24 @@ end
 
 ---@param pack_dir string
 ---@param manifest table
+---@return boolean ok
+---@return string? err
 function M.write(pack_dir, manifest)
 	local data = vim.json.encode(manifest, { sort_keys = true }) .. "\n"
 	return atomic.write(M.path(pack_dir), data)
 end
 
+--- Rebuild and persist the manifest. The manifest is derived from the directory scan, so concurrent rebuilds are
+--- last-writer-wins rather than merged; lockfile writes use an optimistic compare to avoid lost plugin updates.
 ---@param pack_dir string
 ---@param broken? table<string, string>
 ---@return table
 function M.rebuild(pack_dir, broken)
 	local manifest = M.build(pack_dir, broken)
-	M.write(pack_dir, manifest)
+	local ok, err = M.write(pack_dir, manifest)
+	if not ok then
+		error(("could not write manifest %s: %s"):format(M.path(pack_dir), tostring(err)), 0)
+	end
 	return manifest
 end
 

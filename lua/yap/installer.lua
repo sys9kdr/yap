@@ -81,6 +81,28 @@ local function rm(path)
 	vim.fs.rm(path, { recursive = true, force = true })
 end
 
+--- Is `pid` another live process? Own-pid leftovers are safe to clean because this process is not concurrently
+--- swapping its own checkout; other live pids may be mid-install/update and must be left alone.
+---@param pid integer?
+---@return boolean
+local function other_live_pid(pid)
+	if type(pid) ~= "number" or pid <= 0 then
+		return false
+	end
+	if pid == uv.os_getpid() then
+		return false
+	end
+	local ok, res, err = pcall(uv.kill, pid, 0)
+	if not ok then
+		return false
+	end
+	if res == 0 then
+		return true
+	end
+	-- EPERM means the process exists but belongs to another user; ESRCH (or any other error) means it is gone.
+	return tostring(err or ""):find("EPERM", 1, true) ~= nil
+end
+
 ---@param msg string
 local function progress(msg)
 	if #vim.api.nvim_list_uis() == 0 then
@@ -112,7 +134,8 @@ end
 
 --- Recover crash-left backups and remove only yap's generated temporary/backup directories. A backup whose final
 --- destination is missing is restored before any temp cleanup so a crash between rename(dest, backup) and
---- rename(temp, dest) does not destroy the previous installation.
+--- rename(temp, dest) does not destroy the previous installation. Entries owned by another live pid are skipped:
+--- they may be an in-flight swap whose destination is transiently absent.
 ---@param opts table
 local function clean_temps(opts)
 	for _, kind in ipairs({ "start", "opt" }) do
@@ -126,29 +149,50 @@ local function clean_temps(opts)
 				if not name then
 					break
 				end
-				local base, tag = atomic.parse_temp_name(name)
+				local base, tag, pid = atomic.parse_temp_name(name)
 				if base then
 					local full = vim.fs.joinpath(dir, name)
+					local live = other_live_pid(pid)
 					if tag == "tmp" then
-						temps[#temps + 1] = full
+						if not live then
+							temps[#temps + 1] = full
+						end
 					else
-						backups[base] = backups[base] or {}
-						table.insert(backups[base], full)
+						local group = backups[base]
+						if not group then
+							group = { live = false, paths = {} }
+							backups[base] = group
+						end
+						if live then
+							group.live = true
+						else
+							group.paths[#group.paths + 1] = full
+						end
 					end
 				end
 			end
-			for base, list in pairs(backups) do
+			for base, group in pairs(backups) do
 				local dest = vim.fs.joinpath(dir, base)
+				local list = group.paths
 				table.sort(list)
-				if not exists(dest) then
-					-- Restore the lexicographically last backup; if restore fails keep backups rather than deleting them.
-					local restore = table.remove(list)
-					if restore then
-						vim.fn.mkdir(dir, "p")
-						uv.fs_rename(restore, dest)
+				if not group.live then
+					if not exists(dest) then
+						-- Restore the lexicographically last backup; if restore fails keep backups rather than deleting them.
+						local restore = table.remove(list)
+						if restore then
+							pcall(vim.fn.mkdir, dir, "p")
+							uv.fs_rename(restore, dest)
+						end
 					end
-				end
-				if exists(dest) then
+					if exists(dest) then
+						for _, backup in ipairs(list) do
+							pcall(rm, backup)
+						end
+					end
+				elseif exists(dest) then
+					-- Another live pid owns a backup for this base. Only its own entry is in flight; dead backups can
+					-- still be discarded when the destination is present. If the destination is missing, leave dead
+					-- backups for a later run instead of racing the live swap with a restore.
 					for _, backup in ipairs(list) do
 						pcall(rm, backup)
 					end
@@ -315,6 +359,96 @@ local function lock_entry_matches(entry, data, rev)
 		and data.pin == want_pin
 end
 
+--- Does the existing checkout HEAD satisfy the revision constraint declared in the spec? Used before repairing lock
+--- metadata so sync never records a newly changed version/tag/commit/branch constraint that the checkout violates.
+---@param entry table
+---@param path string
+---@param head string
+---@return boolean
+local function head_satisfies_constraint(entry, path, head)
+	if not entry.commit and not entry.tag and not entry.version and not entry.branch then
+		return true
+	end
+	local ok, satisfied = pcall(function()
+		if entry.commit then
+			return git.rev(path, entry.commit) == head
+		elseif entry.tag then
+			return git.rev(path, "refs/tags/" .. entry.tag) == head
+		elseif entry.version then
+			local res = git.run({ "tag", "--points-at", head }, { cwd = path })
+			if res.code ~= 0 or res.stdout == "" then
+				return false
+			end
+			local range = require("yap.internal.semver").to_semver_range(entry.version, nil, entry.id)
+			return git.best_tag(vim.split(res.stdout, "\n"), range) ~= nil
+		elseif entry.branch then
+			return git.rev(path, "refs/remotes/origin/" .. entry.branch) == head
+		end
+		return true
+	end)
+	return ok and satisfied == true
+end
+
+---@param failures table[]
+---@param id string
+---@param fn function
+local function pcall_write(failures, id, fn)
+	local ok, err = pcall(fn)
+	if not ok then
+		failures[#failures + 1] = { id = id, err = tostring(err) }
+		return false
+	end
+	return true
+end
+
+---@param root string
+---@param broken? table<string, string>
+---@param failures table[]
+local function rebuild_manifest(root, broken, failures)
+	local manifestlib = require("yap.internal.manifest")
+	return pcall_write(failures, "manifest", function()
+		manifestlib.rebuild(root, broken)
+	end)
+end
+
+---@param path string
+---@param lock table
+---@param failures table[]
+local function write_lock(path, lock, failures)
+	return pcall_write(failures, "lockfile", function()
+		locklib.write(path, lock)
+	end)
+end
+
+---@param temp string
+---@param name string
+---@return boolean
+local function module_in_temp(temp, name)
+	if type(name) ~= "string" or name == "" or name:find("[^%w_%.%-]") then
+		return false
+	end
+	local rel = name:gsub("%.", "/")
+	if rel:find("//", 1, true) or rel:sub(1, 1) == "/" or rel:sub(-1) == "/" then
+		return false
+	end
+	for _, root in ipairs({ temp .. "/lua/", temp .. "/after/lua/" }) do
+		if uv.fs_stat(root .. rel .. ".lua") or uv.fs_stat(root .. rel .. "/init.lua") then
+			return true
+		end
+	end
+	return false
+end
+
+---@param temp string
+---@param before table<string, any>
+local function clear_temp_modules(temp, before)
+	for name, value in pairs(package.loaded) do
+		if before[name] ~= value and module_in_temp(temp, name) then
+			package.loaded[name] = nil
+		end
+	end
+end
+
 ---@param entry table
 ---@param temp string Fresh checkout the build must run in.
 ---@return boolean ok
@@ -339,6 +473,9 @@ local function run_build(entry, temp)
 	local build = require("yap.internal.build")
 	--- Source the temporary checkout's runtime files if a `:` build command is not defined yet. The plugin is not on
 	--- 'runtimepath' under its final name during installation, so the command cannot exist on a fresh install.
+	--- Sourcing plugin/ftdetect code can create commands, mappings, autocommands, globals or start jobs; those global
+	--- side effects are intentional (a `:` build command may be defined by plugin/) and cannot be undone safely in
+	--- general. We do restore 'runtimepath' and unload Lua modules resolved from the temporary checkout afterwards.
 	local prepared = false
 	local function ensure_prepared()
 		if prepared then
@@ -356,12 +493,20 @@ local function run_build(entry, temp)
 			end
 		end
 	end
-	local ok, err = build.run_sync(build_spec, {
+	local loaded_before = {}
+	for name, value in pairs(package.loaded) do
+		loaded_before[name] = value
+	end
+	local sync_ok, ok, err = pcall(build.run_sync, build_spec, {
 		name = entry.id,
 		dir = temp,
 		spec = entry,
 		prepare = ensure_prepared,
 	})
+	if not sync_ok then
+		ok, err = false, ok
+	end
+	pcall(clear_temp_modules, temp, loaded_before)
 	if prepared then
 		local keep = {}
 		for _, p in ipairs(vim.opt.rtp:get()) do
@@ -375,14 +520,6 @@ local function run_build(entry, temp)
 		return false, tostring(err)
 	end
 	return true
-end
-
---- `.git` can only exist inside the directory, so probing it also answers the former `exists(path)` check.
----@param entry table
----@param opts table
----@return boolean installed
-local function installed_entry(entry, opts)
-	return git.is_repo(M.install_path(entry, opts))
 end
 
 ---@param names? string[]
@@ -419,6 +556,7 @@ function M.sync(compiled, opts)
 	local installs = {} ---@type table[]
 	local existing = {} ---@type table[]
 	local failures = {} ---@type table[]
+	local relocations = {} ---@type table[]
 
 	local source_changed = {}
 	for _, id in ipairs(ordered_ids(compiled)) do
@@ -431,6 +569,7 @@ function M.sync(compiled, opts)
 			local changed = data ~= nil and data.src ~= entry.src
 			local other = other_kind_path(entry, opts)
 			local skip = false
+			local check_path = path
 
 			-- Never replace a plain (non-git) directory unless a lockfile entry proves yap installed it.
 			if path_exists and not installed and data == nil then
@@ -448,18 +587,13 @@ function M.sync(compiled, opts)
 			end
 
 			-- A plugin that changed start/opt placement can be moved without a network round trip. Only move a
-			-- checkout recorded in the lockfile; leave unmanaged directories alone.
+			-- checkout recorded in the lockfile; leave unmanaged directories alone. Defer the rename until after
+			-- confirmation so cancelling leaves both directories and the manifest untouched.
 			if not skip and not path_exists and exists(other) and not changed and git.is_repo(other) then
 				if data ~= nil then
-					vim.fn.mkdir(vim.fs.dirname(path), "p")
-					local ok, err = uv.fs_rename(other, path)
-					if ok then
-						manifest_dirty = true
-					else
-						failures[#failures + 1] = { id = id, err = ("move failed: %s"):format(tostring(err)) }
-						skip = true
-					end
-					installed = installed_entry(entry, opts)
+					relocations[#relocations + 1] = { entry = entry, from = other, to = path }
+					installed = true
+					check_path = other
 				else
 					failures[#failures + 1] = {
 						id = id,
@@ -472,7 +606,7 @@ function M.sync(compiled, opts)
 			if not skip then
 				-- An existing partial/promisor checkout is a legacy install that cannot be locally cloned safely (and
 				-- may already have missing working-tree files); reinstall it as a full clone at its locked revision.
-				local partial = installed and data ~= nil and data.src == entry.src and git.is_partial(path)
+				local partial = installed and data ~= nil and data.src == entry.src and git.is_partial(check_path)
 
 				if changed then
 					source_changed[id] = true
@@ -488,6 +622,33 @@ function M.sync(compiled, opts)
 	end
 	if #installs > 0 and not confirm(installs, ("Install %d plugin(s)"):format(#installs), opts) then
 		return { installed = {}, repaired = {}, failed = {}, cancelled = true }
+	end
+
+	if #relocations > 0 then
+		local blocked = {}
+		for _, reloc in ipairs(relocations) do
+			pcall(vim.fn.mkdir, vim.fs.dirname(reloc.to), "p")
+			local ok, err = uv.fs_rename(reloc.from, reloc.to)
+			if ok then
+				manifest_dirty = true
+			else
+				blocked[reloc.entry.id] = true
+				failures[#failures + 1] = { id = reloc.entry.id, err = ("move failed: %s"):format(tostring(err)) }
+			end
+		end
+		if next(blocked) then
+			local function filter_blocked(list)
+				local out = {}
+				for _, item in ipairs(list) do
+					if not blocked[item.id] then
+						out[#out + 1] = item
+					end
+				end
+				return out
+			end
+			installs = filter_blocked(installs)
+			existing = filter_blocked(existing)
+		end
 	end
 
 	table.sort(installs, function(a, b)
@@ -548,7 +709,9 @@ function M.sync(compiled, opts)
 		end
 	end
 
-	-- Verify existing installs and repair lock metadata only when missing or stale.
+	-- Verify existing installs and repair lock metadata only when missing or stale. A checkout whose HEAD differs
+	-- from its locked revision is a mismatch (update is responsible for advancing it), and a newly changed
+	-- version/tag/commit/branch constraint is recorded only if HEAD actually satisfies it.
 	local repaired = {}
 	local broken
 	for _, entry in ipairs(existing) do
@@ -557,12 +720,27 @@ function M.sync(compiled, opts)
 		if ok and head then
 			local data = lock.plugins[entry.id]
 			if not lock_entry_matches(entry, data, head) then
-				data = data or {}
-				update_lock_entry(entry, data, head)
-				lock.plugins[entry.id] = data
-				lock_dirty = true
-				manifest_dirty = true
-				repaired[#repaired + 1] = entry.id
+				if data and data.rev and data.rev ~= head then
+					failures[#failures + 1] = {
+						id = entry.id,
+						err = ("lock mismatch: checkout HEAD %s does not match locked revision %s"):format(
+							head:sub(1, 8),
+							data.rev:sub(1, 8)
+						),
+					}
+				elseif not head_satisfies_constraint(entry, path, head) then
+					failures[#failures + 1] = {
+						id = entry.id,
+						err = ("checkout HEAD %s does not satisfy the declared revision constraint"):format(head:sub(1, 8)),
+					}
+				else
+					data = data or {}
+					update_lock_entry(entry, data, head)
+					lock.plugins[entry.id] = data
+					lock_dirty = true
+					manifest_dirty = true
+					repaired[#repaired + 1] = entry.id
+				end
 			end
 		else
 			broken = broken or {}
@@ -573,10 +751,10 @@ function M.sync(compiled, opts)
 	end
 
 	if manifest_dirty then
-		manifestlib.rebuild(root, broken)
+		rebuild_manifest(root, broken, failures)
 	end
 	if lock_dirty then
-		locklib.write(opts.lock_path, lock)
+		write_lock(opts.lock_path, lock, failures)
 	end
 	if #installed > 0 then
 		require("yap.internal.diag").info(("installed %d plugin(s)"):format(#installed))
@@ -715,7 +893,11 @@ function M.update(compiled, names, opts)
 					local old_rev = git.head(path)
 					local new_rev, label = git.resolve(entry, path, { locked_rev = locked })
 					if new_rev == old_rev and not partial then
-						return { kind = "unchanged", old_rev = old_rev }
+						-- Explicit updates verify the existing working tree; a checkout with missing/corrupt tracked files
+						-- falls through to a fresh local clone/checkout repair. No-op sync stays verification-free.
+						if pcall(git.verify, path) then
+							return { kind = "unchanged", old_rev = old_rev }
+						end
 					end
 					if partial and opts.offline then
 						error(("plugin %s is a partial checkout and needs an online reinstall"):format(id), 0)
@@ -794,10 +976,10 @@ function M.update(compiled, names, opts)
 
 	if #changes == 0 and not self_change then
 		if manifest_dirty or not exists(manifestlib.path(root)) then
-			manifestlib.rebuild(root)
+			rebuild_manifest(root, nil, failures)
 		end
 		if lock_dirty then
-			locklib.write(opts.lock_path, lock)
+			write_lock(opts.lock_path, lock, failures)
 		end
 		for _, f in ipairs(failures) do
 			require("yap.internal.diag").warn(("update failed for %s: %s"):format(f.id, f.err))
@@ -826,10 +1008,13 @@ function M.update(compiled, names, opts)
 				rm(c.temp)
 			end
 			if manifest_dirty or not exists(manifestlib.path(root)) then
-				manifestlib.rebuild(root)
+				rebuild_manifest(root, nil, failures)
 			end
 			if lock_dirty then
-				locklib.write(opts.lock_path, lock)
+				write_lock(opts.lock_path, lock, failures)
+			end
+			for _, f in ipairs(failures) do
+				require("yap.internal.diag").warn(("update failed for %s: %s"):format(f.id, f.err))
 			end
 			return {
 				updated = {},
@@ -894,10 +1079,10 @@ function M.update(compiled, names, opts)
 	end
 
 	if dirty or manifest_dirty or not exists(manifestlib.path(root)) then
-		manifestlib.rebuild(root)
+		rebuild_manifest(root, nil, failures)
 	end
 	if dirty or lock_dirty then
-		locklib.write(opts.lock_path, lock)
+		write_lock(opts.lock_path, lock, failures)
 	end
 	for _, f in ipairs(failures) do
 		require("yap.internal.diag").warn(("update failed for %s: %s"):format(f.id, f.err))
@@ -927,6 +1112,7 @@ function M.clean(compiled, opts)
 	end
 
 	local removed = {}
+	local failures = {}
 	for id in pairs(lock.plugins) do
 		if not wanted[id] then
 			local entry = { id = id, pack_kind = "start" }
@@ -942,10 +1128,13 @@ function M.clean(compiled, opts)
 		end
 	end
 	if #removed > 0 then
-		locklib.write(opts.lock_path, lock)
-		require("yap.internal.manifest").rebuild(root)
+		write_lock(opts.lock_path, lock, failures)
+		rebuild_manifest(root, nil, failures)
 	end
-	return { removed = removed }
+	for _, f in ipairs(failures) do
+		require("yap.internal.diag").warn(("clean failed for %s: %s"):format(f.id, f.err))
+	end
+	return { removed = removed, failed = failures }
 end
 
 --- Structured status: no network, no git fetch. `mismatch` means the checkout's HEAD differs from the locked revision.

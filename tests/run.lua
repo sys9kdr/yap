@@ -472,6 +472,134 @@ test("installer: start/opt relocation and lockfile-target revert", function()
 	assert(yap.status().plugins[1].state == "ok", "lockfile was rewritten to the reverted revision")
 end)
 
+test("installer: sync preserves mismatched or unsatisfied lock entries", function()
+	local repo = make_repo("sync-lock-policy", {
+		{ tag = "v1.0.0", value = "one" },
+		{ tag = "v1.1.0", value = "two" },
+		{ tag = "v2.0.0", value = "three" },
+	})
+	local v10 = git_rev(repo, "refs/tags/v1.0.0")
+	local v11 = git_rev(repo, "refs/tags/v1.1.0")
+	local pack_dir = vim.fs.joinpath(new_dir("pack-sync-lock-policy"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local opts = setup_opts(pack_dir)
+	local url = "file://" .. repo
+
+	yap.setup({ { url = url, name = "demo", version = "1.0.0", lazy = true } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local dir = vim.fs.joinpath(pack_dir, "opt", "demo")
+	local lock_original = read(lock_path)
+
+	-- A checkout whose HEAD was moved out of band must not overwrite its locked revision on sync.
+	sh({ "git", "-C", dir, "checkout", "-q", v11 })
+	local mismatch = yap.sync()
+	assert(#mismatch.installed == 0 and #mismatch.repaired == 0, vim.inspect(mismatch))
+	assert(#mismatch.failed == 1 and mismatch.failed[1].id == "demo", vim.inspect(mismatch))
+	assert(tostring(mismatch.failed[1].err):find("lock mismatch"), tostring(mismatch.failed[1].err))
+	assert(read(lock_path) == lock_original, "sync overwrote a mismatched lock entry")
+	assert(git_rev(dir, "HEAD") == v11, "sync moved a mismatched checkout")
+
+	sh({ "git", "-C", dir, "checkout", "-q", v10 })
+	-- Missing metadata is repaired when HEAD still satisfies the declared constraint.
+	local lock = vim.json.decode(read(lock_path))
+	lock.plugins.demo.version = nil
+	write(lock_path, vim.json.encode(lock))
+	local repaired = yap.sync()
+	assert(vim.tbl_contains(repaired.repaired, "demo") and #repaired.failed == 0, vim.inspect(repaired))
+	local repaired_lock = vim.json.decode(read(lock_path))
+	assert(
+		repaired_lock.plugins.demo.version == "1.0.0" and repaired_lock.plugins.demo.rev == v10,
+		vim.inspect(repaired_lock)
+	)
+
+	-- A newly changed constraint that HEAD does not satisfy must not be recorded as satisfied.
+	local lock_before_unsat = read(lock_path)
+	yap.setup({ { url = url, name = "demo", version = "2.0.0", lazy = true } }, opts)
+	local unsat = yap.sync()
+	assert(#unsat.installed == 0 and #unsat.repaired == 0 and #unsat.failed == 1, vim.inspect(unsat))
+	assert(tostring(unsat.failed[1].err):find("does not satisfy"), tostring(unsat.failed[1].err))
+	assert(read(lock_path) == lock_before_unsat, "sync recorded an unsatisfied constraint")
+
+	-- A changed tag constraint is repaired when it points at HEAD.
+	yap.setup({ { url = url, name = "demo", tag = "v1.0.0", lazy = true } }, opts)
+	local tag_repair = yap.sync()
+	assert(vim.tbl_contains(tag_repair.repaired, "demo") and #tag_repair.failed == 0, vim.inspect(tag_repair))
+	local tag_lock = vim.json.decode(read(lock_path))
+	assert(
+		tag_lock.plugins.demo.tag == "v1.0.0" and tag_lock.plugins.demo.version == nil and tag_lock.plugins.demo.rev == v10,
+		vim.inspect(tag_lock)
+	)
+
+	-- Missing lock entries still repair when the origin and constraint match, but not when unsatisfied.
+	write(lock_path, '{"version":1,"plugins":{}}')
+	yap.setup({ { url = url, name = "demo", version = "2.0.0", lazy = true } }, opts)
+	local missing_unsat = yap.sync()
+	assert(#missing_unsat.repaired == 0 and #missing_unsat.failed == 1, vim.inspect(missing_unsat))
+	assert(read(lock_path) == '{"version":1,"plugins":{}}', "missing entry recorded an unsatisfied constraint")
+	yap.setup({ { url = url, name = "demo", version = "1.0.0", lazy = true } }, opts)
+	local missing_ok = yap.sync()
+	assert(vim.tbl_contains(missing_ok.repaired, "demo") and #missing_ok.failed == 0, vim.inspect(missing_ok))
+	local missing_lock = vim.json.decode(read(lock_path))
+	assert(
+		missing_lock.plugins.demo.rev == v10 and missing_lock.plugins.demo.version == "1.0.0",
+		vim.inspect(missing_lock)
+	)
+end)
+
+test("installer: sync defers start/opt relocation until after confirmation", function()
+	local repo = make_repo("relocate-confirm", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-relocate-confirm"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local manifest_path = vim.fs.joinpath(pack_dir, ".yap-manifest.json")
+	local opts = setup_opts(pack_dir)
+	local url = "file://" .. repo
+
+	yap.setup({ { url = url, name = "demo", lazy = true } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local start_dir = vim.fs.joinpath(pack_dir, "start", "demo")
+	local opt_dir = vim.fs.joinpath(pack_dir, "opt", "demo")
+	local lock_before = read(lock_path)
+	assert(vim.json.decode(read(manifest_path)).plugins.demo.kind == "opt", "initial manifest kind mismatch")
+
+	local orig_uis = vim.api.nvim_list_uis
+	local orig_confirm = vim.fn.confirm
+	local ok, err = pcall(function()
+		vim.api.nvim_list_uis = function()
+			return { {} }
+		end
+		vim.fn.confirm = function()
+			return 2
+		end
+		yap.setup({
+			{ url = url, name = "demo" },
+			{ url = url, name = "fresh", lazy = true },
+		}, opts)
+		local cancelled = yap.sync({ confirm = true })
+		assert(cancelled.cancelled == true, vim.inspect(cancelled))
+		assert(vim.fn.isdirectory(opt_dir) == 1 and vim.fn.isdirectory(start_dir) == 0, "cancelled sync relocated")
+		assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "opt", "fresh")) == 0, "cancelled sync installed fresh")
+		assert(read(lock_path) == lock_before, "cancelled sync rewrote lockfile")
+		assert(
+			vim.json.decode(read(manifest_path)).plugins.demo.kind == "opt",
+			"cancelled sync left an inconsistent manifest"
+		)
+
+		vim.fn.confirm = function()
+			return 1
+		end
+		local applied = yap.sync({ confirm = true })
+		assert(#applied.failed == 0 and vim.tbl_contains(applied.installed, "fresh"), vim.inspect(applied))
+		assert(vim.fn.isdirectory(start_dir) == 1 and vim.fn.isdirectory(opt_dir) == 0, "confirmed sync did not relocate")
+		local manifest = vim.json.decode(read(manifest_path))
+		assert(manifest.plugins.demo.kind == "start" and manifest.plugins.fresh.kind == "opt", vim.inspect(manifest))
+	end)
+	vim.api.nvim_list_uis = orig_uis
+	vim.fn.confirm = orig_confirm
+	if not ok then
+		error(err, 0)
+	end
+end)
+
 ---------------------------------------------------------------------------
 -- Partial-clone safety / recovery
 ---------------------------------------------------------------------------
@@ -2473,6 +2601,53 @@ test("installer: failing Lua build file aborts install and preserves old checkou
 	assert(vim.fn.isdirectory(vim.fs.joinpath(pack2, "opt/build-lua-fail")) == 0, "failed fresh build swapped in")
 end)
 
+test("installer: build modules loaded from the temporary checkout are cleared", function()
+	local repo = make_repo("build-module-clean", { { tag = "v1.0.0", value = "one" } })
+	write(vim.fs.joinpath(repo, "lua/demo/sub.lua"), "return { v = 'sub' }\n")
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "add submodule" }, repo)
+	local pack_dir = vim.fs.joinpath(new_dir("pack-build-module-clean"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local url = "file://" .. repo
+	package.loaded["demo"] = nil
+	package.loaded["demo.sub"] = nil
+
+	yap.setup({
+		{
+			url = url,
+			name = "demo",
+			lazy = true,
+			build = function()
+				assert(require("demo").v == "one", "root module not loadable from temp checkout")
+				assert(require("demo.sub").v == "sub", "submodule not loadable from temp checkout")
+			end,
+		},
+	}, opts)
+	local report = yap.sync()
+	assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+	assert(package.loaded["demo"] == nil, "root module from temporary checkout leaked into package.loaded")
+	assert(package.loaded["demo.sub"] == nil, "submodule from temporary checkout leaked into package.loaded")
+
+	local pack2 = vim.fs.joinpath(new_dir("pack-build-module-fail"), "pack", "yap")
+	yap.setup({
+		{
+			url = url,
+			name = "demo",
+			lazy = true,
+			build = function()
+				require("demo")
+				require("demo.sub")
+				error("build fails after require")
+			end,
+		},
+	}, setup_opts(pack2))
+	local failed = yap.sync()
+	assert(#failed.failed == 1 and #failed.installed == 0, vim.inspect(failed))
+	assert(package.loaded["demo"] == nil, "failed build left root module from temporary checkout loaded")
+	assert(package.loaded["demo.sub"] == nil, "failed build left submodule from temporary checkout loaded")
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack2, "opt", "demo")) == 0, "failed build swapped in checkout")
+end)
+
 test("status: reports managed and local states and counts missing locals", function()
 	local repo = make_repo("status-demo", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-status"), "pack", "yap")
@@ -2861,6 +3036,93 @@ test("lockfile: missing version or plugins shape is normalized and sync repairs 
 	local repaired = vim.json.decode(read(lock_path))
 	assert(repaired.version == 1 and repaired.plugins.demo and repaired.plugins.demo.rev, vim.inspect(repaired))
 	assert(read(vim.fs.joinpath(dir, "lua/demo.lua")):find("one"), "sync changed existing checkout")
+end)
+
+test("lockfile: write rejects stale concurrent overwrite and reports write errors", function()
+	local dir = new_dir("lock-concurrent")
+	local path = vim.fs.joinpath(dir, "yap-lock.json")
+	local locklib = require("yap.lock")
+	write(path, vim.json.encode({ version = 1, plugins = { demo = { src = "a", rev = "111" } } }))
+	local a = locklib.read(path)
+	local b = locklib.read(path)
+	a.plugins.demo.rev = "222"
+	locklib.write(path, a)
+	b.plugins.demo.rev = "333"
+	local ok, err = pcall(locklib.write, path, b)
+	assert(not ok and tostring(err):find("changed on disk"), tostring(err))
+	assert(vim.json.decode(read(path)).plugins.demo.rev == "222", "stale write overwrote newer lock entry")
+	-- The writer that just wrote can write again; its snapshot was refreshed.
+	a.plugins.other = { src = "b", rev = "444" }
+	locklib.write(path, a)
+	assert(vim.json.decode(read(path)).plugins.other.rev == "444", "updated lock entry missing")
+
+	local missing_path = vim.fs.joinpath(dir, "missing-lock.json")
+	local c = locklib.read(missing_path)
+	write(missing_path, '{"version":1,"plugins":{}}')
+	local ok2, err2 = pcall(locklib.write, missing_path, c)
+	assert(not ok2 and tostring(err2):find("changed on disk"), tostring(err2))
+
+	local blocker = vim.fs.joinpath(dir, "blocker")
+	write(blocker, "not a dir")
+	local ok3, err3 = pcall(locklib.write, vim.fs.joinpath(blocker, "lock.json"), locklib.empty())
+	assert(not ok3 and tostring(err3):find("could not write lockfile"), tostring(err3))
+end)
+
+test("manifest: write failures are reported by rebuild and surfaced by sync", function()
+	local repo = make_repo("manifest-fail", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-manifest-fail"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local manifestlib = require("yap.internal.manifest")
+	local manifest_path = manifestlib.path(pack_dir)
+	local url = "file://" .. repo
+
+	local blocker = vim.fs.joinpath(new_dir("manifest-fail-blocker"), "blocker")
+	write(blocker, "not a dir")
+	local ok, err = pcall(manifestlib.rebuild, blocker)
+	assert(not ok and tostring(err):find("could not write manifest"), tostring(err))
+	local okw, errw = manifestlib.write(blocker, { version = 1, plugins = {} })
+	assert(not okw and errw ~= nil, tostring(errw))
+
+	yap.setup({ { url = url, name = "demo", version = "1.0.0", lazy = true } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	vim.fn.delete(manifest_path, "rf")
+	vim.fn.mkdir(manifest_path, "p")
+	yap.setup({
+		{ url = url, name = "demo", version = "1.0.0", lazy = true },
+		{ url = url, name = "fresh", lazy = true },
+	}, opts)
+	local report = yap.sync()
+	assert(vim.tbl_contains(report.installed, "fresh"), vim.inspect(report))
+	local manifest_failure
+	for _, f in ipairs(report.failed) do
+		if f.id == "manifest" then
+			manifest_failure = f
+		end
+	end
+	assert(manifest_failure and tostring(manifest_failure.err):find("could not write manifest"), vim.inspect(report))
+end)
+
+test("installer: sync surfaces lockfile write failure in report", function()
+	local repo = make_repo("lock-write-fail", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-lock-write-fail"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local url = "file://" .. repo
+	yap.setup({ { url = url, name = "demo", version = "1.0.0", lazy = true } }, opts)
+	local locklib = require("yap.lock")
+	local original = locklib.write
+	local ok, err = pcall(function()
+		locklib.write = function()
+			error("simulated lock write failure", 0)
+		end
+		local report = yap.sync()
+		assert(#report.installed == 1, vim.inspect(report))
+		assert(#report.failed == 1 and report.failed[1].id == "lockfile", vim.inspect(report))
+		assert(tostring(report.failed[1].err):find("simulated lock write failure"), tostring(report.failed[1].err))
+	end)
+	locklib.write = original
+	if not ok then
+		error(err, 0)
+	end
 end)
 
 test("installer: offline sync and update preserve installs and fail without network", function()
@@ -3511,6 +3773,64 @@ test("installer: generated temp names and crash backups are handled without touc
 	assert(read(vim.fs.joinpath(foreign_old, "marker")) == "keep old", "foreign .yap-old- dir was deleted")
 end)
 
+test("installer: clean_temps skips other live process temp and backup dirs", function()
+	local repo = make_repo("temp-live", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-temp-live"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({ { url = "file://" .. repo, name = "demo", lazy = true } }, opts)
+	assert(yap.sync().installed[1] == "demo", "initial install failed")
+	local dir = vim.fs.joinpath(pack_dir, "opt", "demo")
+
+	local exited = false
+	local handle, pid = vim.uv.spawn("sleep", { args = { "30" } }, function()
+		exited = true
+	end)
+	assert(handle and type(pid) == "number", tostring(pid))
+	local ok, err = pcall(function()
+		local live_tmp = dir .. ".yap-tmp-" .. pid .. "-1"
+		local live_old = dir .. ".yap-old-" .. pid .. "-1"
+		local dead_tmp = dir .. ".yap-tmp-999999-1"
+		local dead_old = dir .. ".yap-old-999999-1"
+		local own_tmp = dir .. ".yap-tmp-" .. vim.uv.os_getpid() .. "-1"
+		local ghost = vim.fs.joinpath(pack_dir, "opt", "ghost")
+		local ghost_old = ghost .. ".yap-old-" .. pid .. "-1"
+		for _, path in ipairs({ live_tmp, live_old, dead_tmp, dead_old, own_tmp, ghost_old }) do
+			write(vim.fs.joinpath(path, "marker"), path)
+		end
+
+		local first = yap.sync({ offline = true })
+		assert(#first.failed == 0, vim.inspect(first))
+		assert(vim.fn.isdirectory(live_tmp) == 1 and vim.fn.isdirectory(live_old) == 1, "live process dirs deleted")
+		assert(vim.fn.isdirectory(ghost_old) == 1 and vim.fn.isdirectory(ghost) == 0, "live backup restored/removed")
+		assert(vim.fn.isdirectory(dead_tmp) == 0 and vim.fn.isdirectory(dead_old) == 0, "dead process dirs left")
+		assert(vim.fn.isdirectory(own_tmp) == 0, "own stale temp left behind")
+
+		assert(vim.uv.kill(pid, 15) == 0, "could not stop helper process")
+		assert(
+			vim.wait(2000, function()
+				return exited
+			end, 10),
+			"helper process did not exit"
+		)
+		handle:close()
+		handle = nil
+		write(vim.fs.joinpath(ghost, "marker"), "keep")
+
+		local second = yap.sync({ offline = true })
+		assert(#second.failed == 0, vim.inspect(second))
+		assert(vim.fn.isdirectory(live_tmp) == 0 and vim.fn.isdirectory(live_old) == 0, "dead pid dirs left")
+		assert(vim.fn.isdirectory(ghost_old) == 0, "dead pid backup left behind")
+		assert(read(vim.fs.joinpath(ghost, "marker")) == "keep", "clean_temps touched destination dir")
+	end)
+	if handle then
+		vim.uv.kill(pid, 9)
+		pcall(handle.close, handle)
+	end
+	if not ok then
+		error(err, 0)
+	end
+end)
+
 test("installer: foreign non-git paths and unmanaged relocations are protected", function()
 	local repo = make_repo("foreign-protect", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-foreign-protect"), "pack", "yap")
@@ -3567,6 +3887,22 @@ test("installer: update relocates start/opt, keeps remote refs fresh offline, an
 	local adopted = yap.update(nil, { force = true, self = false })
 	assert(vim.tbl_contains(adopted.unchanged, "adopt"), vim.inspect(adopted))
 	assert(vim.json.decode(read(lock_path)).plugins.adopt.rev == head, "unchanged update did not record lock")
+end)
+
+test("installer: update repairs a checkout with missing working-tree files at the same revision", function()
+	local repo = make_repo("update-verify", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-update-verify"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({ { url = "file://" .. repo, name = "demo", version = "1.0.0", lazy = true } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local dir = vim.fs.joinpath(pack_dir, "opt", "demo")
+	local rev = git_rev(dir, "HEAD")
+	vim.fn.delete(vim.fs.joinpath(dir, "lua/demo.lua"))
+	local report = yap.update(nil, { force = true, offline = true, self = false })
+	assert(#report.failed == 0, vim.inspect(report))
+	assert(read(vim.fs.joinpath(dir, "lua/demo.lua")):find("one"), "update did not repair missing tracked file")
+	assert(git_rev(dir, "HEAD") == rev, "repair changed the revision")
+	assert(yap.status().plugins[1].state == "ok", "repaired checkout status is not ok")
 end)
 
 test("installer: build items run with checkout cwd and failed commands are not retried", function()
