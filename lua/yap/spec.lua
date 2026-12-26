@@ -480,10 +480,12 @@ local function normalize_keys(v)
 		return { { lhs = v, mode = "n" } }
 	elseif type(v) == "table" then
 		local result = {}
+		local count = 0
 		for i = 1, #v do
 			local item = v[i]
 			if type(item) == "string" then
-				table.insert(result, { lhs = item, mode = "n" })
+				count = count + 1
+				result[count] = { lhs = item, mode = "n" }
 			elseif type(item) == "table" then
 				-- rhs: string (feedkeys), function, or false (lazy.nvim:
 				-- disable the mapping, never load). Must not be
@@ -497,21 +499,42 @@ local function normalize_keys(v)
 				if rhs ~= nil and vim.NIL ~= nil and rhs == vim.NIL then
 					rhs = false
 				end
-				table.insert(result, {
-					lhs = item.lhs or item[1],
-					mode = item.mode or "n",
-					rhs = rhs,
-					desc = item.desc,
-					silent = item.silent,
-					nowait = item.nowait,
-					noremap = item.noremap,
-					remap = item.remap,
-					expr = item.expr,
-					script = item.script,
-					replace_keycodes = item.replace_keycodes,
-					unique = item.unique,
-					ft = item.ft,
-				})
+				local entry = { lhs = item.lhs or item[1], mode = item.mode or "n" }
+				if rhs ~= nil then
+					entry.rhs = rhs
+				end
+				if item.desc ~= nil then
+					entry.desc = item.desc
+				end
+				if item.silent ~= nil then
+					entry.silent = item.silent
+				end
+				if item.nowait ~= nil then
+					entry.nowait = item.nowait
+				end
+				if item.noremap ~= nil then
+					entry.noremap = item.noremap
+				end
+				if item.remap ~= nil then
+					entry.remap = item.remap
+				end
+				if item.expr ~= nil then
+					entry.expr = item.expr
+				end
+				if item.script ~= nil then
+					entry.script = item.script
+				end
+				if item.replace_keycodes ~= nil then
+					entry.replace_keycodes = item.replace_keycodes
+				end
+				if item.unique ~= nil then
+					entry.unique = item.unique
+				end
+				if item.ft ~= nil then
+					entry.ft = item.ft
+				end
+				count = count + 1
+				result[count] = entry
 			end
 		end
 		return result
@@ -532,6 +555,9 @@ local EVENT_ALIASES = {
 ---@param s string
 ---@return {event: string, pattern?: string}
 local function parse_event_string(s)
+	if not s:find("%s") then
+		return { event = EVENT_ALIASES[s] or s }
+	end
 	local ev, pat = s:match("^(%w+)%s+(.*)$")
 	ev = ev or s
 	pat = (pat and pat ~= "") and pat or nil
@@ -552,11 +578,13 @@ local function normalize_events(v)
 	end
 	if type(v) == "table" then
 		local result = {}
+		local count = 0
 		local items = v.event ~= nil and { v } or v
 		for i = 1, #items do
 			local item = items[i]
 			if type(item) == "string" then
-				table.insert(result, parse_event_string(item))
+				count = count + 1
+				result[count] = parse_event_string(item)
 			elseif type(item) == "table" then
 				-- An item is either `{ event, pattern }` or a list of event names (lazy.nvim accepts both).
 				local events, explicit_pattern
@@ -576,11 +604,12 @@ local function normalize_events(v)
 						end
 						if type(pattern) == "table" then
 							for k = 1, #pattern do
-								local pat = pattern[k]
-								table.insert(result, { event = parsed.event, pattern = pat })
+								count = count + 1
+								result[count] = { event = parsed.event, pattern = pattern[k] }
 							end
 						else
-							table.insert(result, { event = parsed.event, pattern = pattern })
+							count = count + 1
+							result[count] = { event = parsed.event, pattern = pattern }
 						end
 					end
 				end
