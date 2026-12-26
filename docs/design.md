@@ -241,6 +241,40 @@ It is not intended to be a drop-in replacement for lazy.nvim.
 - `opts` merging and implicit configuration conventions are not required.
 - Function serialization is not supported.
 
+### Type contract and validation policy
+
+The user-facing contract is described with LuaCATS in annotation-only `lua/yap/types.lua`
+(`YapSpec` and trigger/key/event types, `YapSetupOpts`/`YapExtrasOpts`, `YapPluginView`,
+`YapCompiled`/`YapEntry`/route tables, and internal `YapLoadRecord`/`YapLoader`). The module is
+never required at runtime, so the startup require graph remains `yap`, `yap.spec`, `yap.plan`.
+The offline static audit resolves annotation type references and rejects runtime code or
+`require()` of annotation-only modules.
+
+Because typed specs are expected to follow that contract, compile may skip exhaustive runtime
+type checks for documented scalar fields (for example `init`, `opts`, `main`, `cond`, `enabled`,
+`lazy`, `submodules`, `priority`, and top-level scalar triggers). It still validates security and
+integrity invariants: NUL/control bytes in names, paths and trigger strings; path layout and
+reserved `.yap-tmp-`/`.yap-old-` ids; package-name/glob/metacharacter rules; duplicate ids and
+dependency cycles; Git ref/commit/semver constraints; and lazy.nvim compatibility edge shapes
+(`keys` string/array, `mode = ""`/`mode = {}`, `rhs = false`/`vim.NIL`, `config = true` + `opts`,
+`build = false`/empty lists, sparse/map-shaped fields). Trigger validation and normalization are
+fused into one pass, and deterministic early checks run at compile time: key `mode` values are
+validated against Vim mode shortnames, and event names are checked against the cached Neovim
+event set (allowing `"User <pattern>"` custom patterns and synthetic `VeryLazy`). Invalid modes
+or unknown events therefore fail during compile rather than during plan application.
+
+### Precomputed plan metadata and rollback scope
+
+`setup()`/`annotate()` and `build_plan()` precompute static metadata used repeatedly on the load
+path: managed install paths and special-path/native-runtime flags, per-entry plugin-view lazy
+verdicts and opts/manifest-main kinds, and key-route groups with canonical group ids, static
+no-op/rhs verdicts, and immutable declared/loader map-option bases. Direct `build_plan` callers
+with manually built entries retain runtime fallbacks for these fields. Rollback snapshots are
+lazy: empty preload/init/ftdetect/pending/replay/rtp maps are not copied, only loader records that
+can mutate during a plan run are deep-copied, and existing maps/arrays are restored in place.
+This does not weaken rollback: a failed `setup()`/`reload()` still restores every yap-owned
+trigger, keymap, command-stub, module-searcher, loader-record and option edit described above.
+
 ---
 
 ## 5. Package Layout and Native Semantics

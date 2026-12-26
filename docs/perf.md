@@ -648,3 +648,48 @@ snapshots check raw `maparg` existence before fetching the dictionary. Measured 
 
 `make test` passes with 203 tests, `make startup-audit` still reports only `yap`, `yap.plan` and
 `yap.spec` in the normal startup graph, and the audit's rollback/special-path smoke checks pass.
+
+## LuaCATS validation and plan precompute (2026-12-27)
+
+This follow-up added the LuaCATS contract and fast-path validation policy (`lua/yap/types.lua`,
+annotation-only), compile-time key-mode and event-name validation, fused trigger
+validation/normalization, and plan-build/annotate precomputation for key-route groups and entry
+metadata. `tests/static-audit.lua` now also checks LuaCATS type-reference resolution and that
+annotation-only modules (including `types.lua`) stay runtime-free and unrequired. Five fresh
+`nvim -l tests/static-audit.lua` runs on the merged tree took **0.096–0.110s** wall time
+including process startup, with 24 Lua files.
+
+Compile benchmark (WS-A, 24-spec mixed config with eager opts/config, event tables/`User`
+patterns, cmd/ft arrays, keys/modes/rhs=false, deps, modules/build/after, version/branch and a
+function trigger; interleaved fresh processes against a `git archive 775d57c` snapshot):
+
+| probe | base `775d57c` | after | delta |
+|---|---:|---:|---:|
+| fresh-process cold `compile`, 31 rounds (median / min) | 1.277ms / 1.057ms | 1.309ms / 1.111ms | +2.5% median |
+| `jit.off` microbench, 9 processes (median / min) | 201.5µs / 199.3µs | 198.3µs / 193.7µs | -1.6% / -2.8% |
+| warm JIT-on repeated compile (median) | ~93.5µs | ~100.8µs | +7.8% |
+
+The fresh-process delta is largely the one-time event-name cache load; this Neovim build lacks
+`vim.api.nvim_get_events`, so the fallback `vim.fn.getcompletion("", "event")` costs ~36µs in a
+fresh process. The `jit.off` startup-regime probe is slightly better; no startup win is claimed
+for validation changes themselves.
+
+Plan/runtime benchmark (WS-B, 4 eager + 16 lazy local plugins exercising static/declared/mode/ft
+keys, events, commands, filetypes and modules; isolated XDG, warm `vim.loader`, interleaved
+baseline `775d57c` vs candidate):
+
+| probe | paired median delta |
+|---|---:|
+| `compile` (n=101) | -2.80µs (-0.8%) |
+| `build_plan` (n=101) | +26.96µs (key grouping moved here from `run_plan`) |
+| `run_plan` / plan closure incl. rollback txn (n=101) | -25.98µs (-11.2%; raw -36.35µs / -15.6%) |
+| `setup` (n=101) | -14.58µs (-1.8%; raw -9.91µs / -1.2%) |
+| full startup wrapper self (n=31) | +0.021ms paired / -0.004ms raw — within noise |
+| full `NVIM STARTED` (n=31) | +0.036ms paired (+0.4%) / +0.192ms raw — within host noise |
+
+The confirmed gains are on the `run_plan` and `setup` phases; full-startup medians are inside
+host noise, so no end-to-end startup win is claimed. Lazy rollback snapshots and precomputed
+key-group/entry metadata account for the plan-phase reduction without weakening the rollback
+smoke checks. Recent `make startup-audit` medians on the merged tree are ~0.54ms wrapper self,
+~7.5ms total startup and ~0.63ms aggregate yap require self, with the require graph still
+`yap`, `yap.plan`, `yap.spec`.

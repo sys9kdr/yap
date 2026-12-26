@@ -245,6 +245,25 @@ The first positional value is the repository identifier. A bare `author/repo` be
 
 A spec without a trigger is eager (`start`); one with a trigger is lazy (`opt`).
 
+### Type annotations and validation
+
+LuaCATS definitions for the spec, setup/extras options, plugin view, compiled/entry/route and
+internal loader contracts live in `lua/yap/types.lua` (`YapSpec`, `YapSetupOpts`,
+`YapExtrasOpts`, `YapPluginView`, `YapCompiled`, `YapEntry`, `YapLoadRecord`/`YapLoader`, ...).
+The file is annotation-only and is never required at runtime; it exists for editor/static
+checking. `make static-audit` verifies that referenced LuaCATS types resolve and that annotation
+modules stay runtime-free and unrequired.
+
+The fast path trusts types documented by that contract instead of exhaustively re-checking
+every scalar field at runtime. Security and integrity validation still runs at compile time:
+NUL/control bytes, path layout/traversal and reserved `.yap-tmp-`/`.yap-old-` names, package
+name/glob/metacharacter rules, duplicate ids and dependency cycles, Git ref/commit/semver
+constraints, and lazy.nvim compatibility shapes (`keys` string/array, `mode = ""`/`mode = {}`,
+`rhs = false`/`vim.NIL`, `config = true` + `opts`, `build = false`/empty lists, sparse/map-shaped
+field handling). Key `mode` shortnames and Neovim event names are also validated during compile:
+known Neovim events are accepted (including `"User <pattern>"` and synthetic `VeryLazy`), and
+unknown events or invalid modes fail before plan application.
+
 `init`, `cond`, function-valued `opts`, `config`, and function-valued triggers receive a plugin
 table populated from the spec: `name`, `dir`, `url`, `lazy`, `opts`, `main`, `pkg`, `priority`,
 `dev`, `dev_path`, the `branch`/`tag`/`commit`/`version`/`pin` fields, trigger/dependency fields
@@ -442,7 +461,9 @@ The architecture and design rationale are documented in `docs/design.md`.
 checks that hot startup modules only require `yap.spec`/`yap.plan` at top level, that `lua/` uses
 `vim.uv` rather than `vim.loop` or shell execution APIs, that every Lua file parses under
 Lua 5.1/LuaJIT without Lua 5.2+ APIs or removed `yap.internal.loader` references, that literal
-`require("yap...")` targets resolve under `lua/`, and that `NOTICE`/`LICENSE` exist while
+`require("yap...")` targets resolve under `lua/`, that referenced LuaCATS types resolve to defined
+classes/aliases or known builtins, that annotation-only type modules such as `lua/yap/types.lua`
+contain no runtime code and are never required, and that `NOTICE`/`LICENSE` exist while
 `after/plugin/yap.lua` reads `package.loaded` without requiring anything.
 
 The test suite is self-contained: it creates local Git fixtures in a temporary directory and runs
