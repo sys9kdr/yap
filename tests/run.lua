@@ -676,6 +676,73 @@ test("startup: local start package sources once, config sees plugin and after fi
 	)
 end)
 
+test("startup: disabled parents do not load their inline dependencies", function()
+	local parent = new_dir("disabled-parent")
+	local child = new_dir("disabled-child")
+	local grandchild = new_dir("disabled-grandchild")
+	write(vim.fs.joinpath(parent, "plugin/p.lua"), "vim.g.disabled_parent = true\n")
+	write(vim.fs.joinpath(child, "plugin/c.lua"), "vim.g.disabled_child = true\n")
+	write(vim.fs.joinpath(grandchild, "plugin/g.lua"), "vim.g.disabled_grandchild = true\n")
+	local parent_enabled = new_dir("enabled-parent")
+	local child_enabled = new_dir("enabled-child")
+	write(vim.fs.joinpath(parent_enabled, "plugin/p.lua"), "vim.g.enabled_parent_disabled = true\n")
+	write(vim.fs.joinpath(child_enabled, "plugin/c.lua"), "vim.g.enabled_child_disabled = true\n")
+	run_child(
+		"disabled-inline-deps",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'disabled-parent', cond = function() return false end, dependencies = {"):format(parent),
+			("    { dir = %q, name = 'disabled-child', dependencies = { { dir = %q, name = 'disabled-grandchild' } } },"):format(
+				child,
+				grandchild
+			),
+			"  } },",
+			("  { dir = %q, name = 'disabled-parent-enabled', enabled = function() return false end, dependencies = {"):format(
+				parent_enabled
+			),
+			("    { dir = %q, name = 'disabled-child-enabled' },"):format(child_enabled),
+			"  } },",
+			"})",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.disabled_parent == nil, 'disabled parent loaded')",
+			"assert(vim.g.disabled_child == nil, 'disabled parent inline dep loaded')",
+			"assert(vim.g.disabled_grandchild == nil, 'nested disabled inline dep loaded')",
+			"assert(vim.g.enabled_parent_disabled == nil, 'enabled=false parent loaded')",
+			"assert(vim.g.enabled_child_disabled == nil, 'enabled=false parent inline dep loaded')",
+			"local c = yap.get_compiled()",
+			"assert(c.registry['disabled-child'].pack_kind == 'opt', 'demoted inline dep kept start/')",
+			"assert(c.enabled_ok['disabled-child'] == false, 'inline dep verdict stayed active')",
+			"assert(c.enabled_ok['disabled-grandchild'] == false, 'nested inline dep verdict stayed active')",
+		}, "\n")
+	)
+end)
+
+test("compile: shared inline dependency stays active through an active parent", function()
+	local a = new_dir("shared-dep-parent-a")
+	local b = new_dir("shared-dep-parent-b")
+	local dep = new_dir("shared-dep")
+	local compiled = yap.compile({
+		{
+			dir = a,
+			name = "shared-parent-a",
+			cond = function()
+				return false
+			end,
+			dependencies = { { dir = dep, name = "shared-dep" } },
+		},
+		{
+			dir = b,
+			name = "shared-parent-b",
+			dependencies = { "shared-dep" },
+		},
+	}, {})
+	local enabled_ok, cond_ok = require("yap.plan").resolve_verdicts(compiled.registry, "/tmp/yap-unused")
+	assert(cond_ok["shared-parent-a"] == false, "disabled parent verdict missing")
+	assert(enabled_ok["shared-dep"] ~= false, "shared dep dropped despite active parent")
+	assert(compiled.registry["shared-dep"].pack_kind == "start", "shared dep lost its eager kind")
+end)
+
 test("startup: local dir loads after/ runtime files in native packadd order", function()
 	local dir = new_dir("local-after-order")
 	write(vim.fs.joinpath(dir, "ftplugin/yap-after-ft.lua"), "vim.g.ft_order = (vim.g.ft_order or '') .. 'base;'\n")

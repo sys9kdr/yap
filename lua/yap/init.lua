@@ -195,11 +195,12 @@ function M.setup(specs, opts)
 		and vim.v.vim_did_init == 0
 		and vim.o.runtimepath:find("/pack/", 1, true) ~= nil
 	local compiled = M.compile(specs, opts)
-	annotate(compiled, pack_dir)
 
 	-- Resolve enabled/cond once, before anything can load or install. The plan reuses the verdicts, so a hook is never
-	-- evaluated twice with different filesystem state in one session.
+	-- evaluated twice with different filesystem state in one session. Inline dependencies of disabled plugins are
+	-- demoted here, before paths are annotated from pack_kind.
 	local enabled_ok, cond_ok = plan_lib.resolve_verdicts(compiled.registry, pack_dir)
+	annotate(compiled, pack_dir)
 	-- Installation uses the same verdicts as loading: a disabled plugin is not fetched, and its existing install is
 	-- left alone (clean only removes plugins that are no longer declared at all).
 	compiled.enabled_ok = enabled_ok

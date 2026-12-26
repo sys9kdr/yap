@@ -1102,6 +1102,10 @@ local function compile(specs, opts)
 	end
 	-- `after` names derived from deps live here, not on user specs: a spec table may be passed to lazy.nvim later.
 	local dep_after = {}
+	-- Inline dependency graph: top-level specs stay active per their own verdict; an expanded inline dep is active
+	-- only while at least one parent stays active (lazy.nvim drops a disabled plugin's inline deps).
+	local inline_specs = {}
+	local dep_parents_by_id = {}
 
 	--- Expand one spec's dependencies recursively, deepest first, so `after` always points at a registered id. Top-level
 	--- names are referenced, not re-registered (lazy.nvim's fragment merge is out of scope).
@@ -1120,6 +1124,7 @@ local function compile(specs, opts)
 		end
 		local deps = type(spec.dependencies) == "table" and spec.dependencies or { spec.dependencies }
 		local dep_names = {}
+		local parent_id = cached_name[spec]
 		for i, dep in ipairs(deps) do
 			if type(dep) ~= "string" and type(dep) ~= "table" then
 				error(label .. ": dependencies[" .. i .. "] must be a string or spec table", 0)
@@ -1141,6 +1146,16 @@ local function compile(specs, opts)
 			local existing_top = (spec_names[dep_name] and dep_name) or (dep_src and spec_srcs[dep_src])
 			local existing_expanded = (dep_src and expanded_srcs[dep_src]) or (expanded_names[dep_name] and dep_name)
 			local target = existing_top or existing_expanded or dep_name
+			if parent_id then
+				local parents = dep_parents_by_id[target]
+				if not parents then
+					parents = {}
+					dep_parents_by_id[target] = parents
+				end
+				if not contains(parents, parent_id) then
+					parents[#parents + 1] = parent_id
+				end
+			end
 			if not contains(dep_names, target) then
 				dep_names[#dep_names + 1] = target
 				if not existing_top and not existing_expanded then
@@ -1155,6 +1170,7 @@ local function compile(specs, opts)
 						cached_src[dep_spec] = dep_src
 					end
 					expand_dependencies(dep_spec, ("dependency %q"):format(dep_name))
+					inline_specs[dep_spec] = true
 					expanded[#expanded + 1] = dep_spec
 				end
 			end
@@ -1359,6 +1375,8 @@ local function compile(specs, opts)
 			pin = spec.pin == true,
 			data = spec.data,
 			pkg = (not is_local) and pkg or nil,
+			inline_dep = inline_specs[spec] or nil,
+			dep_parents = inline_specs[spec] and dep_parents_by_id[name] or nil,
 		}
 
 		ids[#ids + 1] = name

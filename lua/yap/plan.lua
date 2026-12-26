@@ -224,6 +224,52 @@ local function resolve_verdicts(registry, pack_dir)
 			cond_ok[id] = cd ~= false
 		end
 	end
+
+	-- Inline dependencies are declared only through their parents. If every parent is disabled, drop the dep too,
+	-- cascading to its own inline deps; lazy.nvim removes the disabled plugin's dependency fragments. Demoted deps
+	-- move to opt/ so Neovim's native start scan cannot source them behind the plan's back.
+	local inline_ids = {}
+	for id, entry in pairs(registry) do
+		if entry.inline_dep then
+			inline_ids[#inline_ids + 1] = id
+		end
+	end
+	if #inline_ids > 0 then
+		local active = {}
+		for id in pairs(registry) do
+			active[id] = enabled_ok[id] and cond_ok[id]
+		end
+		local changed = true
+		while changed do
+			changed = false
+			for _, id in ipairs(inline_ids) do
+				if active[id] then
+					local parents = registry[id].dep_parents
+					local reachable = parents == nil or #parents == 0
+					if not reachable then
+						for _, parent_id in ipairs(parents) do
+							if active[parent_id] then
+								reachable = true
+								break
+							end
+						end
+					end
+					if not reachable then
+						active[id] = false
+						enabled_ok[id] = false
+						changed = true
+					end
+				end
+			end
+		end
+		for _, id in ipairs(inline_ids) do
+			if not active[id] then
+				local entry = registry[id]
+				entry.eager = false
+				entry.pack_kind = "opt"
+			end
+		end
+	end
 	return enabled_ok, cond_ok
 end
 

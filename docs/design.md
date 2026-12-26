@@ -329,6 +329,11 @@ It must not attempt to reconstruct Neovim's internal package-loading state.
 
 Dependencies are activated before their dependents.
 
+An inline dependency of a disabled plugin shares its parent's `enabled`/`cond` verdict:
+when every parent of an inline-only dependency is disabled, the dependency is not loaded or
+installed either, matching lazy.nvim's removal of dependency fragments. A dependency that is
+also declared at top level, or reachable through another active parent, keeps its own verdict.
+
 Circular dependencies should be detected and reported.
 
 The manager should not silently accept dependency cycles.
