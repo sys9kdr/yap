@@ -1695,20 +1695,8 @@ local function validate_spec(spec, idx, warned, notify, warn, dependency_cache)
 end
 
 -- lazy.nvim's Util.is_list: keys exactly 1..n; empty tables count. This is what makes `{ { "foo/bar" } }` a nested spec
--- list rather than a spec with a table source.
-local function is_list(t)
-	local i = 0
-	for _ in pairs(t) do
-		i = i + 1
-		if t[i] == nil then
-			return false
-		end
-	end
-	return true
-end
-
---- Flatten lazy.nvim-shaped spec lists: a bare source string is `{ src }`, and lists may nest. Spec tables are kept by
---- reference. Mirrors lazy.nvim's Spec:normalize so a working config does not crash here.
+-- list rather than a spec with a table source. Flattening fuses this classification with the sparse/spec-table scan so
+-- each table is walked only once.
 ---@param spec any
 ---@param out YapSpec[]
 ---@param label string
@@ -1725,10 +1713,28 @@ local function flatten_spec(spec, out, label, visiting)
 		error("compile: " .. label .. " must not be cyclic", 0)
 	end
 
-	if is_list(spec) then
+	local count, numeric_count, max_numeric = 0, 0, 0
+	local numeric, string, bad_numeric = false, false, false
+	for k in pairs(spec) do
+		count = count + 1
+		if type(k) == "number" then
+			numeric = true
+			if k < 1 or k % 1 ~= 0 then
+				bad_numeric = true
+			else
+				numeric_count = numeric_count + 1
+				if k > max_numeric then
+					max_numeric = k
+				end
+			end
+		elseif type(k) == "string" then
+			string = true
+		end
+	end
+	if numeric_count == count and max_numeric == count and not bad_numeric then
+		-- Dense 1..n list (including the empty table); # is well-defined here.
 		visiting[spec] = true
-		-- is_list guarantees keys are exactly 1..n, so # is well-defined here.
-		for i = 1, #spec do
+		for i = 1, count do
 			flatten_spec(spec[i], out, label .. "[" .. i .. "]", visiting)
 		end
 		visiting[spec] = nil
@@ -1736,20 +1742,6 @@ local function flatten_spec(spec, out, label, visiting)
 	end
 	-- Not a dense 1..n layout. A spec table may still carry [1] as its source plus named fields; other numeric keys
 	-- (holes, keys beyond 1) mean a sparse array. Avoid `#` on sparse tables entirely.
-	local numeric, string = false, false
-	local max_numeric, bad_numeric = 0, false
-	for k in pairs(spec) do
-		if type(k) == "number" then
-			numeric = true
-			if k < 1 or k % 1 ~= 0 then
-				bad_numeric = true
-			elseif k > max_numeric then
-				max_numeric = k
-			end
-		elseif type(k) == "string" then
-			string = true
-		end
-	end
 	if numeric then
 		if not string then
 			error("compile: " .. label .. " must not be sparse", 0)
