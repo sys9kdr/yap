@@ -264,14 +264,18 @@ pack/yap/start/<name>   eager plugins; Neovim's startup phases source them
 pack/yap/opt/<name>     lazy plugins; activated with :packadd
 ```
 
-- `init` runs synchronously inside `setup()`, before Neovim sources anything from the startup
-  plugin round; eager `config` runs from yap's `after/plugin` hook. In normal startup the contract
-  is load-relative: `config` runs only after its own `plugin/` and `after/plugin/` files are
-  sourced, and before the first startup buffer is entered. At startup that lands after the
-  whole native `plugin/` and `after/plugin/` pass, so it is later than lazy.nvim's per-plugin
-  order and after other plugins' `after/plugin/` scripts; it is best-effort, not a guarantee
-  against `:packadd` or 'runtimepath' edits after that pass. `init` is the early slot for state
-  that `plugin/` scripts read.
+- `init` runs synchronously inside `setup()`, after triggers/handlers are registered and before
+  Neovim sources anything from the startup plugin round (so events, commands, filetypes, keys and
+  colorscheme selections made from `init` are routed); eager `config` runs from yap's
+  `after/plugin` hook. In normal startup the contract is load-relative: `config` runs only after
+  its own `plugin/` and `after/plugin/` files are sourced, and before the first startup buffer is
+  entered. At startup that lands after the whole native `plugin/` and `after/plugin/` pass, so it
+  is later than lazy.nvim's per-plugin order and after other plugins' `after/plugin/` scripts; it
+  is best-effort, not a guarantee against `:packadd` or 'runtimepath' edits after that pass.
+  `init` is the early slot for state that `plugin/` scripts read. A `require()` during `init`
+  that activates a plugin sources its `plugin/` early and runs dependency `config` hooks first
+  (with the main 'runtimepath' entry hidden until the startup hook to avoid double sourcing);
+  its `after/plugin/` files still run in Neovim's after/plugin pass.
 - When `setup()` is called after startup, both run immediately. With `loadplugins` disabled
   before `setup()`, yap loads and configures during `setup()` in the same `plugin/` ->
   `after/plugin/` -> `config` order. Disabling `loadplugins` after `setup()` disables Neovim's
@@ -285,16 +289,20 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
   unloaded plugin that provides `colors/<name>.{lua,vim}`.
 - Local `dir` paths may contain `$`, `#`, `%`, commas and glob metacharacters; yap escapes them
   when sourcing `plugin/`, `ftdetect/` and `after/plugin/` files and when updating
-  'runtimepath'. Neovim itself still expands `$VAR` when resolving runtime files from
-  'runtimepath' (for example `:colorscheme` or `nvim_get_runtime_file`), so runtime files
-  Neovim resolves itself are subject to that limitation when a path contains `$`; yap's explicit
-  sourcing of those three directories is unaffected.
+  'runtimepath'. Neovim itself still expands `$VAR` and can fail to resolve entries containing
+  `$` or glob bracket/brace characters when resolving runtime files from 'runtimepath' (for
+  example `:colorscheme`, module `require()` or `nvim_get_runtime_file`), so runtime files
+  Neovim resolves itself are subject to that limitation for such paths (including eager/init-time
+  local plugins that rely on native lookup); yap's explicit sourcing of those three directories is
+  unaffected. Use a path without those characters when native `require()`/`:colorscheme`
+  resolution from the plugin directory is required.
 - Lazy triggers activate dependencies first, then `:packadd` the plugin, then handle that
   plugin's `after/plugin` scripts. Once a plugin loads (by any path), its key triggers and
   command stubs are removed before its files are sourced, so they cannot shadow mappings or
   `exists(':Cmd')` checks the plugin itself uses; a declared key `rhs` becomes a regular mapping
   with the entry's map options (`desc`, `silent`, `nowait`, `noremap`, `remap`, `expr`,
-  `script`, `replace_keycodes`, `unique`). Trigger
+  `script`, `replace_keycodes`, `unique`). Duplicate bindings for the same effective key/mode/ft
+  within one plugin are last-win. Trigger
   maps honor `desc`, `silent`, and `nowait`. Pressing a trigger replays the key after loading, so
   the declared mapping (including `expr` results) or a mapping the plugin installed handles it.
 - For a lazy `ft` trigger, yap pre-sources the plugin's `ftdetect/` files during `setup()`
@@ -304,6 +312,10 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
   scripts is not promised.
 - `after/plugin` handling is intentionally scoped and best-effort: exact-once execution across
   every possible startup sequence is not promised (see `docs/design.md`).
+- `reload()` cleans up pending startup loads whose specs were disabled or removed (record,
+  'runtimepath' additions and queued trigger replays), so re-enabling them on a later reload loads
+  and configures them again; active `pack/*/start/` colorschemes win over lazy duplicates without
+  early-sourcing their `plugin/` files.
 
 ### Differences from lazy.nvim's startup behavior
 

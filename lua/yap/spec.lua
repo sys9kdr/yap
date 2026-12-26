@@ -720,6 +720,27 @@ local function add_to_key_route(route_map, keys, plugin_id, warn)
 						variants = {}
 						route_map[lhs] = variants
 					end
+					-- A later declaration by the same plugin replaces its earlier binding for the same effective key,
+					-- mode and ft (last wins). Detach it from the old variant first; a variant shared with other
+					-- plugins keeps those plugins.
+					for k = #variants, 1, -1 do
+						local old = variants[k]
+						if
+							old.mode == mode
+							and ft_id(old.ft) == want
+							and not same_key_options(old, ke)
+							and contains(old.ids, plugin_id)
+						then
+							for n = #old.ids, 1, -1 do
+								if old.ids[n] == plugin_id then
+									table.remove(old.ids, n)
+								end
+							end
+							if #old.ids == 0 then
+								table.remove(variants, k)
+							end
+						end
+					end
 					local variant
 					for k = 1, #variants do
 						if variants[k].mode == mode and ft_id(variants[k].ft) == want and same_key_options(variants[k], ke) then

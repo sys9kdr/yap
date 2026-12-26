@@ -10,11 +10,13 @@
 ---@field source_later boolean
 ---@field after_via_phase boolean -- the startup after/plugin round will source after/ (skip it in the finalizer)
 ---@field plugin_sourced? boolean -- plugin/ and ftdetect/ were already sourced early (colorscheme during init.lua)
+---@field native_start? boolean -- managed start/ package left to Neovim's native startup scan
 
 ---@class YapLoadRecord
 ---@field processed? boolean -- a load ran or is running for this id (the former `loaded` truthiness gate)
 ---@field activated? boolean -- the plugin dir is on 'runtimepath'
 ---@field sourced? boolean -- plugin/, ftdetect/ and after/plugin sourced (or Neovim's startup phase will source)
+---@field rtp_added? string[] -- directories this process added to 'runtimepath' for a pending load
 ---@field hooks? boolean -- init/config ran; a config failure still counts as run (warn-only parity)
 ---@field config_failed? boolean -- the last config run threw (warn-only, so hooks still count); cleared by a forced reload
 ---@field failed? boolean -- a require/load error terminated the load (terminal until a forced reload)

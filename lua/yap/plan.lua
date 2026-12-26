@@ -206,6 +206,15 @@ local function glob_escape(segment)
 	return (segment:gsub("[\\%[%]{}*?$]", "\\%0"))
 end
 
+--- Neovim's runtime-file lookup expands `$VAR` and treats some glob bracket/brace characters specially even when
+--- 'runtimepath' entries are escaped, so plugin/ and after/plugin/ files in such a local directory are not resolved by
+--- Neovim's startup passes and must be sourced explicitly by yap.
+---@param dir string
+---@return boolean
+local function local_dir_native_runtime_ok(dir)
+	return not dir:find("[%$%[%]{}]")
+end
+
 local source_env_counter = 0
 
 -- `:source` expands `$VAR`/`${VAR}` even with `magic.file = false`, which breaks literal paths containing `$`.
@@ -302,13 +311,12 @@ end
 ---@param name string
 ---@return boolean
 local function active_color_exists(name)
-	local rtp = vim.o.runtimepath
-	if rtp == "" then
-		return false
-	end
+	-- nvim_list_runtime_paths includes active pack/*/start directories even before packloadall adds them to the
+	-- 'runtimepath' option, so an installed start package's colorscheme wins over a lazy duplicate during init.lua.
+	local paths = vim.api.nvim_list_runtime_paths()
 	local suffix = "/colors/" .. name
-	for _, raw in ipairs(rtp_split(rtp)) do
-		local dir = rtp_unescape(raw)
+	for i = 1, #paths do
+		local dir = paths[i]
 		if dir == "" then
 			dir = "."
 		end
@@ -515,11 +523,16 @@ local function build_plan(compiled, opts)
 	local disable_modules_for_id
 	local pending_replays = loader.pending_replays or {}
 	loader.pending_replays = pending_replays
+	-- Set when a FileType dispatch queued its own replay; the finalizer's fallback FileType refire must not fire a
+	-- second time for the same init-time trigger.
+	local pending_ft_replay = false
 	local restore_rtp = loader.pre_sourced_rtp or {}
 	loader.pre_sourced_rtp = restore_rtp
 	-- Queue a trigger replay to run once startup-pending plugins have been sourced and configured.
-	local function defer_replay(fn)
-		pending_replays[#pending_replays + 1] = fn
+	---@param fn fun()
+	---@param ids? string[]
+	local function defer_replay(fn, ids)
+		pending_replays[#pending_replays + 1] = { fn = fn, ids = ids or {} }
 	end
 	-- Inside a startup plugin.load(), a dependency loads with its dependent instead of deferring to VimEnter: lazy.nvim
 	-- recurses into deps within load(), so a non-lazy dep is configured before the eager plugin (measured at 306a055).
@@ -700,18 +713,11 @@ local function build_plan(compiled, opts)
 			end
 			local dispatch
 			for _, cmd in ipairs(cmds) do
-				local done = true
-				for _, other in ipairs(cmd_routes[cmd]) do
-					local other_state = loader.by_id[other]
-					if not (other_state and other_state.processed) then
-						done = false
-						break
-					end
-				end
-				if done then
-					dispatch = dispatch or require("yap.internal.dispatch")
-					dispatch.remove_cmd_stub(cmd)
-				end
+				-- Remove the stub as soon as any route plugin loads, before its plugin/ files are sourced. A shared
+				-- stub must not shadow exists(':Cmd')==0 guards or :command definitions in that plugin; the
+				-- CmdUndefined route still loads the remaining plugins if the command is invoked later.
+				dispatch = dispatch or require("yap.internal.dispatch")
+				dispatch.remove_cmd_stub(cmd)
 			end
 		end
 	end
@@ -932,6 +938,38 @@ local function build_plan(compiled, opts)
 		source_after_plugin(dir, id)
 	end
 
+	--- Remember a 'runtimepath' entry yap added for `r` so a pending load can be undone on reload.
+	---@param r YapLoadRecord?
+	---@param dir string
+	local function record_rtp_added(r, dir)
+		if not r then
+			return
+		end
+		local added = r.rtp_added
+		if not added then
+			added = {}
+			r.rtp_added = added
+		end
+		if not vim.list_contains(added, dir) then
+			added[#added + 1] = dir
+		end
+	end
+
+	---@param r YapLoadRecord?
+	---@param dir string
+	local function prepend_plugin_rtp_tracked(r, dir)
+		local after_dir = dir .. "/after"
+		local had_main = in_rtp(dir)
+		local had_after = in_rtp(after_dir)
+		prepend_plugin_rtp(dir)
+		if not had_main and in_rtp(dir) then
+			record_rtp_added(r, dir)
+		end
+		if not had_after and in_rtp(after_dir) then
+			record_rtp_added(r, after_dir)
+		end
+	end
+
 	--- lazy.nvim opts resolution at load time: a function gets the plugin and a mutable base; a table return replaces it,
 	--- a non-table return is wrapped, nil keeps the base.
 	---@param entry YapEntry
@@ -1052,14 +1090,105 @@ local function build_plan(compiled, opts)
 		end
 	end
 
-	-- The preload path's hooks-only entry. A startup require() needs a configured plugin before it returns; sourcing
-	-- stays with the startup phase / startup finalizer, preserving source-exactly-once. Stale `pending_startup`
-	-- state stays in this closure.
+	--- Source a pending plugin's plugin/ and ftdetect/ early during init.lua/plugin_round and mark its main rtp entry
+	--- for temporary hiding so Neovim's later plugin phase does not source them a second time.
+	---@param pending YapLoadPending
+	local function source_pending_plugin_files(pending)
+		if not pending.dir or pending.plugin_sourced or pending.native_start then
+			return
+		end
+		source_glob(pending.dir, "/plugin", "/plugin/**/*.{lua,vim}")
+		source_glob(pending.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
+		pending.plugin_sourced = true
+		restore_rtp[pending.dir] = true
+		rtp_index = nil
+	end
+
+	--- The main rtp entry of a pending, already-sourced plugin is hidden until the startup hook restores it.
+	---@param id string
+	---@return string?
+	local function hidden_pending_dir(id)
+		local r = loader.by_id[id]
+		if not (r and r.processed and r.pending and r.pending.dir) then
+			return nil
+		end
+		local dir = r.pending.dir
+		if restore_rtp[dir] and not in_rtp(dir) then
+			return dir
+		end
+		return nil
+	end
+
+	--- Temporarily restore a hidden pending plugin's main rtp entry around a require/config call, then hide it again.
+	---@param dir string
+	---@param fn fun(): any
+	---@return any
+	local function with_hidden_rtp(dir, fn)
+		prepend_rtp(dir)
+		rtp_index = nil
+		local ok, res = pcall(fn)
+		remove_rtp(dir)
+		rtp_index = nil
+		if not ok then
+			error(res, 0)
+		end
+		return res
+	end
+
+	-- A startup require() needs the plugin's files sourced and its dependency config hooks run before its own config.
+	-- Local/opt plugin/ and ftdetect/ are sourced early and their main rtp entry hidden so Neovim's plugin phase does
+	-- not source them twice. A managed start/ package cannot be hidden from packloadall, so its tree stays deferred to
+	-- the startup finalizer (exactly-once native source and load-relative config order win over eager config).
 	---@param id string
 	local function partial_hooks(id)
-		local r = loader.by_id[id]
-		if waits_for_finalizer(r) then
-			run_hooks(id, r.pending.entry, r.pending.start, r.pending.dir, { partial = true })
+		local seen = {}
+		local nodes = {}
+		local function collect(cur)
+			if seen[cur] then
+				return
+			end
+			seen[cur] = true
+			local r = loader.by_id[cur]
+			if not waits_for_finalizer(r) then
+				return
+			end
+			local entry = r.pending.entry
+			for _, dep in ipairs(entry.after or {}) do
+				if enabled_ok[dep] and cond_ok[dep] then
+					collect(dep)
+				end
+			end
+			nodes[#nodes + 1] = { id = cur, r = r }
+		end
+		collect(id)
+		if #nodes == 0 then
+			return
+		end
+		for _, node in ipairs(nodes) do
+			if node.r.pending.native_start then
+				return
+			end
+		end
+		for _, node in ipairs(nodes) do
+			local pending = node.r.pending
+			local dir = pending.dir
+			if dir and restore_rtp[dir] and not in_rtp(dir) then
+				prepend_rtp(dir)
+				rtp_index = nil
+			end
+		end
+		for _, node in ipairs(nodes) do
+			local pending = node.r.pending
+			source_pending_plugin_files(pending)
+			run_hooks(node.id, pending.entry, pending.start, pending.dir, { partial = true })
+		end
+		for _, node in ipairs(nodes) do
+			local pending = node.r.pending
+			local dir = pending.dir
+			if dir and restore_rtp[dir] then
+				remove_rtp(dir)
+				rtp_index = nil
+			end
 		end
 	end
 
@@ -1080,7 +1209,9 @@ local function build_plan(compiled, opts)
 		end
 		local entry = r.pending.entry
 		for _, dep in ipairs(entry.after or {}) do
-			finalize_pending_tree(dep, seen)
+			if enabled_ok[dep] and cond_ok[dep] then
+				finalize_pending_tree(dep, seen)
+			end
 		end
 		run_hooks(id, entry, r.pending.start, r.pending.dir, { partial = true })
 	end
@@ -1095,6 +1226,27 @@ local function build_plan(compiled, opts)
 		if restored then
 			rtp_index = nil
 		end
+	end
+
+	--- Undo a pending startup load whose plugin was disabled or removed by a reload: remove any rtp entries yap
+	--- added, forget its hidden-rtp flag and clear its record so a later reload can enable/load it again.
+	---@param id string
+	---@param rec YapLoadRecord
+	local function cleanup_pending_record(id, rec)
+		local pending = rec.pending
+		if pending and pending.dir and restore_rtp[pending.dir] then
+			restore_rtp[pending.dir] = nil
+			remove_rtp(pending.dir)
+			rtp_index = nil
+		end
+		if rec.rtp_added then
+			for _, dir in ipairs(rec.rtp_added) do
+				remove_rtp(dir)
+				rtp_index = nil
+			end
+			rec.rtp_added = nil
+		end
+		loader.by_id[id] = nil
 	end
 
 	local function finalize_startup_pending()
@@ -1129,10 +1281,12 @@ local function build_plan(compiled, opts)
 			rec.native_start_pending = nil
 		end
 		-- Finalized ft plugins registered their autocmds during finalization; re-fire FileType so they see the current
-		-- buffer. Only when one was actually finalized: otherwise its handlers already saw this event.
-		if finalized_ft then
+		-- buffer. Only when one was actually finalized: otherwise its handlers already saw this event. If an
+		-- init-time FileType dispatch already queued its replay below, that replay performs the FileType refire.
+		if finalized_ft and not pending_ft_replay then
 			require("yap.internal.dispatch").refire("FileType", { buffer = vim.api.nvim_get_current_buf() })
 		end
+		pending_ft_replay = false
 		-- Replays queued by triggers that fired during init.lua / plugin_round: the plugin's files are sourced and
 		-- its hooks ran by now, so its handlers/mappings/commands exist.
 		while #pending_replays > 0 do
@@ -1140,7 +1294,7 @@ local function build_plan(compiled, opts)
 			pending_replays = {}
 			loader.pending_replays = pending_replays
 			for _, replay in ipairs(replays) do
-				pcall(replay)
+				pcall(replay.fn or replay)
 			end
 		end
 	end
@@ -1177,6 +1331,23 @@ local function build_plan(compiled, opts)
 	local function exec_packadd(pkg, bang)
 		local arg = pkg:find(" ", 1, true) and vim.fn.escape(pkg, " ") or pkg
 		pcall(vim.cmd.packadd, { arg, bang = bang, magic = { file = false } })
+	end
+
+	---@param r YapLoadRecord?
+	---@param pkg string
+	---@param bang boolean
+	---@param plugin_dir string
+	local function exec_packadd_tracked(r, pkg, bang, plugin_dir)
+		local after_dir = plugin_dir .. "/after"
+		local had_main = in_rtp(plugin_dir)
+		local had_after = in_rtp(after_dir)
+		exec_packadd(pkg, bang)
+		if not had_main and in_rtp(plugin_dir) then
+			record_rtp_added(r, plugin_dir)
+		end
+		if not had_after and in_rtp(after_dir) then
+			record_rtp_added(r, after_dir)
+		end
 	end
 
 	---@param activate_only? boolean Pass 1 of a post-startup tree load: activate the dir, defer sourcing and hooks (see load_with_deps).
@@ -1218,6 +1389,7 @@ local function build_plan(compiled, opts)
 		local force_source_later = false
 		local packadd_failed = false
 		local sourced_now = false
+		local native_start = false
 
 		if entry.dir then
 			-- Add local dirs by exact path. Never `:packadd`: it resolves by basename across 'packpath', so a stale install
@@ -1234,29 +1406,32 @@ local function build_plan(compiled, opts)
 				return false
 			end
 			if phase == "before" and immediate then
-				prepend_plugin_rtp(entry.dir)
+				prepend_plugin_rtp_tracked(r, entry.dir)
 				rtp_index = nil
 				restore_rtp[entry.dir] = true
 				source_glob(entry.dir, "/plugin", "/plugin/**/*.{lua,vim}")
 				source_glob(entry.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
 				sourced_now = true
 			elseif phase == "before" and deferred_local_rtp then
-				deferred_local_rtp[#deferred_local_rtp + 1] = entry.dir
+				deferred_local_rtp[#deferred_local_rtp + 1] = { dir = entry.dir, id = id }
 			else
-				prepend_plugin_rtp(entry.dir)
+				prepend_plugin_rtp_tracked(r, entry.dir)
 				rtp_index = nil
 			end
-			if not activate_only and phase ~= "before" then
+			if
+				not activate_only
+				and (phase ~= "before" or (not sourced_now and not local_dir_native_runtime_ok(entry.dir)))
+			then
+				-- Neovim's startup plugin/ and after/plugin/ passes cannot resolve literal paths containing `$` or
+				-- glob bracket/brace characters; source plugin/ now and let the finalizer handle after/plugin/
+				-- (after_via_phase is false below).
 				source_glob(entry.dir, "/plugin", "/plugin/**/*.{lua,vim}")
 				source_glob(entry.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
 				sourced_now = true
 			end
 			plugin_dir = entry.dir
 		else
-			local native_start = (phase == "before")
-				and not immediate
-				and entry.pack_kind == "start"
-				and not opts.packloadall_ran
+			native_start = (phase == "before") and not immediate and entry.pack_kind == "start" and not opts.packloadall_ran
 			if native_start then
 				-- `start/` belongs to Neovim: packloadall scans 'packpath' before the plugin round, adds the dir and its
 				-- after sibling to 'runtimepath', and sources plugin/ and after/plugin/.
@@ -1268,7 +1443,7 @@ local function build_plan(compiled, opts)
 				plugin_dir = find_plugin_dir(entry)
 				if plugin_dir then
 					if not in_rtp(plugin_dir) then
-						exec_packadd(entry.pkg, false)
+						exec_packadd_tracked(r, entry.pkg, false, plugin_dir)
 						rtp_index = nil
 						if not in_rtp(plugin_dir) then
 							packadd_failed = true
@@ -1278,8 +1453,10 @@ local function build_plan(compiled, opts)
 					else
 						source_glob(plugin_dir, "/plugin", "/plugin/**/*.{lua,vim}")
 						source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
-						if uv.fs_stat(plugin_dir .. "/after") and not in_rtp(plugin_dir .. "/after") then
-							prepend_rtp(plugin_dir .. "/after")
+						local after_dir = plugin_dir .. "/after"
+						if uv.fs_stat(after_dir) and not in_rtp(after_dir) then
+							prepend_rtp(after_dir)
+							record_rtp_added(r, after_dir)
 						end
 						sourced_now = true
 					end
@@ -1306,7 +1483,7 @@ local function build_plan(compiled, opts)
 						-- During `before` (init.lua), use `:packadd!` so load_plugins() sources plugin/ and after/plugin/
 						-- natively. During `plugin_round` or post-load_plugins(), use full `:packadd` so plugin/ runs now.
 						local full_packadd = (not activate_only) and (phase ~= "before")
-						exec_packadd(entry.pkg, not full_packadd)
+						exec_packadd_tracked(r, entry.pkg, not full_packadd, plugin_dir)
 						rtp_index = nil
 						if not in_rtp(plugin_dir) then
 							packadd_failed = true
@@ -1316,7 +1493,7 @@ local function build_plan(compiled, opts)
 					end
 				end
 				if packadd_failed and plugin_dir then
-					prepend_plugin_rtp(plugin_dir)
+					prepend_plugin_rtp_tracked(r, plugin_dir)
 					rtp_index = nil
 					if phase == "before" then
 						r.sourced = true
@@ -1356,7 +1533,9 @@ local function build_plan(compiled, opts)
 		-- the whole plugin/ and after/plugin/ pass).
 		if defer_hooks then
 			local source_later = (phase ~= "before") and not sourced_now and force_source_later
-			local after_via_phase = phase == "before" or (phase == "plugin_round" and in_rtp(plugin_dir .. "/after"))
+			local native_runtime = local_dir_native_runtime_ok(plugin_dir)
+			local after_via_phase = (phase == "before" and native_runtime)
+				or (phase == "plugin_round" and native_runtime and in_rtp(plugin_dir .. "/after"))
 			r.pending = {
 				entry = entry,
 				dir = plugin_dir,
@@ -1366,6 +1545,7 @@ local function build_plan(compiled, opts)
 				after_later = sourced_now and not after_via_phase,
 				after_via_phase = after_via_phase,
 				plugin_sourced = sourced_now,
+				native_start = native_start,
 			}
 			table.insert(loader.pending_order, id)
 			ensure_finalizer()
@@ -1403,7 +1583,10 @@ local function build_plan(compiled, opts)
 		end
 
 		local root_entry = registry[id]
-		if not (root_entry and root_entry.after and root_entry.after[1]) then
+		if not (root_entry and enabled_ok[id] and cond_ok[id]) then
+			return false
+		end
+		if not (root_entry.after and root_entry.after[1]) then
 			return load_plugin(id, nil, immediate)
 		end
 
@@ -1429,25 +1612,27 @@ local function build_plan(compiled, opts)
 			if i <= #deps then
 				cursor[depth] = i + 1
 				local dep = deps[i]
-				local dep_r = loader.by_id[dep]
-				if dep_r and dep_r.processed and eager_depth > 0 then
-					-- Only queued for the startup hook so far; an eager dependent needs its config first.
-					finalize_pending_tree(dep)
-				end
-				if not (dep_r and dep_r.processed) then
-					local has_cycle = false
-					for j = 1, depth do
-						if stack[j] == dep then
-							require("yap.internal.diag").warn(("cycle in after deps (%s)"):format(dep))
-							has_cycle = true
-							break
-						end
+				if enabled_ok[dep] and cond_ok[dep] then
+					local dep_r = loader.by_id[dep]
+					if dep_r and dep_r.processed and eager_depth > 0 then
+						-- Only queued for the startup hook so far; an eager dependent needs its config first.
+						finalize_pending_tree(dep)
 					end
-					-- Skip only the cyclic dep (the cursor already advanced), so sibling deps still load.
-					if not has_cycle then
-						depth = depth + 1
-						stack[depth] = dep
-						cursor[depth] = 1
+					if not (dep_r and dep_r.processed) then
+						local has_cycle = false
+						for j = 1, depth do
+							if stack[j] == dep then
+								require("yap.internal.diag").warn(("cycle in after deps (%s)"):format(dep))
+								has_cycle = true
+								break
+							end
+						end
+						-- Skip only the cyclic dep (the cursor already advanced), so sibling deps still load.
+						if not has_cycle then
+							depth = depth + 1
+							stack[depth] = dep
+							cursor[depth] = 1
+						end
 					end
 				end
 			else
@@ -1529,12 +1714,17 @@ local function build_plan(compiled, opts)
 		local rel = modname:gsub("%.", "/")
 		local function provides(id)
 			local r = loader.by_id[id]
+			local dir
 			if r and r.processed then
-				return false
-			end
-			local dir = find_plugin_dir(registry[id])
-			if not dir then
-				return false
+				dir = hidden_pending_dir(id)
+				if not dir then
+					return false
+				end
+			else
+				dir = find_plugin_dir(registry[id])
+				if not dir then
+					return false
+				end
 			end
 			local lua = dir .. "/lua/" .. rel
 			return uv.fs_stat(lua .. ".lua")
@@ -1548,6 +1738,14 @@ local function build_plan(compiled, opts)
 					-- require holds an in-flight sentinel in package.loaded while this runs; clear it so a config
 					-- that requires the same module (or load_with_deps' own requires) sees the real file.
 					package.loaded[modname] = nil
+					local hidden_dir = hidden_pending_dir(id)
+					if hidden_dir then
+						-- Already sourced early (colorscheme/earlier require); restore its main rtp entry just for the
+						-- module lookup, keeping hooks in their existing lifecycle (finalizer for colorscheme loads).
+						return with_hidden_rtp(hidden_dir, function()
+							return original_require(modname)
+						end)
+					end
 					load_with_deps(id)
 					local mod = original_require(modname)
 					partial_hooks(id)
@@ -1650,7 +1848,6 @@ local function build_plan(compiled, opts)
 
 	return function()
 		deferred_local_rtp = nil
-		run_inits()
 
 		-- A rebuilt plan gets one fresh chance at plugins that previously failed or were missing, so sync+reload can
 		-- recover. Loaded/sourced records stay untouched.
@@ -1665,8 +1862,11 @@ local function build_plan(compiled, opts)
 				rec.pending = nil
 			end
 		end
-		-- Drop pending startup loads that this plan disabled or removed: their old config must not run at the finalizer.
+		-- Drop pending startup loads that this plan disabled or removed: their old config must not run at the finalizer,
+		-- their runtimepath additions and queued trigger replays are cleaned up, and their record is cleared so a
+		-- later reload can enable and load them again.
 		local kept_pending = {}
+		local dropped_pending = {}
 		for _, id in ipairs(loader.pending_order) do
 			local rec = loader.by_id[id]
 			if rec and rec.pending then
@@ -1675,11 +1875,30 @@ local function build_plan(compiled, opts)
 					rec.pending.entry = entry
 					kept_pending[#kept_pending + 1] = id
 				else
-					rec.pending = nil
+					dropped_pending[id] = true
+					cleanup_pending_record(id, rec)
 				end
 			end
 		end
 		loader.pending_order = kept_pending
+		if next(dropped_pending) then
+			local kept_replays = {}
+			for _, replay in ipairs(pending_replays) do
+				local ids = replay.ids or {}
+				local live = #ids == 0
+				for _, id in ipairs(ids) do
+					if not dropped_pending[id] then
+						live = true
+						break
+					end
+				end
+				if live then
+					kept_replays[#kept_replays + 1] = replay
+				end
+			end
+			pending_replays = kept_replays
+			loader.pending_replays = pending_replays
+		end
 
 		-- Keymaps and command stubs have no group to clear. The sweep bodies parse only on a rebuild, when a previous plan left stubs.
 		if #installed_keys > 0 then
@@ -1703,17 +1922,8 @@ local function build_plan(compiled, opts)
 			local r = loader.by_id[id]
 			if r and r.processed then
 				if r.native_start_pending then
-					local dir = find_plugin_dir(registry[id])
-					if dir then
-						if not in_rtp(dir) then
-							prepend_plugin_rtp(dir)
-						end
-						source_glob(dir, "/plugin", "/plugin/**/*.{lua,vim}")
-						source_glob(dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
-						restore_rtp[dir] = true
-						rtp_index = nil
-					end
-					r.native_start_pending = nil
+					-- A managed start/ package is already visible through packpath/nvim_list_runtime_paths; sourcing its
+					-- plugin/ here would make Neovim's native packloadall source it a second time.
 					return
 				end
 				if not waits_for_finalizer(r) then
@@ -1730,11 +1940,11 @@ local function build_plan(compiled, opts)
 					end
 					return
 				end
-				source_glob(pending.dir, "/plugin", "/plugin/**/*.{lua,vim}")
-				source_glob(pending.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
-				pending.plugin_sourced = true
-				restore_rtp[pending.dir] = true
-				prepend_plugin_rtp(pending.dir)
+				if pending.native_start then
+					return
+				end
+				source_pending_plugin_files(pending)
+				prepend_plugin_rtp_tracked(r, pending.dir)
 				rtp_index = nil
 				return
 			end
@@ -1877,47 +2087,53 @@ local function build_plan(compiled, opts)
 			end
 		end
 
-		-- From here through the eager loop, local dirs loaded during the pre-plugin phase are deferred so the flush after
-		-- the eager pass can order dependencies before dependents on 'runtimepath'.
-		deferred_local_rtp = {}
+		local ft_presourced
+		local load_current_ft
 		if next(ft_routes) then
-			-- A lazy plugin whose `ft` trigger depends on its own ftdetect would otherwise never load: its files are
-			-- not on 'runtimepath' before activation. Pre-source ftdetect only for enabled lazy ft-route plugins still
-			-- pending; eager start plugins are sourced natively, and already-loaded plugins already ran it.
-			local seen_ftdetect = {}
-			for _, ids in pairs(ft_routes) do
-				for _, id in ipairs(ids) do
-					if not seen_ftdetect[id] then
-						seen_ftdetect[id] = true
-						local entry = registry[id]
-						local r = loader.by_id[id]
-						if entry and not entry.eager and not (r and r.processed) then
-							local dir = find_plugin_dir(entry)
-							if dir then
-								source_ftdetect(dir)
-							end
-						end
-					end
-				end
-			end
-
 			local group = routes_group
 			-- One FileType autocmd for all triggers (per-ft autocmds cost ~15 us each at startup).
+			local function defer_ft_replay(fn, ids)
+				pending_ft_replay = true
+				defer_replay(fn, ids)
+			end
 			vim.api.nvim_create_autocmd("FileType", {
 				group = group,
 				pattern = "*",
 				callback = function(ev)
 					local ids = ft_ids_for(ev.match)
 					if ids then
-						require("yap.internal.dispatch").ft(ev, ids, load_with_deps, defer_replay)
+						require("yap.internal.dispatch").ft(ev, ids, load_with_deps, defer_ft_replay)
 					end
 				end,
 			})
 
+			-- A lazy plugin whose `ft` trigger depends on its own ftdetect would otherwise never load: its files are
+			-- not on 'runtimepath' before activation. Pre-source ftdetect only for enabled lazy ft-route plugins still
+			-- pending; eager start plugins are sourced natively, and already-loaded plugins already ran it. Deferred
+			-- until after init callbacks so init runs before any plugin files.
+			ft_presourced = function()
+				local seen_ftdetect = {}
+				for _, ids in pairs(ft_routes) do
+					for _, id in ipairs(ids) do
+						if not seen_ftdetect[id] then
+							seen_ftdetect[id] = true
+							local entry = registry[id]
+							local r = loader.by_id[id]
+							if entry and not entry.eager and not (r and r.processed) then
+								local dir = find_plugin_dir(entry)
+								if dir then
+									source_ftdetect(dir)
+								end
+							end
+						end
+					end
+				end
+			end
+
 			-- A command-line file can get its FileType before init.lua reaches setup(); the FileType autocmd then exists but
 			-- the one event it needed already passed. Catch up the current buffer after registering routes. During startup
 			-- this stays `:packadd!` only, so Neovim's plugin/ phase keeps its exactly-once sourcing.
-			local function load_current_ft()
+			load_current_ft = function()
 				local current_ids = ft_ids_for(vim.bo.filetype)
 				if current_ids then
 					local loaded_any = false
@@ -1931,18 +2147,25 @@ local function build_plan(compiled, opts)
 					end
 				end
 			end
-			load_current_ft()
 			if vim.v.vim_did_enter == 0 then
 				-- The buffer can still have no filetype while init.lua runs and receive it late in startup without a usable
 				-- FileType callback. Check again once startup completes.
 				vim.api.nvim_create_autocmd("VimEnter", {
 					group = group,
 					once = true,
-					callback = load_current_ft,
+					callback = function()
+						if load_current_ft then
+							load_current_ft()
+						end
+					end,
 				})
 			end
 		end
 
+		local function is_silent_id(id)
+			local entry = registry[id]
+			return entry ~= nil and entry.silent == true
+		end
 		if next(cmd_routes) then
 			local group = routes_group
 			-- One CmdUndefined autocmd for all triggers (per-cmd autocmds cost ~12 us each at startup). Misfires are rare, so
@@ -1978,7 +2201,7 @@ local function build_plan(compiled, opts)
 						end
 					end
 					if next(pending) then
-						require("yap.internal.dispatch").install_cmd_stubs(pending, startup_cmd_calls, load_with_deps)
+						require("yap.internal.dispatch").install_cmd_stubs(pending, startup_cmd_calls, load_with_deps, is_silent_id)
 					end
 				end,
 			})
@@ -2228,6 +2451,20 @@ local function build_plan(compiled, opts)
 			end
 		end
 
+		-- `init` runs after all triggers/handlers are registered (so events, commands, filetypes, keys and
+		-- colorscheme fired from init are seen) and before any plugin is loaded or sourced.
+		run_inits()
+
+		-- From here through the eager loop, local dirs loaded during the pre-plugin phase are deferred so the flush after
+		-- the eager pass can order dependencies before dependents on 'runtimepath'.
+		deferred_local_rtp = {}
+		if ft_presourced then
+			ft_presourced()
+		end
+		if load_current_ft then
+			load_current_ft()
+		end
+
 		-- Eager plugins load by `priority` (higher first, default 50), ties by id; spec order is not preserved.
 		-- Installed `start/` packages with no hooks or opt deps are owned entirely by Neovim's packloadall. The scan is
 		-- deferred until an eager entry asks for it: an all-lazy config never pays for it, and the answer cannot change
@@ -2336,8 +2573,25 @@ local function build_plan(compiled, opts)
 		end
 		if deferred_local_rtp then
 			if #deferred_local_rtp > 0 then
-				prepend_plugin_rtp_batch(deferred_local_rtp)
+				local dirs = {}
+				local had = {}
+				for _, item in ipairs(deferred_local_rtp) do
+					dirs[#dirs + 1] = item.dir
+					had[item.dir] = in_rtp(item.dir)
+					had[item.dir .. "/after"] = in_rtp(item.dir .. "/after")
+				end
+				prepend_plugin_rtp_batch(dirs)
 				rtp_index = nil
+				for _, item in ipairs(deferred_local_rtp) do
+					local r = loader.by_id[item.id]
+					if not had[item.dir] and in_rtp(item.dir) then
+						record_rtp_added(r, item.dir)
+					end
+					local after_dir = item.dir .. "/after"
+					if not had[after_dir] and in_rtp(after_dir) then
+						record_rtp_added(r, after_dir)
+					end
+				end
 			end
 			deferred_local_rtp = nil
 		end

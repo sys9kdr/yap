@@ -6287,6 +6287,474 @@ test("startup: auto-require discovers C modules under lua/", function()
 	)
 end)
 
+test("startup: init callback sees event, command, filetype, key and colorscheme triggers", function()
+	local event_dir = new_dir("init-cb-event")
+	write(
+		vim.fs.joinpath(event_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.init_cb_event_plugin = (vim.g.init_cb_event_plugin or 0) + 1",
+			"local g = vim.api.nvim_create_augroup('YapInitCbEventGroup', { clear = true })",
+			"vim.api.nvim_create_autocmd('User', { group = g, pattern = 'YapInitCbEvent', callback = function(ev)",
+			"  vim.g.init_cb_event_handler = (vim.g.init_cb_event_handler or 0) + 1",
+			"  vim.g.init_cb_event_data = ev.data",
+			"end })",
+		}, "\n")
+	)
+	local ft_dir = new_dir("init-cb-ft")
+	write(
+		vim.fs.joinpath(ft_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.init_cb_ft_plugin = (vim.g.init_cb_ft_plugin or 0) + 1",
+			"local g = vim.api.nvim_create_augroup('YapInitCbFtGroup', { clear = true })",
+			"vim.api.nvim_create_autocmd('FileType', { group = g, pattern = 'yapinitcbft', callback = function()",
+			"  vim.g.init_cb_ft_handler = (vim.g.init_cb_ft_handler or 0) + 1",
+			"end })",
+		}, "\n")
+	)
+	local key_dir = new_dir("init-cb-key")
+	write(
+		vim.fs.joinpath(key_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.init_cb_key_plugin = (vim.g.init_cb_key_plugin or 0) + 1",
+			"vim.api.nvim_create_user_command('YapInitCbKeyPluginCmd', function() end, { force = true })",
+		}, "\n")
+	)
+	local color_dir = new_dir("init-cb-color")
+	write(
+		vim.fs.joinpath(color_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.init_cb_color_plugin = (vim.g.init_cb_color_plugin or 0) + 1",
+			"vim.g.init_cb_color_order = (vim.g.init_cb_color_order or '') .. 'P'",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(color_dir, "colors/initcbcolor.lua"),
+		table.concat({
+			"vim.g.init_cb_color_file = (vim.g.init_cb_color_file or 0) + 1",
+			"vim.g.init_cb_color_order = (vim.g.init_cb_color_order or '') .. 'C'",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(color_dir, "after/plugin/plugin.lua"),
+		table.concat({
+			"vim.g.init_cb_color_after = (vim.g.init_cb_color_after or 0) + 1",
+			"vim.g.init_cb_color_order = (vim.g.init_cb_color_order or '') .. 'A'",
+		}, "\n")
+	)
+	write(vim.fs.joinpath(color_dir, "lua/initcbmod.lua"), "return { value = 'ok' }\n")
+	run_child(
+		"init-cb-triggers",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'init-cb-event', event = 'User YapInitCbEvent', config = function() vim.g.init_cb_event_config = (vim.g.init_cb_event_config or 0) + 1 end, init = function()"):format(
+				event_dir
+			),
+			"    vim.api.nvim_exec_autocmds('User', { pattern = 'YapInitCbEvent', data = { k = 5 } })",
+			"  end },",
+			("  { dir = %q, name = 'init-cb-ft', ft = 'yapinitcbft', config = function() vim.g.init_cb_ft_config = (vim.g.init_cb_ft_config or 0) + 1 end, init = function()"):format(
+				ft_dir
+			),
+			"    vim.bo.filetype = 'yapinitcbft'",
+			"  end },",
+			("  { dir = %q, name = 'init-cb-key', keys = { { '<F6>', rhs = function()"):format(key_dir),
+			"    vim.g.init_cb_key_rhs = (vim.g.init_cb_key_rhs or 0) + 1",
+			"    vim.g.init_cb_key_saw_plugin = vim.g.init_cb_key_plugin",
+			"    vim.g.init_cb_key_saw_cmd = vim.fn.exists(':YapInitCbKeyPluginCmd')",
+			"  end } }, config = function() vim.g.init_cb_key_config = (vim.g.init_cb_key_config or 0) + 1 end, init = function()",
+			"    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F6>', true, false, true), 'mx', false)",
+			"  end },",
+			("  { dir = %q, name = 'init-cb-color', lazy = false, config = function()"):format(color_dir),
+			"    vim.g.init_cb_color_config = (vim.g.init_cb_color_config or 0) + 1",
+			"    vim.g.init_cb_color_order = (vim.g.init_cb_color_order or '') .. 'c'",
+			"  end, init = function()",
+			"    vim.cmd('colorscheme initcbcolor')",
+			"    vim.g.init_cb_color_module = require('initcbmod').value",
+			"  end },",
+			"})",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.init_cb_event_plugin == 1, 'event plugin ' .. tostring(vim.g.init_cb_event_plugin))",
+			"assert(vim.g.init_cb_event_handler == 1, 'event handler ' .. tostring(vim.g.init_cb_event_handler))",
+			"assert(vim.g.init_cb_event_data and vim.g.init_cb_event_data.k == 5, 'event data lost')",
+			"assert(vim.g.init_cb_event_config == 1, 'event config ' .. tostring(vim.g.init_cb_event_config))",
+			"assert(vim.g.init_cb_ft_plugin == 1, 'ft plugin ' .. tostring(vim.g.init_cb_ft_plugin))",
+			"assert(vim.g.init_cb_ft_handler == 1, 'ft handler replayed twice: ' .. tostring(vim.g.init_cb_ft_handler))",
+			"assert(vim.g.init_cb_ft_config == 1, 'ft config ' .. tostring(vim.g.init_cb_ft_config))",
+			"assert(vim.g.init_cb_key_plugin == 1, 'key plugin ' .. tostring(vim.g.init_cb_key_plugin))",
+			"assert(vim.g.init_cb_key_rhs == 1, 'key rhs ' .. tostring(vim.g.init_cb_key_rhs))",
+			"assert(vim.g.init_cb_key_saw_plugin == 1, 'key rhs before plugin files')",
+			"assert(vim.g.init_cb_key_saw_cmd == 2, 'key rhs before plugin command')",
+			"assert(vim.g.init_cb_key_config == 1, 'key config ' .. tostring(vim.g.init_cb_key_config))",
+			"assert(vim.g.init_cb_color_plugin == 1, 'color plugin ' .. tostring(vim.g.init_cb_color_plugin))",
+			"assert(vim.g.init_cb_color_file == 1, 'color file ' .. tostring(vim.g.init_cb_color_file))",
+			"assert(vim.g.init_cb_color_after == 1, 'color after ' .. tostring(vim.g.init_cb_color_after))",
+			"assert(vim.g.init_cb_color_config == 1, 'color config ' .. tostring(vim.g.init_cb_color_config))",
+			"assert(vim.g.init_cb_color_module == 'ok', 'color module require ' .. tostring(vim.g.init_cb_color_module))",
+			"assert(vim.g.init_cb_color_order == 'PCAc', 'color order ' .. tostring(vim.g.init_cb_color_order))",
+		}, "\n")
+	)
+end)
+
+test("startup: init-time colorscheme prefers an active start package and sources it once", function()
+	local repo = new_dir("start-color-src")
+	sh({ "git", "init", "-q", "-b", "main" }, repo)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, repo)
+	sh({ "git", "config", "user.name", "yap tests" }, repo)
+	write(vim.fs.joinpath(repo, "plugin/plugin.lua"), "vim.g.start_color_plugin = (vim.g.start_color_plugin or 0) + 1\n")
+	write(
+		vim.fs.joinpath(repo, "colors/sharedstartcolor.lua"),
+		"vim.g.start_color_file = (vim.g.start_color_file or 0) + 1\n"
+	)
+	write(
+		vim.fs.joinpath(repo, "after/plugin/plugin.lua"),
+		"vim.g.start_color_after = (vim.g.start_color_after or 0) + 1\n"
+	)
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "initial" }, repo)
+	local pack_dir = vim.fs.joinpath(new_dir("pack-start-color-active"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({ { url = "file://" .. repo, name = "start-color", lazy = false } }, opts)
+	local report = yap.sync()
+	assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+
+	local lazy = new_dir("aa-lazy-color-dup")
+	write(vim.fs.joinpath(lazy, "plugin/plugin.lua"), "vim.g.lazy_dup_loaded = true\n")
+	write(vim.fs.joinpath(lazy, "colors/sharedstartcolor.lua"), "vim.g.lazy_dup_color = true\n")
+	run_child(
+		"start-color-active",
+		table.concat({
+			("yap.setup({ { url = 'file://%s', name = 'start-color', lazy = false }, { dir = %q, name = 'aa-lazy-color-dup', lazy = true } }, { pack_dir = %q })"):format(
+				repo,
+				lazy,
+				pack_dir
+			),
+			"local ok, err = pcall(vim.cmd, 'colorscheme sharedstartcolor')",
+			"assert(ok, tostring(err))",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.start_color_plugin == 1, 'start plugin count ' .. tostring(vim.g.start_color_plugin))",
+			"assert(vim.g.start_color_file == 1, 'start color count ' .. tostring(vim.g.start_color_file))",
+			"assert(vim.g.start_color_after == 1, 'start after count ' .. tostring(vim.g.start_color_after))",
+			"assert(vim.g.lazy_dup_loaded == nil, 'lazy duplicate plugin loaded')",
+			"assert(vim.g.lazy_dup_color == nil, 'lazy duplicate color won')",
+		}, "\n")
+	)
+end)
+
+test("startup: startup require during init sources plugin/ and runs dependency config first", function()
+	local dep = new_dir("init-require-dep")
+	write(
+		vim.fs.joinpath(dep, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.init_req_seq = (vim.g.init_req_seq or '') .. 'dp'",
+			"vim.g.init_req_dep_plugin = (vim.g.init_req_dep_plugin or 0) + 1",
+		}, "\n")
+	)
+	local root = new_dir("init-require-root")
+	write(
+		vim.fs.joinpath(root, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.init_req_seq = (vim.g.init_req_seq or '') .. 'rp'",
+			"vim.g.init_req_root_plugin = (vim.g.init_req_root_plugin or 0) + 1",
+		}, "\n")
+	)
+	write(vim.fs.joinpath(root, "lua/initreqmod.lua"), "return { value = 'root' }\n")
+	write(vim.fs.joinpath(root, "lua/initreqother.lua"), "return { value = 'other' }\n")
+	run_child(
+		"init-require-order",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'init-req-dep', lazy = true, config = function()"):format(dep),
+			"    vim.g.init_req_seq = (vim.g.init_req_seq or '') .. 'dc'",
+			"    vim.g.init_req_dep_config = (vim.g.init_req_dep_config or 0) + 1",
+			"  end },",
+			("  { dir = %q, name = 'init-req-root', lazy = true, module = 'initreqmod', dependencies = { 'init-req-dep' }, config = function()"):format(
+				root
+			),
+			"    vim.g.init_req_seq = (vim.g.init_req_seq or '') .. 'rc'",
+			"    vim.g.init_req_root_config = (vim.g.init_req_root_config or 0) + 1",
+			"  end, init = function()",
+			"    vim.g.init_req_mod = require('initreqmod').value",
+			"    vim.g.init_req_other = require('initreqother').value",
+			"  end },",
+			"})",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.init_req_mod == 'root', 'module value ' .. tostring(vim.g.init_req_mod))",
+			"assert(vim.g.init_req_other == 'other', 'hidden module value ' .. tostring(vim.g.init_req_other))",
+			"assert(vim.g.init_req_dep_plugin == 1, 'dep plugin ' .. tostring(vim.g.init_req_dep_plugin))",
+			"assert(vim.g.init_req_root_plugin == 1, 'root plugin ' .. tostring(vim.g.init_req_root_plugin))",
+			"assert(vim.g.init_req_dep_config == 1, 'dep config ' .. tostring(vim.g.init_req_dep_config))",
+			"assert(vim.g.init_req_root_config == 1, 'root config ' .. tostring(vim.g.init_req_root_config))",
+			"assert(vim.g.init_req_seq == 'dpdcrprc', 'order ' .. tostring(vim.g.init_req_seq))",
+		}, "\n")
+	)
+end)
+
+test("startup: startup command proxy works with exists guards and :command without bang", function()
+	local dir = new_dir("cmd-proxy-guards")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.cb_proxy_plugin = (vim.g.cb_proxy_plugin or 0) + 1",
+			"if vim.fn.exists(':YapCbProxyGuard') == 0 then",
+			"  vim.api.nvim_create_user_command('YapCbProxyGuard', function(c)",
+			"    local calls = vim.g.cb_proxy_calls or {}",
+			"    table.insert(calls, c.args)",
+			"    vim.g.cb_proxy_calls = calls",
+			"  end, { nargs = '*' })",
+			"end",
+			"if vim.fn.exists(':YapCbProxyPlain') == 0 then",
+			"  vim.cmd([[command YapCbProxyPlain let g:cb_proxy_plain = get(g:, 'cb_proxy_plain', 0) + 1]])",
+			"end",
+		}, "\n")
+	)
+	run_child(
+		"cmd-proxy-guards",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'cb-proxy', cmd = { 'YapCbProxyGuard', 'YapCbProxyPlain' }, init = function()"):format(
+				dir
+			),
+			"  vim.cmd('YapCbProxyGuard one')",
+			"end } })",
+			"vim.cmd('YapCbProxyGuard two')",
+			"vim.cmd('YapCbProxyPlain')",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.cb_proxy_plugin == 1, 'plugin count ' .. tostring(vim.g.cb_proxy_plugin))",
+			"local calls = vim.g.cb_proxy_calls or {}",
+			"assert(#calls == 2 and calls[1] == 'one' and calls[2] == 'two', 'calls ' .. vim.inspect(calls))",
+			"assert(vim.g.cb_proxy_plain == 1, 'plain command count ' .. tostring(vim.g.cb_proxy_plain))",
+		}, "\n")
+	)
+end)
+
+test("startup: shared command stub is removed before any route plugin sources files", function()
+	local a = new_dir("shared-stub-a")
+	write(
+		vim.fs.joinpath(a, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.shared_stub_existed_at_source = vim.fn.exists(':YapSharedStubCmd')",
+			"if vim.fn.exists(':YapSharedStubCmd') == 0 then",
+			"  vim.api.nvim_create_user_command('YapSharedStubCmd', function() vim.g.shared_stub_source = 'A' end, {})",
+			"end",
+		}, "\n")
+	)
+	local b = new_dir("shared-stub-b")
+	write(vim.fs.joinpath(b, "plugin/plugin.lua"), "vim.g.shared_stub_b_loaded = true\n")
+	run_child(
+		"shared-stub",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'shared-stub-a', cmd = 'YapSharedStubCmd', event = 'User YapSharedStubLoad' },"):format(a),
+			("  { dir = %q, name = 'shared-stub-b', cmd = 'YapSharedStubCmd' },"):format(b),
+			"})",
+			"vim.api.nvim_exec_autocmds('CmdlineEnter', {})",
+			"assert(vim.fn.exists(':YapSharedStubCmd') == 2, 'shared stub not installed')",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapSharedStubLoad' })",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.shared_stub_existed_at_source == 0, 'stub existed at plugin source')",
+			"vim.cmd('YapSharedStubCmd')",
+			"assert(vim.g.shared_stub_source == 'A', 'plugin command not defined')",
+			"assert(vim.g.shared_stub_b_loaded == nil, 'other route plugin loaded unexpectedly')",
+		}, "\n")
+	)
+end)
+
+test("startup: reload cleans disabled/removed pending loads and allows re-enable", function()
+	local a = new_dir("pending-reload-a")
+	local b = new_dir("pending-reload-b")
+	local function write_plugin(dir, tag)
+		write(
+			vim.fs.joinpath(dir, "plugin/plugin.lua"),
+			table.concat({
+				("vim.g.pr_%s_plugin = (vim.g.pr_%s_plugin or 0) + 1"):format(tag, tag),
+				("local g = vim.api.nvim_create_augroup('YapPr%sGroup', { clear = true })"):format(tag),
+				("vim.api.nvim_create_autocmd('User', { group = g, pattern = 'YapPr%s', callback = function()"):format(
+					tag:upper()
+				),
+				("  vim.g.pr_%s_handler = (vim.g.pr_%s_handler or 0) + 1"):format(tag, tag),
+				"end })",
+			}, "\n")
+		)
+	end
+	write_plugin(a, "a")
+	write_plugin(b, "b")
+	run_child(
+		"pending-reload",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'pr-a', event = 'User YapPrA', config = function() vim.g.pr_a_old = (vim.g.pr_a_old or 0) + 1 end },"):format(
+				a
+			),
+			("  { dir = %q, name = 'pr-b', event = 'User YapPrB', config = function() vim.g.pr_b_old = (vim.g.pr_b_old or 0) + 1 end },"):format(
+				b
+			),
+			"})",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapPrA' })",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapPrB' })",
+			("yap.reload({ { dir = %q, name = 'pr-a', cond = false } })"):format(a),
+			("vim.g.pr_a_rtp_after_disable = vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q)"):format(a),
+			("vim.g.pr_b_rtp_after_remove = vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q)"):format(b),
+			"yap.reload({",
+			("  { dir = %q, name = 'pr-a', event = 'User YapPrA', config = function() vim.g.pr_a_new = (vim.g.pr_a_new or 0) + 1 end },"):format(
+				a
+			),
+			("  { dir = %q, name = 'pr-b', event = 'User YapPrB', config = function() vim.g.pr_b_new = (vim.g.pr_b_new or 0) + 1 end },"):format(
+				b
+			),
+			"})",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapPrA' })",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapPrB' })",
+			("vim.g.pr_a_rtp_after_reenable = vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q)"):format(a),
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.pr_a_rtp_after_disable == false, 'disabled pending plugin rtp remained')",
+			"assert(vim.g.pr_b_rtp_after_remove == false, 'removed pending plugin rtp remained')",
+			"assert(vim.g.pr_a_rtp_after_reenable == true, 're-enabled plugin rtp missing')",
+			"assert(vim.g.pr_a_old == nil and vim.g.pr_b_old == nil, 'old pending config ran')",
+			"assert(vim.g.pr_a_new == 1, 'a config count ' .. tostring(vim.g.pr_a_new))",
+			"assert(vim.g.pr_b_new == 1, 'b config count ' .. tostring(vim.g.pr_b_new))",
+			"assert(vim.g.pr_a_plugin == 1, 'a plugin count ' .. tostring(vim.g.pr_a_plugin))",
+			"assert(vim.g.pr_b_plugin == 1, 'b plugin count ' .. tostring(vim.g.pr_b_plugin))",
+			"assert(vim.g.pr_a_handler == 1, 'a handler count ' .. tostring(vim.g.pr_a_handler))",
+			"assert(vim.g.pr_b_handler == 1, 'b handler count ' .. tostring(vim.g.pr_b_handler))",
+		}, "\n")
+	)
+end)
+
+test("startup: reload removes normalized static key rhs maps", function()
+	local dir = new_dir("key-reload-normalize")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.key_reload_norm_plugin = true\n")
+	run_child(
+		"key-reload-normalize",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'key-norm', event = 'User YapKeyNorm', keys = {"):format(dir),
+			"  { '<F5>', rhs = '<Nop>' },",
+			"  { '<F6>', rhs = '<C-h>' },",
+			"} } })",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapKeyNorm' })",
+			"assert(vim.fn.maparg('<F5>', 'n') ~= '', 'nop map missing before reload')",
+			"assert(vim.fn.maparg('<F6>', 'n') ~= '', 'ctrl-h map missing before reload')",
+			("yap.reload({ { dir = %q, name = 'key-norm' } })"):format(dir),
+		}, "\n"),
+		table.concat({
+			"assert(vim.fn.maparg('<F5>', 'n') == '', 'normalized <Nop> map survived reload')",
+			"assert(vim.fn.maparg('<F6>', 'n') == '', 'normalized <C-h> map survived reload')",
+		}, "\n")
+	)
+end)
+
+test("startup: disabled intermediate dependency does not load lazy descendants", function()
+	local parent = new_dir("dep-skip-parent")
+	local mid = new_dir("dep-skip-mid")
+	local desc = new_dir("dep-skip-desc")
+	write(vim.fs.joinpath(parent, "plugin/plugin.lua"), "vim.g.dep_skip_parent_plugin = true\n")
+	write(vim.fs.joinpath(mid, "plugin/plugin.lua"), "vim.g.dep_skip_mid_plugin = true\n")
+	write(vim.fs.joinpath(desc, "plugin/plugin.lua"), "vim.g.dep_skip_desc_plugin = true\n")
+	run_child(
+		"dep-skip-disabled-mid",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'dep-skip-parent', dependencies = { 'dep-skip-mid' }, config = function() vim.g.dep_skip_parent_config = true end },"):format(
+				parent
+			),
+			("  { dir = %q, name = 'dep-skip-mid', cond = function() return false end, dependencies = { 'dep-skip-desc' } },"):format(
+				mid
+			),
+			("  { dir = %q, name = 'dep-skip-desc', event = 'User YapDepSkipDesc', config = function() vim.g.dep_skip_desc_config = true end },"):format(
+				desc
+			),
+			"})",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.dep_skip_parent_plugin == true, 'parent plugin missing')",
+			"assert(vim.g.dep_skip_parent_config == true, 'parent config missing')",
+			"assert(vim.g.dep_skip_mid_plugin == nil, 'disabled intermediate plugin loaded')",
+			"assert(vim.g.dep_skip_desc_plugin == nil, 'lazy descendant plugin loaded')",
+			"assert(vim.g.dep_skip_desc_config == nil, 'lazy descendant config ran')",
+		}, "\n")
+	)
+end)
+
+test("startup: silent suppresses command dispatch warnings", function()
+	local quiet = new_dir("silent-cmd-dispatch")
+	local loud = new_dir("loud-cmd-dispatch")
+	write(vim.fs.joinpath(quiet, "plugin/plugin.lua"), "vim.g.silent_cmd_plugin = true\n")
+	write(vim.fs.joinpath(loud, "plugin/plugin.lua"), "vim.g.loud_cmd_plugin = true\n")
+	run_child(
+		"silent-cmd-dispatch",
+		table.concat({
+			"vim.g.cmd_dispatch_notes = ''",
+			"vim.notify = function(msg) vim.g.cmd_dispatch_notes = vim.g.cmd_dispatch_notes .. tostring(msg) .. '\\n' end",
+			"yap.setup({",
+			("  { dir = %q, name = 'silent-cmd', cmd = 'YapSilentMissing', silent = true },"):format(quiet),
+			("  { dir = %q, name = 'loud-cmd', cmd = 'YapLoudMissing' },"):format(loud),
+			"})",
+		}, "\n"),
+		table.concat({
+			"vim.api.nvim_exec_autocmds('CmdlineEnter', {})",
+			"vim.cmd('YapSilentMissing')",
+			"vim.cmd('YapLoudMissing')",
+			"assert(vim.g.silent_cmd_plugin == true and vim.g.loud_cmd_plugin == true, 'plugins not loaded')",
+			"local notes = vim.g.cmd_dispatch_notes or ''",
+			"assert(not notes:find('YapSilentMissing', 1, true), 'silent command warned: ' .. notes)",
+			"assert(notes:find('YapLoudMissing', 1, true), 'loud command warning missing: ' .. notes)",
+		}, "\n")
+	)
+end)
+
+test("startup: duplicate key bindings within one plugin are last-win", function()
+	local dir = new_dir("key-dup-last-win")
+	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.key_dup_plugin = (vim.g.key_dup_plugin or 0) + 1\n")
+	run_child(
+		"key-dup-last-win",
+		table.concat({
+			"vim.g.key_dup_notes = ''",
+			"vim.notify = function(msg) vim.g.key_dup_notes = vim.g.key_dup_notes .. tostring(msg) .. '\\n' end",
+			("yap.setup({ { dir = %q, name = 'key-dup', keys = {"):format(dir),
+			"  { '<F5>', rhs = function() vim.g.key_dup_first = (vim.g.key_dup_first or 0) + 1 end, desc = 'first' },",
+			"  { '<F5>', rhs = function() vim.g.key_dup_second = (vim.g.key_dup_second or 0) + 1 end, desc = 'second' },",
+			"} } })",
+		}, "\n"),
+		table.concat({
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F5>', true, false, true), 'mx', false)",
+			"assert(vim.g.key_dup_plugin == 1, 'plugin count ' .. tostring(vim.g.key_dup_plugin))",
+			"assert(vim.g.key_dup_first == nil, 'first duplicate rhs ran')",
+			"assert(vim.g.key_dup_second == 1, 'last duplicate rhs count ' .. tostring(vim.g.key_dup_second))",
+			"assert(not (vim.g.key_dup_notes or ''):find('shared by multiple plugins', 1, true), 'unexpected warning')",
+		}, "\n")
+	)
+end)
+
+test("startup: eager local plugin with special path sources explicitly during init", function()
+	local dir = new_dir("eager-special-$HOME#h%p,comma[1]{a}")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		"vim.g.eager_special_plugin = (vim.g.eager_special_plugin or 0) + 1\n"
+	)
+	write(
+		vim.fs.joinpath(dir, "after/plugin/plugin.lua"),
+		"vim.g.eager_special_after = (vim.g.eager_special_after or 0) + 1\n"
+	)
+	run_child(
+		"eager-special-path",
+		("yap.setup({ { dir = %q, name = 'eager-special', init = function() vim.g.eager_special_init = true end, config = function() vim.g.eager_special_config = (vim.g.eager_special_config or 0) + 1 end } })"):format(
+			dir
+		),
+		table.concat({
+			"assert(vim.g.eager_special_init == true, 'init did not run')",
+			"assert(vim.g.eager_special_plugin == 1, 'plugin count ' .. tostring(vim.g.eager_special_plugin))",
+			"assert(vim.g.eager_special_after == 1, 'after count ' .. tostring(vim.g.eager_special_after))",
+			"assert(vim.g.eager_special_config == 1, 'config count ' .. tostring(vim.g.eager_special_config))",
+			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal dir missing from runtimepath')"):format(
+				dir
+			),
+		}, "\n")
+	)
+end)
+
 test("mainmod: get_main drains scandir handle on early match and detects C modules", function()
 	local mainmod = require("yap.internal.mainmod")
 	local dir = new_dir("mainmod-drain")

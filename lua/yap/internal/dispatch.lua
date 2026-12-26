@@ -118,20 +118,25 @@ end
 ---@param ev table
 ---@param bucket_routes { event: string, ids: string[] }[]
 ---@param load fun(id: string): boolean, boolean
----@param defer? fun(fn: fun())
+---@param defer? fun(fn: fun(), ids: string[])
 function M.event(ev, bucket_routes, load, defer)
 	local state = snapshot_chain(ev.event, ev)
 	local loaded_any = false
 	local deferred_any = false
+	local replay_ids = {}
 	for _, route in ipairs(bucket_routes) do
 		if route.event == ev.event then
 			for _, id in ipairs(route.ids) do
 				local loaded, deferred = load(id)
 				if loaded then
 					loaded_any = true
+					replay_ids[#replay_ids + 1] = id
 				end
 				if deferred then
 					deferred_any = true
+					if not loaded then
+						replay_ids[#replay_ids + 1] = id
+					end
 				end
 			end
 		end
@@ -145,7 +150,7 @@ function M.event(ev, bucket_routes, load, defer)
 	end
 	if deferred_any then
 		if defer then
-			defer(replay)
+			defer(replay, replay_ids)
 		else
 			replay()
 		end
@@ -157,18 +162,23 @@ end
 ---@param ev table
 ---@param ids string[]
 ---@param load fun(id: string): boolean, boolean
----@param defer? fun(fn: fun())
+---@param defer? fun(fn: fun(), ids: string[])
 function M.ft(ev, ids, load, defer)
 	local state = snapshot_chain("FileType", ev)
 	local loaded_any = false
 	local deferred_any = false
+	local replay_ids = {}
 	for _, id in ipairs(ids) do
 		local loaded, deferred = load(id)
 		if loaded then
 			loaded_any = true
+			replay_ids[#replay_ids + 1] = id
 		end
 		if deferred then
 			deferred_any = true
+			if not loaded then
+				replay_ids[#replay_ids + 1] = id
+			end
 		end
 	end
 	-- Re-fire only if something loaded: its handlers missed the natural pass. Otherwise every matching handler
@@ -178,7 +188,7 @@ function M.ft(ev, ids, load, defer)
 	end
 	if deferred_any then
 		if defer then
-			defer(replay)
+			defer(replay, replay_ids)
 		else
 			replay()
 		end
@@ -226,7 +236,19 @@ end
 ---@param cmds table<string, string[]>
 ---@param startup_cmd_calls table<string, string[]>
 ---@param load fun(id: string): boolean
-function M.install_cmd_stubs(cmds, startup_cmd_calls, load)
+---@param is_silent? fun(id: string): boolean
+function M.install_cmd_stubs(cmds, startup_cmd_calls, load, is_silent)
+	local function all_silent(ids)
+		if not is_silent then
+			return false
+		end
+		for _, id in ipairs(ids) do
+			if not is_silent(id) then
+				return false
+			end
+		end
+		return true
+	end
 	local existing_cmds = vim.api.nvim_get_commands({ builtin = false })
 	for cmd, ids in pairs(cmds) do
 		if not existing_cmds[cmd] then
@@ -246,7 +268,9 @@ function M.install_cmd_stubs(cmds, startup_cmd_calls, load)
 						vim.cmd(line)
 						return
 					end
-					require("yap.internal.diag").warn(("command '%s' is not defined by the plugin(s) it loads"):format(cmd))
+					if not all_silent(ids) then
+						require("yap.internal.diag").warn(("command '%s' is not defined by the plugin(s) it loads"):format(cmd))
+					end
 					return
 				end
 				vim.cmd(line)
@@ -263,7 +287,7 @@ function M.install_cmd_stubs(cmds, startup_cmd_calls, load)
 					return vim.fn.getcompletion(line, "cmdline")
 				end,
 			})
-			if not ok then
+			if not ok and not all_silent(ids) then
 				require("yap.internal.diag").warn(("command '%s' was not registered: %s"):format(cmd, tostring(err)))
 			end
 		end
@@ -296,7 +320,7 @@ end
 ---@param ids string[]
 ---@param rhs string|fun()|nil
 ---@param buf? integer
----@param defer? fun(fn: fun())
+---@param defer? fun(fn: fun(), ids: string[])
 function M.keys(load, mode, lhs, ids, rhs, buf, defer)
 	if rhs == nil then
 		-- Delete the trigger before loading: after the load it would also delete the plugin's fresh map
@@ -305,8 +329,12 @@ function M.keys(load, mode, lhs, ids, rhs, buf, defer)
 		del_map(mode, lhs, buf)
 	end
 	local deferred_any = false
+	local replay_ids = {}
 	for _, id in ipairs(ids) do
-		local _, deferred = load(id)
+		local loaded, deferred = load(id)
+		if loaded or deferred then
+			replay_ids[#replay_ids + 1] = id
+		end
 		if deferred then
 			deferred_any = true
 		end
@@ -327,7 +355,7 @@ function M.keys(load, mode, lhs, ids, rhs, buf, defer)
 	if deferred_any and defer then
 		defer(function()
 			vim.api.nvim_feedkeys(feed, "ix", false)
-		end)
+		end, replay_ids)
 	else
 		vim.api.nvim_feedkeys(feed, "i", false)
 	end
@@ -336,6 +364,20 @@ end
 -- Keymaps have no group to clear. A map only goes when it is still the exact map yap installed: a plugin map that
 -- took over the lhs, or a user map sharing it, must survive a rebuild. Callback identity distinguishes Lua maps;
 -- for string maps compare rhs and desc (desc=nil must not match every nil-desc map on the lhs).
+--- Neovim normalizes some rhs spellings when storing a mapping (`<Nop>` becomes "", `<C-h>` becomes `<C-H>`).
+--- Compare the effective key bytes so ownership detection still finds yap's own static maps after a reload.
+---@param rhs any
+---@return any
+local function normalize_rhs(rhs)
+	if type(rhs) ~= "string" then
+		return rhs
+	end
+	if rhs == "" or rhs:lower() == "<nop>" then
+		return ""
+	end
+	return vim.api.nvim_replace_termcodes(rhs, true, true, true)
+end
+
 ---@param k table
 ---@param km table
 ---@param want string
@@ -348,7 +390,7 @@ local function owns_map(k, km, want)
 		return km.callback == k.callback
 	end
 	if k.rhs ~= nil then
-		return km.callback == nil and km.rhs == k.rhs and km.desc == k.desc
+		return km.callback == nil and normalize_rhs(km.rhs) == normalize_rhs(k.rhs) and km.desc == k.desc
 	end
 	return km.desc == k.desc
 end

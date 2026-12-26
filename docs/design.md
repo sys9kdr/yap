@@ -282,9 +282,10 @@ plugin loading. Disabled lazy plugins live under `opt/` and are never activated.
 ### Startup `config` timing
 
 The normal startup contract is load-relative, not phase-based: `init` runs synchronously inside
-`setup()`, before the plugin phase; `config` runs only after the plugin's own `plugin/` and
-`after/plugin/` files have been sourced, and before the first startup buffer is entered. Eager
-`config` callbacks
+`setup()`, after trigger routes are registered and before any plugin is loaded or sourced, so
+events, commands, filetypes, keys and colorscheme selections made from `init` are routed normally;
+`config` runs only after the plugin's own `plugin/` and `after/plugin/` files have been sourced,
+and before the first startup buffer is entered. Eager `config` callbacks
 run from yap's `after/plugin/yap.lua`, which Neovim sources in the after/plugin round: every
 startup `plugin/` and `after/plugin/` script is loaded by then, and a handler `config` registers
 (`BufEnter`, `WinEnter`, ...) still sees `nvim <file|dir>`'s startup buffer. Guards for runtime
@@ -298,6 +299,16 @@ pre-load for eager specs and post-load for lazy ones, and break configs that use
 globals defined by `plugin/`. lazy.nvim's per-plugin `plugin/` -> `config` -> `after/plugin/`
 order requires taking over startup sourcing; yap keeps native loading and accepts the later
 placement. Config that must precede `plugin/` files belongs in `init`.
+
+A module `require()` during `init` that activates a plugin is the exception to the deferred
+`config` placement: to make the require return a configured plugin, yap sources that plugin's
+`plugin/` and `ftdetect/` early (local and `opt/` packages; the main 'runtimepath' entry is
+hidden until the startup hook so Neovim's plugin phase does not source it again) and runs
+dependency `config` hooks before the dependent's `config`. The plugin's `after/plugin/` files are
+still left to Neovim's after/plugin pass, so on this early require path `config` can run before
+`after/plugin/`. A dependency tree containing a managed `start/` package cannot be early-sourced
+without double native sourcing, so its hooks stay deferred to the startup finalizer; this keeps
+native sourcing exactly-once and dependency-first `config` order.
 
 `setup()` appends `<yap>/after` to 'runtimepath' during startup. `after` directories are scanned
 last by the plugin phase, and `:packadd` inserts a package's directories before the first existing
@@ -313,7 +324,9 @@ native start packages; the finalizer still runs their `config` once.
 `reload()` refreshes trigger routes with the shared load state. Loaded plugins stay loaded; plugins
 whose previous load failed or was missing get one fresh attempt (so `sync()` followed by `reload()`
 can recover them), and pending startup loads whose spec became disabled or was removed are dropped
-without running their old `config`. `init` runs at most once per plugin id per process and `User
+without running their old `config`: their 'runtimepath' additions and queued trigger replays are
+cleaned up and their load record is cleared, so a later reload that re-enables the spec can load
+and configure it again. `init` runs at most once per plugin id per process and `User
 VeryLazy` is emitted at most once per process, including across reloads.
 
 An event or key trigger that fires during `init.lua` activates the plugin with the startup-safe
@@ -322,12 +335,17 @@ yap's startup hook, after Neovim has sourced the plugin's `plugin/` and `after/p
 keeps plugin scripts exactly-once while ensuring the replayed operation sees the plugin's commands
 and handlers. For a `colorscheme` selection during `init.lua`, the plugin's `plugin/` and `ftdetect/`
 files are sourced before `colors/<name>`, and the main 'runtimepath' entry is temporarily hidden
-until the colorscheme command completes so Neovim's plugin phase does not source them a second time;
-the entry is restored before `config` runs. `config` still waits for the startup hook, so it remains
-load-relative. Managed `start/` packages are the exception: Neovim's native `packloadall` cannot be
-told to skip an already-sourced directory, so selecting a managed start package's colorscheme
-during `init.lua` sources its `plugin/` files both early and again during the native scan. Use a
-lazy (`opt/`) or local `dir` spec when init-time colorscheme ordering must also be exactly-once.
+until after the colorscheme command so Neovim's plugin phase does not source them a second time;
+the entry is restored before `config` runs (later module requires from that pending plugin restore
+the entry just for the lookup, then hide it again). `config` still waits for the startup hook, so
+it remains load-relative. Active `pack/*/start/` colorschemes are detected through
+`nvim_list_runtime_paths()` (which includes start packages before `packloadall`) and win over lazy
+duplicates without early-sourcing their `plugin/` files, so they are sourced natively once. A
+`FileType` trigger fired during `init.lua` gets one replay (the deferred dispatch replay), not a
+second finalizer refire. Startup commands captured before the plugin phase use a temporary proxy
+that deletes itself once the invocation is recorded, so plugin `exists(':Cmd') == 0` guards and
+`:command` without `!` see the name as undefined and define it; the captured call replays at
+VimEnter.
 
 ---
 
@@ -366,9 +384,13 @@ exactly-once execution of arbitrary detection scripts is not guaranteed.
 Local `dir` paths are treated literally when yap sources `plugin/`, `ftdetect/` and
 `after/plugin/` files and when it updates 'runtimepath': `$`, `#`, `%`, commas and glob
 metacharacters are escaped. Neovim's own runtime-file lookup still expands `$VAR` in
-'runtimepath' entries, so runtime files Neovim resolves itself (such as `:colorscheme` or
-`nvim_get_runtime_file`) are not available from a directory whose path contains `$`; yap's
-explicit sourcing of those three directories is unaffected.
+'runtimepath' entries and can fail to resolve entries containing `$` or glob bracket/brace
+characters, so runtime files Neovim resolves itself (such as `:colorscheme`, module `require()`,
+and `nvim_get_runtime_file`) are not reliably available from such a directory; yap's explicit
+sourcing of those three directories is unaffected. This also applies to eager/init-time local
+plugins whose `init`/`config` or lazy module auto-load relies on Neovim's native lookup: use a
+path without `$` or glob bracket/brace characters when native `require()`/`:colorscheme`
+resolution from the plugin directory is required.
 
 Requiring a module provided by an unloaded lazy plugin auto-loads the plugin for `.lua`,
 `init.lua`, `.so` and `.dll` modules under `lua/`. A plugin with `module = false` opts out;
