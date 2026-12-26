@@ -1245,6 +1245,38 @@ test("startup: lazy ft trigger sources the installed plugin's own ftdetect", fun
 	)
 end)
 
+test("startup: key trigger replays the key through the active mapping", function()
+	local dir = new_dir("keys-replay")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.key_replay_loaded = (vim.g.key_replay_loaded or 0) + 1",
+			"vim.keymap.set('n', '<F6>', function() vim.g.key_replay_override = (vim.g.key_replay_override or 0) + 1 end)",
+		}, "\n")
+	)
+	run_child(
+		"keys-replay",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'keys-replay', keys = {"):format(dir),
+			"  { '<F5>', function() vim.g.key_replay_rhs = (vim.g.key_replay_rhs or 0) + 1; return 'ihi' end, expr = true, silent = true },",
+			"  { '<F6>', 'ihi', silent = true },",
+			"} } })",
+		}, "\n"),
+		table.concat({
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F5>', true, false, true), 'mx', false)",
+			"assert(vim.g.key_replay_loaded == 1, 'plugin count ' .. tostring(vim.g.key_replay_loaded))",
+			"assert(vim.g.key_replay_rhs == 1, 'expr rhs count ' .. tostring(vim.g.key_replay_rhs))",
+			"assert(vim.api.nvim_get_current_line() == 'hi', 'expr result ' .. vim.inspect(vim.api.nvim_get_current_line()))",
+			"local map = vim.fn.maparg('<F5>', 'n', false, true)",
+			"assert(map.desc == nil, 'declared rhs kept trigger desc ' .. tostring(map.desc))",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<Esc>', true, false, true), 'mx', false)",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F6>', true, false, true), 'mx', false)",
+			"assert(vim.g.key_replay_loaded == 1, 'second key reloaded plugin')",
+			"assert(vim.g.key_replay_override == 1, 'plugin mapping did not take precedence')",
+		}, "\n")
+	)
+end)
+
 test("startup: key triggers detach when another path loads the plugin", function()
 	local dir = new_dir("keys-detach")
 	write(

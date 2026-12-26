@@ -275,15 +275,16 @@ function M.keys(load, mode, lhs, ids, rhs, buf)
 	for _, id in ipairs(ids) do
 		load(id)
 	end
-	if rhs == nil then
-		-- Replay the key so the plugin's own map handles it. Queue it BEFORE keys already behind the trigger
-		-- ('i'): with append, `gcA` would run `A` first and then insert `gc` literally instead of firing `gcA`.
-		vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(lhs, true, false, true), "i", true)
-	elseif type(rhs) == "function" then
-		rhs()
-	else
-		vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(rhs, true, false, true), "i", true)
+	-- Replay the key rather than calling the declared rhs directly. Loading removes the trigger and restores the
+	-- declared mapping before plugin files are sourced, so this runs whatever mapping is active afterwards: the
+	-- declared rhs (honoring expr/remap/plugin overrides) or the plugin's own map. Queue it BEFORE keys already
+	-- behind the trigger ('i'): with append, `gcA` would run `A` first and then insert `gc` literally instead of
+	-- firing `gcA`.
+	if mode:sub(-1) == "a" then
+		lhs = lhs .. "<C-]>"
 	end
+	local feed = vim.api.nvim_replace_termcodes("<Ignore>" .. lhs, true, true, true)
+	vim.api.nvim_feedkeys(feed, "i", false)
 end
 
 -- Keymaps have no group to clear. Only maps still carrying the trigger desc go: a plugin map that took over the lhs,

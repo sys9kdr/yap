@@ -1360,7 +1360,10 @@ local function build_plan(compiled, opts)
 		---@return table
 		local function key_map_opts(group_entry, buf, declared)
 			local map_options = {}
-			local desc = declared and group_entry.desc or (group_entry.desc or "yap: load on key")
+			local desc = group_entry.desc
+			if not declared and desc == nil then
+				desc = "yap: load on key"
+			end
 			if desc ~= nil then
 				map_options.desc = desc
 			end
