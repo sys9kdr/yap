@@ -238,6 +238,7 @@ local function build_plan(compiled, opts)
 	-- Assigned once key trigger groups are built: detaches triggers whose plugins have all loaded. Declared before
 	-- load_plugin so every load path (trigger, command, event, eager, module require) can call it before sourcing.
 	local disable_keys_for_id
+	local disable_cmds_for_id
 	-- Inside a startup plugin.load(), a dependency loads with its dependent instead of deferring to VimEnter: lazy.nvim
 	-- recurses into deps within load(), so a non-lazy dep is configured before the eager plugin (measured at 306a055).
 	local eager_depth = 0
@@ -390,10 +391,42 @@ local function build_plan(compiled, opts)
 		end
 	end
 	local cmd_routes = {}
+	local cmd_by_id = {}
 	for cmd, ids in pairs(routes.cmds) do
 		local live = allowed_ids(ids)
 		if #live > 0 then
 			cmd_routes[cmd] = live
+			for _, id in ipairs(live) do
+				local list = cmd_by_id[id]
+				if not list then
+					list = {}
+					cmd_by_id[id] = list
+				end
+				list[#list + 1] = cmd
+			end
+		end
+	end
+	if next(cmd_by_id) then
+		disable_cmds_for_id = function(id)
+			local cmds = cmd_by_id[id]
+			if not cmds then
+				return
+			end
+			local dispatch
+			for _, cmd in ipairs(cmds) do
+				local done = true
+				for _, other in ipairs(cmd_routes[cmd]) do
+					local other_state = loader.by_id[other]
+					if not (other_state and other_state.processed) then
+						done = false
+						break
+					end
+				end
+				if done then
+					dispatch = dispatch or require("yap.internal.dispatch")
+					dispatch.remove_cmd_stub(cmd)
+				end
+			end
 		end
 	end
 	local module_routes = {}
@@ -731,6 +764,9 @@ local function build_plan(compiled, opts)
 		r.processed = true
 		if disable_keys_for_id then
 			disable_keys_for_id(id)
+		end
+		if disable_cmds_for_id then
+			disable_cmds_for_id(id)
 		end
 
 		local phase = current_phase()
@@ -1198,7 +1234,22 @@ local function build_plan(compiled, opts)
 				group = group,
 				once = true,
 				callback = function()
-					require("yap.internal.dispatch").install_cmd_stubs(cmd_routes, startup_cmd_calls, load_with_deps)
+					local pending = {}
+					for cmd, ids in pairs(cmd_routes) do
+						local live = {}
+						for _, id in ipairs(ids) do
+							local r = loader.by_id[id]
+							if not (r and r.processed) then
+								live[#live + 1] = id
+							end
+						end
+						if #live > 0 then
+							pending[cmd] = live
+						end
+					end
+					if next(pending) then
+						require("yap.internal.dispatch").install_cmd_stubs(pending, startup_cmd_calls, load_with_deps)
+					end
 				end,
 			})
 		end

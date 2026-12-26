@@ -1173,6 +1173,37 @@ test("startup: key triggers detach when another path loads the plugin", function
 	)
 end)
 
+test("startup: loading a plugin removes its command stubs before sourcing", function()
+	local dir = new_dir("cmd-stub-detach")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.cmd_stub_loaded = (vim.g.cmd_stub_loaded or 0) + 1",
+			"if vim.fn.exists(':YapCmdStubDetach') == 0 then",
+			"  vim.g.cmd_stub_defined = 1",
+			"  vim.api.nvim_create_user_command('YapCmdStubDetach', function() vim.g.cmd_stub_ran = true end, {})",
+			"end",
+		}, "\n")
+	)
+	run_child(
+		"cmd-stub-detach",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'cmd-stub-detach', cmd = 'YapCmdStubDetach', event = 'User YapCmdStubDetachLoad' } } )"):format(
+				dir
+			),
+			"vim.api.nvim_exec_autocmds('CmdlineEnter', {})",
+			"assert(vim.fn.exists(':YapCmdStubDetach') == 2, 'command stub was not installed')",
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapCmdStubDetachLoad' })",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.cmd_stub_loaded == 1, 'plugin not loaded')",
+			"assert(vim.g.cmd_stub_defined == 1, 'stub blocked the plugin command')",
+			"vim.cmd('YapCmdStubDetach')",
+			"assert(vim.g.cmd_stub_ran == true, 'plugin command did not run')",
+		}, "\n")
+	)
+end)
+
 local function run_child_args(label, extra_args, pre, body)
 	local init = vim.fs.joinpath(TMP, label .. "-init.lua")
 	write(

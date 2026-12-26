@@ -239,6 +239,15 @@ function M.install_cmd_stubs(cmds, startup_cmd_calls, load)
 	end
 end
 
+--- Remove a single command stub if it is still ours (a plugin or user command that replaced it survives).
+---@param cmd string
+function M.remove_cmd_stub(cmd)
+	local def = vim.api.nvim_get_commands({ builtin = false })[cmd]
+	if def and require("yap.internal.cmdproxy").command_desc(def) == STUB_DESC then
+		pcall(vim.api.nvim_del_user_command, cmd)
+	end
+end
+
 --- Clear all remaining command stubs on rebuild.
 function M.clear_cmd_stubs()
 	local command_desc = require("yap.internal.cmdproxy").command_desc
