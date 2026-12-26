@@ -530,3 +530,46 @@ n=21, host under load):
 
 yap is ~6% faster than lazy.nvim and ~31% faster than vim.pack in this run; the gap is small
 enough that absolute numbers move with host load, so paired/interleaved medians are the claim.
+
+## Step-by-step startup optimization log (2026-12-26)
+
+After the second audit, a CI startup require/startuptime audit (`tests/startup-audit.lua`,
+`make startup-audit`) was added and the hot path was optimized in small measured steps. Each
+step ran the suite and was kept only when it reduced startup work or fixed a confirmed bug:
+
+| step | change | measurement |
+|---|---|---|
+| `c8b0d6e` | inline the tiny loader-state module into `yap.plan` | full A/B n=31: **-0.35ms (-3.8%)** |
+| `9c9f55a` | remove per-spec validation closures | full A/B n=31: **-0.37ms (-4.1%)** |
+| `dafcd44` | fast name extraction, cached string dependencies, plain-key canonical fast path | phase A/B n=61: compile **-40.9µs (-8.1%)** |
+| `904745f` | classify spec tables in one flattening pass | phase A/B n=61: compile **-21.6µs (-5.0%)** |
+| `656cc27` | plain C comma splitting for rtp without escapes | phase A/B n=61: run_plan **-36.1µs (-19.2%)** |
+| `6475a63` | reuse active key ids, one keymap option table, hoist key installer | phase A/B n=61: run_plan **-16.3µs (-10.6%)** |
+| `133ccae` | cache trigger field types in validation | phase A/B n=61: compile ~-10µs |
+| `145f3a9` | index canonical key routes, fast-path single-mode keys | phase A/B n=151: compile **-23.0µs (-5.5%)** |
+| `cc07fe6` | trim trigger normalization allocations | phase A/B n=151: compile ~-6µs; jit.off microbench ~-1µs |
+| `3059cc3` | defer moved eager-package rtp additions to the eager batch | phase A/B n=101: run_plan **-13.9µs (-8.2%)** |
+| `65a2a1d` | avoid assigning unused nil fields in registry entries | jit.off compile microbench ~-6µs |
+| `bd0ade1` | move cold planner path helpers to `yap.internal.plan_cold` (reusing `internal/path`) | phase A/B n=151: require_all ~-3.4µs |
+| `c1ba2d0` | skip pre-pass source resolution for non-renamed top-level specs | phase A/B n=101: compile ~-3µs |
+
+A correctness issue surfaced while profiling the real bench config: an eager package that was
+still physically under `opt/` (kind changed but not yet synced) was treated as a native
+`start/` package and its config failed because Neovim's start scan could not see it. `50e3d12`
+now detects the directory mismatch and adds the package to `'runtimepath'` directly before the
+native startup passes (avoiding `:packadd!`'s packpath scan). The benchmark below therefore
+includes that plugin's normal startup cost on both yap and lazy.nvim.
+
+Final interleaved fresh-process benchmark (same `common.lua` specs, isolated XDG, `vim.loader`
+warm, n=41, `NVIM STARTED`):
+
+| manager | median | min | max |
+|---|---:|---:|---:|
+| yap | **9.29ms** | 8.61ms | 10.60ms |
+| lazy.nvim | 9.73ms | 9.05ms | 10.91ms |
+| vim.pack | 13.06ms | 12.37ms | 13.88ms |
+
+yap is ~4.5% faster than lazy.nvim and ~29% faster than vim.pack in this paired run. The CI
+startup audit on the small fixture reports ~0.40–0.47ms median wrapper self time,
+~7.5–8.3ms median total startup and ~0.58–0.68ms aggregate yap require self time across
+recent 5-run samples, with only `yap`, `yap.spec` and `yap.plan` loaded.
