@@ -1630,8 +1630,8 @@ local function build_plan(compiled, opts)
 
 	-- A startup require() needs the plugin's files sourced and its dependency config hooks run before its own config.
 	-- Local/opt plugin/ and ftdetect/ are sourced early and their main rtp entry hidden so Neovim's plugin phase does
-	-- not source them twice. A managed start/ package cannot be hidden from packloadall, so partial_hooks leaves its
-	-- sourcing to Neovim's native startup pass; eager config still runs later in setup() before that pass.
+	-- not source them twice. A managed start/ package cannot be hidden from packloadall, so its tree stays deferred to
+	-- the startup finalizer (exactly-once native source and load-relative config order win over eager config).
 	---@param id string
 	local function partial_hooks(id)
 		local seen = {}
@@ -1821,10 +1821,12 @@ local function build_plan(compiled, opts)
 		end
 	end
 
-	-- The after/plugin round is the last point before the first startup buffer is entered. Eager startup `config`
-	-- hooks already ran synchronously in setup(); this finalizer sources deferred lazy/special plugin files, marks
-	-- pending records complete and runs their remaining hooks before the buffer `:edit`/`nvim <file|dir>` is about
-	-- to open. `after/plugin/yap.lua` calls this; the VimEnter finalizer is a safety net when the hook is not sourced.
+	-- The after/plugin round is the last point before the first startup buffer is entered, so deferred `config` hooks
+	-- run there: every startup `plugin/` and `after/plugin/` script is sourced already, and a handler the config
+	-- registers (`BufEnter`, `WinEnter`, ...) still sees the buffer `:edit`/`nvim <file|dir>` is about to open. The
+	-- contract stays load-relative even when the hook never runs: `loadplugins` off before setup() loads and
+	-- configures immediately; when turned off after setup(), native start packages are never sourced and this
+	-- VimEnter finalizer still runs config once. `after/plugin/yap.lua` calls this.
 	local startup_hooks_ran = false
 	local function early_startup_hooks()
 		if startup_hooks_ran or vim.v.vim_did_enter ~= 0 then
@@ -2106,26 +2108,9 @@ local function build_plan(compiled, opts)
 								and entry.pkg
 								and plugin_dir == (pack_dir .. "/start/" .. entry.pkg)
 								and entry_managed_start_native_plugin_ok(entry, plugin_dir)
-							if
-								vim.v.vim_did_init == 0
-								and vim.go.loadplugins
-								and vim.v.vim_did_enter == 0
-								and entry.eager
-								and deferred_explicit_source
-							then
-								-- Startup eager config runs in setup() before plugin/ files. Source special-character files after
-								-- that config pass (before Neovim's plugin round) so the timing stays uniform for literal paths.
-								deferred_explicit_source[#deferred_explicit_source + 1] = {
-									dir = plugin_dir,
-									id = id,
-									ftdetect_only = wildcard_plugin == true,
-								}
-								if wildcard_plugin then
-									defer_native_plugin = true
-								end
-							elseif wildcard_plugin then
+							if wildcard_plugin then
 								-- Comma-only start packages are still picked up by Neovim's packpath wildcard plugin
-								-- pass; only ftdetect/ is missed there.
+								-- pass; only ftdetect/ is missed there. Defer config so plugin/ stays load-relative.
 								source_glob(plugin_dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
 								defer_native_plugin = true
 							else
@@ -2163,9 +2148,9 @@ local function build_plan(compiled, opts)
 			r.sourced = true
 		end
 
-		-- Only `before` (init.lua) and `plugin_round` still have Neovim's startup phase(s) ahead; defer hooks. Eager
-		-- hooks are run later in setup() before the plugin round, while lazy/pending hooks wait for the after/plugin
-		-- hook/finalizer so config() runs after the plugin's own files are sourced.
+		-- Only `before` (init.lua) and `plugin_round` still have Neovim's startup phase(s) ahead; defer hooks to the
+		-- after/plugin hook so config() runs only after the plugin's own files have been sourced (at startup, after
+		-- the whole plugin/ and after/plugin/ pass).
 		if defer_hooks then
 			local source_later = (phase ~= "before") and not sourced_now and force_source_later
 			local native_runtime
@@ -2216,10 +2201,6 @@ local function build_plan(compiled, opts)
 		-- Any processed record means already loaded or deferred.
 		local r = loader.by_id[id]
 		if r and r.processed then
-			if load_opts and load_opts.finalize_eager then
-				-- Startup eager config pass: run this plugin's pending config/dependency hooks now without sourcing files.
-				finalize_pending_tree(id)
-			end
 			return false, waits_for_finalizer(r) or r.native_start_pending == true
 		end
 
@@ -2553,10 +2534,6 @@ local function build_plan(compiled, opts)
 		current_gen = plan_generation + 1
 		plan_generation = current_gen
 		new_plan_groups = {}
-		-- Eager config callbacks run synchronously inside setup() only when setup() is called from the vimrc/init.lua
-		-- phase (before Neovim's native plugin round). Later setup() calls keep the existing immediate load path, and
-		-- setup() during the plugin round still defers hooks to the after/plugin hook/finalizer.
-		local eager_config_in_setup = vim.v.vim_did_init == 0 and vim.go.loadplugins and vim.v.vim_did_enter == 0
 		pending_replays = loader.pending_replays or {}
 		loader.pending_replays = pending_replays
 		restore_rtp = loader.pre_sourced_rtp or {}
@@ -3228,22 +3205,10 @@ local function build_plan(compiled, opts)
 			end
 			deferred_local_rtp = nil
 		end
-		-- Eager config hooks run synchronously inside setup() when setup() is called from init.lua/vimrc, after local
-		-- runtimepath entries are in place so require(main) works and before any plugin/ files (including literal
-		-- special-character paths deferred above) are sourced. Dependencies/after entries are configured first.
-		if eager_config_in_setup then
-			for _, entry in ipairs(eager) do
-				load_with_deps(entry.id, { finalize_eager = true })
-			end
-		end
 		if deferred_explicit_source then
 			for _, item in ipairs(deferred_explicit_source) do
-				if item.ftdetect_only then
-					source_glob(item.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
-				else
-					source_glob(item.dir, "/plugin", "/plugin/**/*.{lua,vim}")
-					source_glob(item.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
-				end
+				source_glob(item.dir, "/plugin", "/plugin/**/*.{lua,vim}")
+				source_glob(item.dir, "/ftdetect", "/ftdetect/*.{lua,vim}")
 			end
 			deferred_explicit_source = nil
 		end

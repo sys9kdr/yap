@@ -73,15 +73,13 @@ The Lua API is the real interface; `setup()` registers no user commands. Opt in 
 Normalizes the specs, resolves `enabled`/`cond`, registers lazy triggers, and puts installed
 packages in place. Safe during startup.
 
-During startup (`init.lua`/vimrc with `'loadplugins'` on), declared `init` functions run
-synchronously inside `setup()` — early enough to set globals that startup-sourced runtime plugins
-read, such as `vim.g.loaded_netrw`. Eager `config` functions (including implicit `config = true` /
-`opts` auto-configuration) also run synchronously inside `setup()`, in dependency/priority order,
-before Neovim's native plugin round and before argv buffers are opened/entered. Neovim still
-sources `plugin/` and `after/plugin/` natively exactly once afterward, so startup eager `config`
-runs before its own `plugin/` files (vim-plug-style pre-load timing) and configs must not assume
-plugin-defined commands/globals exist yet at startup; `init` remains the earliest slot for state
-read by `plugin/` scripts. Calling `setup()` after startup loads and configures whatever matches
+During startup, declared `init` functions run synchronously inside `setup()` — early enough to
+set globals that startup-sourced runtime plugins read, such as `vim.g.loaded_netrw`. Eager
+plugins' `plugin/` files are then sourced by Neovim's normal plugin phase, and yap runs the
+declared `config` functions from its own `after/plugin` hook: never before the plugin's own
+`plugin/` files are sourced, and at startup after the whole `plugin/` and `after/plugin/` pass,
+before Neovim enters the first startup buffer. `init` is the slot for settings that must precede
+`plugin/` files. Calling `setup()` after startup loads and configures whatever matches
 immediately.
 
 `setup()` and `reload()` are transactional with respect to plan state: if compilation or plan
@@ -328,25 +326,21 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
 
 - `init` runs synchronously inside `setup()`, after triggers/handlers are registered and before
   Neovim sources anything from the startup plugin round (so events, commands, filetypes, keys and
-  colorscheme selections made from `init` are routed). When `setup()` is called during
-  `init.lua`/vimrc with `'loadplugins'` on, eager `config` also runs synchronously inside
-  `setup()`, after `init` and local runtimepath setup, in dependency/priority order — before
-  Neovim's native plugin round and before argv buffers are opened/entered. Thus handlers a
-  startup eager `config` registers (`BufEnter`, `BufReadPost`, ...) see `nvim <file|dir>`'s
-  startup buffer, and netrw guards/global state set in `config` take effect before
-  `runtime/plugin/` scripts load. Neovim still sources `plugin/` and `after/plugin/` natively
-  exactly once afterward, so eager startup `config` runs before its own `plugin/` files
-  (vim-plug-style pre-load timing); configs cannot assume plugin-defined commands/globals exist
-  yet at that point. `init` remains the earliest slot for state that `plugin/` scripts read.
-  A `require()` during `init` that activates a plugin sources its `plugin/` early and runs
-  dependency `config` hooks first (with the main 'runtimepath' entry hidden until the startup
-  hook to avoid double sourcing); its `after/plugin/` files still run in Neovim's after/plugin
-  pass. Lazy `config` still runs after trigger activation and the plugin's own files.
-- When `setup()` is called after startup, eager hooks run immediately. With `loadplugins`
-  disabled before `setup()`, yap loads and configures during `setup()` in the same `plugin/` ->
-  `after/plugin/` -> `config` order. Disabling `loadplugins` after `setup()` during startup
-  leaves eager `config` already run once inside `setup()`; Neovim never sources the native start
-  files, and the finalizer does not rerun config.
+  colorscheme selections made from `init` are routed); eager `config` runs from yap's
+  `after/plugin` hook. In normal startup the contract is load-relative: `config` runs only after
+  its own `plugin/` and `after/plugin/` files are sourced, and before the first startup buffer is
+  entered. At startup that lands after the whole native `plugin/` and `after/plugin/` pass, so it
+  is later than lazy.nvim's per-plugin order and after other plugins' `after/plugin/` scripts; it
+  is best-effort, not a guarantee against `:packadd` or 'runtimepath' edits after that pass.
+  `init` is the early slot for state that `plugin/` scripts read. A `require()` during `init`
+  that activates a plugin sources its `plugin/` early and runs dependency `config` hooks first
+  (with the main 'runtimepath' entry hidden until the startup hook to avoid double sourcing);
+  its `after/plugin/` files still run in Neovim's after/plugin pass.
+- When `setup()` is called after startup, both run immediately. With `loadplugins` disabled
+  before `setup()`, yap loads and configures during `setup()` in the same `plugin/` ->
+  `after/plugin/` -> `config` order. Disabling `loadplugins` after `setup()` disables Neovim's
+  native sourcing entirely; the VimEnter finalizer still runs `config` once, without those
+  files ever being sourced.
 - Requiring a Lua or C module provided by an unloaded plugin (`lua/<module>.lua`,
   `lua/<module>/init.lua`, or `lua/<module>.so`/`.dll`) loads that plugin automatically, like
   lazy.nvim. Candidate plugins are tried in normalized-name priority order, then deterministic id
@@ -395,19 +389,23 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
 lazy.nvim sets `loadplugins = off` and sources every plugin itself, which silently changes what
 Neovim's startup does: runtime plugins under `runtime/plugin/` — most visibly netrw — are never
 sourced unless lazy loads them. yap keeps Neovim's native plugin load untouched, so those runtime
-plugins load normally and only yap-managed packages are deferred.
+plugins load normally and only yap-managed packages are deferred. Two consequences when porting a
+lazy.nvim config:
 
-Eager `config` timing now matches the ecosystem hook time: yap runs eager `config` inside
-`setup()` during vimrc, before Neovim's plugin round and before argv buffers are opened/entered.
-Startup handlers registered in `config` therefore see `nvim .`/`nvim file`, and guards like
-`vim.g.loaded_netrw = true` set in `config` take effect before `runtime/plugin/netrwPlugin.vim`.
-The remaining difference is file-sourcing order: lazy.nvim sources each plugin's `plugin/` files
-before running its `config` (`plugin/` -> `config` -> `after/plugin/`), while yap runs startup
-eager `config` before both native `plugin/` and `after/plugin/` sourcing (`config/init` ->
-`plugin/` -> `after/plugin/`). Lazy plugin `config` still runs after trigger activation and its
-plugin files. This pre-load timing is the trade-off for leaving native sourcing to Neovim:
-configs that depend on commands or globals defined by `plugin/` during startup are not portable
-between managers.
+- Guards like `vim.g.loaded_netrw = true` that used to sit in a plugin's `config` function must
+  move to `init` (or `init.lua` before the plugin round): `config` runs from the `after/plugin`
+  round, after Neovim has already sourced `runtime/plugin/netrwPlugin.vim`, so there they are
+  inert.
+- Anything a lazy `config` used to install into the global state before other plugins' `plugin/`
+  files loaded now needs `init` as well, for the same reason.
+
+yap keeps `config` post-load without taking over Neovim's plugin loading. lazy.nvim runs each
+plugin's `config` after its `plugin/` files and before the after/plugin pass (`plugin/` ->
+`config` -> `after/plugin/`); yap runs `config` after the whole native after/plugin pass
+(`plugin/` -> `after/plugin/` -> `config`). Both are before the first startup buffer, so handlers
+registered in `config` see the startup buffer (`nvim .`, `nvim file`), unlike a `VimEnter`
+callback. Traditional managers such as vim-plug run eager `config` even earlier, before `plugin/`
+files are sourced; yap avoids that so configs can use commands and globals defined by `plugin/`.
 
 ### Unsupported lazy.nvim fields
 

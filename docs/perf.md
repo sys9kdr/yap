@@ -777,8 +777,9 @@ no win is claimed for them. Rejected ideas: plain-find replacements for ft glob 
 validation (changes diagnostic precedence), sharing empty `after` tables (public-state mutation
 risk), and module-level event-name caches (boundary search already avoids allocation).
 
-The same integration also landed the issue #1 eager-config timing change (startup eager `config`
-now runs synchronously in `setup()` before native plugin sourcing/argv buffers) and ported the
-still-relevant hardening fixes from old PRs #2/#4; see `docs/design.md` for the updated contract.
-The full suite reached 227 tests with the startup require graph still `yap`, `yap.plan`,
+The same integration also verified the issue #1 startup-buffer case against the existing
+`after/plugin` hook timing (`plugin/` -> `after/plugin/` -> `config`, before `BufEnter`/argv
+buffers) and ported the still-relevant hardening fixes from old PRs #2/#4; a setup-time config
+experiment was reverted to preserve `plugin/` -> `config` ordering. The full suite covers both
+startup argv directory and file cases with the startup require graph still `yap`, `yap.plan`,
 `yap.spec`.
