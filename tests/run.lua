@@ -767,6 +767,307 @@ test("installer: update defers relocation until confirmation", function()
 	end
 end)
 
+test("confirm_ui: render_lines shows pending changes, self-update, failures and instructions", function()
+	local ui = require("yap.internal.confirm_ui")
+	local lines = ui.render_lines({
+		{ id = "demo", old_rev = "12345678deadbeef", new_rev = "abcdef0123456789", label = "v1.2.0" },
+		{ id = "fresh", src = "https://example.invalid/fresh", new_rev = "99999999" },
+		{ id = "yap (itself)", old_rev = "11111111", new_rev = "22222222" },
+	}, "Update 3 plugin(s)", { { id = "broken", err = "clone failed\nfatal: nope" } })
+	for _, line in ipairs(lines) do
+		assert(type(line) == "string" and not line:find("\n", 1, true), "invalid buffer line: " .. vim.inspect(line))
+	end
+	local text = table.concat(lines, "\n")
+	assert(text:find("yap: Update 3 plugin(s)", 1, true), text)
+	assert(text:find("## demo", 1, true), text)
+	assert(text:find("Revision before: 12345678", 1, true), text)
+	assert(text:find("Revision after:  abcdef01 (v1.2.0)", 1, true), text)
+	assert(text:find("## fresh", 1, true), text)
+	assert(text:find("New revision: 99999999", 1, true), text)
+	assert(text:find("Source:       https://example.invalid/fresh", 1, true), text)
+	assert(text:find("## yap (itself)", 1, true), text)
+	assert(text:find("Revision after:  22222222", 1, true), text)
+	assert(text:find("# Failed", 1, true), text)
+	assert(text:find("## broken", 1, true), text)
+	assert(text:find("  clone failed", 1, true), text)
+	assert(text:find("  fatal: nope", 1, true), text)
+	assert(text:find(":write", 1, true) and text:find(":quit", 1, true), text)
+
+	local empty = table.concat(ui.render_lines({}, "Update 0 plugin(s)"), "\n")
+	assert(empty:find("No pending changes.", 1, true), empty)
+	assert(not empty:find("# Failed", 1, true), empty)
+	local moved = table.concat(
+		ui.render_lines({
+			{ id = "demo", relocate = { from = "/old/demo", to = "/new/demo" } },
+		}, "Relocate 1 plugin(s)"),
+		"\n"
+	)
+	assert(moved:find("Move from: /old/demo", 1, true), moved)
+	assert(moved:find("Move to:   /new/demo", 1, true), moved)
+end)
+
+test("confirm_ui: buffer accepts on :write and cancels on :quit or close", function()
+	local ui = require("yap.internal.confirm_ui")
+	local lines = ui.render_lines({ { id = "demo", old_rev = "aaaaaaaa", new_rev = "bbbbbbbb" } }, "Update 1 plugin(s)")
+	local tabs = vim.fn.tabpagenr("$")
+	local results = {}
+	local handles = {}
+	local function open()
+		local h
+		h = ui.open(lines, function(ok)
+			results[#results + 1] = ok
+		end)
+		handles[#handles + 1] = h
+		return h
+	end
+	local ok, err = pcall(function()
+		local h = open()
+		assert(vim.api.nvim_get_current_buf() == h.bufnr, "confirmation buffer is not current")
+		assert(vim.bo[h.bufnr].filetype == "yap-confirm", "filetype mismatch")
+		assert(vim.bo[h.bufnr].buftype == "acwrite", "buftype mismatch")
+		assert(vim.bo[h.bufnr].modifiable == false and vim.bo[h.bufnr].modified == false, "buffer must be read-only")
+		assert(vim.fn.tabpagenr("$") == tabs + 1, "confirmation buffer did not open in a separate tabpage")
+		local map = vim.fn.maparg("]]", "n", false, true)
+		assert(type(map) == "table" and map.buffer == 1, "section navigation mapping missing")
+		local buf_lines = vim.api.nvim_buf_get_lines(h.bufnr, 0, -1, false)
+		assert(table.concat(buf_lines, "\n"):find("## demo", 1, true), "buffer content mismatch")
+		vim.cmd("write")
+		assert(#results == 1 and results[1] == true, vim.inspect(results))
+		vim.wait(1000, function()
+			return h.cleaned
+		end, 5)
+		assert(h.cleaned and not vim.api.nvim_buf_is_valid(h.bufnr), "accepted buffer not cleaned up")
+		assert(vim.fn.tabpagenr("$") == tabs, "accepted confirmation tab not closed")
+		h.cancel()
+		assert(#results == 1, "duplicate callback after cleanup")
+
+		local h2 = open()
+		vim.cmd("quit")
+		assert(#results == 2 and results[2] == false, vim.inspect(results))
+		vim.wait(1000, function()
+			return h2.cleaned
+		end, 5)
+		assert(vim.fn.tabpagenr("$") == tabs, "quit did not close confirmation tab")
+
+		local h3 = open()
+		vim.api.nvim_win_close(h3.win_id, true)
+		vim.wait(1000, function()
+			return h3.cleaned
+		end, 5)
+		assert(#results == 3 and results[3] == false, vim.inspect(results))
+		assert(vim.fn.tabpagenr("$") == tabs, "closing the window did not close confirmation tab")
+	end)
+	if not ok then
+		for _, h in ipairs(handles) do
+			pcall(h.cleanup)
+		end
+		error(err, 0)
+	end
+end)
+
+--- Poll until the confirmation buffer appears, then run `action` (`"write"` or `"quit"`) inside it.
+local function drive_confirm(action)
+	local state = { done = false, seen = false }
+	local function poll()
+		if state.done then
+			return
+		end
+		local buf = vim.api.nvim_get_current_buf()
+		if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype == "yap-confirm" then
+			state.done = true
+			state.seen = true
+			state.buf = buf
+			state.lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+			local ok, err = pcall(vim.cmd, action)
+			state.action_ok, state.action_err = ok, err
+			if not ok then
+				pcall(vim.api.nvim_win_close, vim.api.nvim_get_current_win(), true)
+			end
+		else
+			vim.defer_fn(poll, 5)
+		end
+	end
+	vim.defer_fn(poll, 0)
+	return state
+end
+
+test("installer: confirm_ui buffer cancels and accepts updates", function()
+	local repo = make_repo("update-confirm-ui", {
+		{ tag = "v1.0.0", value = "one" },
+		{ tag = "v1.1.0", value = "two" },
+	})
+	local pack_dir = vim.fs.joinpath(new_dir("pack-update-confirm-ui"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local opts = setup_opts(pack_dir)
+	local url = "file://" .. repo
+	yap.setup({ { url = url, name = "demo", version = "1.0.0" } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local lock_before = read(lock_path)
+
+	local orig_uis = vim.api.nvim_list_uis
+	local ok, err = pcall(function()
+		vim.api.nvim_list_uis = function()
+			return { {} }
+		end
+		local tabs = vim.fn.tabpagenr("$")
+		yap.setup({ { url = url, name = "demo" } }, opts)
+		local cancel_state = drive_confirm("quit")
+		local cancelled = yap.update(nil, { confirm_ui = true, self = false })
+		cancel_state.done = true
+		assert(cancelled.cancelled == true, vim.inspect(cancelled))
+		assert(cancel_state.seen and cancel_state.action_ok, tostring(cancel_state.action_err))
+		local text = table.concat(cancel_state.lines, "\n")
+		assert(text:find("## demo", 1, true), text)
+		assert(text:find("Revision before:", 1, true) and text:find("Revision after:", 1, true), text)
+		assert(text:find(":write", 1, true) and text:find(":quit", 1, true), text)
+		assert(read(lock_path) == lock_before, "cancelled confirm_ui update rewrote lockfile")
+		assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/demo")) == 1, "cancelled update changed checkout")
+		assert(
+			#vim.fn.glob(vim.fs.joinpath(pack_dir, "start/*.yap-tmp-*"), false, true) == 0,
+			"cancelled confirm_ui update left temporary checkout"
+		)
+		assert(vim.fn.tabpagenr("$") == tabs, "cancelled confirm_ui update left confirmation tab open")
+		assert(not vim.api.nvim_buf_is_valid(cancel_state.buf), "cancelled confirmation buffer still valid")
+
+		-- Opt in through setup opts; update() still confirms by default.
+		yap.setup({ { url = url, name = "demo" } }, setup_opts(pack_dir, { confirm_ui = true }))
+		local accept_state = drive_confirm("write")
+		local applied = yap.update(nil, { self = false })
+		accept_state.done = true
+		assert(#applied.updated == 1 and #applied.failed == 0, vim.inspect(applied))
+		assert(accept_state.seen and accept_state.action_ok, tostring(accept_state.action_err))
+		assert(read(vim.fs.joinpath(pack_dir, "start/demo/lua/demo.lua")):find("two"), "accepted update did not advance")
+		assert(vim.fn.tabpagenr("$") == tabs, "accepted confirm_ui update left confirmation tab open")
+	end)
+	vim.api.nvim_list_uis = orig_uis
+	if not ok then
+		error(err, 0)
+	end
+end)
+
+test("installer: confirm_ui reports failures, skips no-op prompts, and keeps default confirm", function()
+	local repo = make_repo("confirm-ui-failures", {
+		{ tag = "v1.0.0", value = "one" },
+		{ tag = "v1.1.0", value = "two" },
+	})
+	local pack_dir = vim.fs.joinpath(new_dir("pack-confirm-ui-failures"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local url = "file://" .. repo
+	yap.setup({ { url = url, name = "demo", version = "1.0.0" } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+
+	local orig_uis = vim.api.nvim_list_uis
+	local orig_confirm = vim.fn.confirm
+	local ok, err = pcall(function()
+		vim.api.nvim_list_uis = function()
+			return { {} }
+		end
+		local foreign = vim.fs.joinpath(pack_dir, "start", "broken")
+		write(vim.fs.joinpath(foreign, "marker"), "keep me")
+		yap.setup({
+			{ url = url, name = "demo" },
+			{ url = url, name = "broken" },
+		}, opts)
+		local state = drive_confirm("write")
+		local report = yap.update(nil, { confirm_ui = true, self = false })
+		state.done = true
+		assert(#report.updated == 1 and #report.failed == 1, vim.inspect(report))
+		assert(report.failed[1].id == "broken", vim.inspect(report.failed))
+		assert(state.seen and state.action_ok, tostring(state.action_err))
+		local text = table.concat(state.lines, "\n")
+		assert(text:find("## broken", 1, true), text)
+		assert(text:find("install path exists", 1, true), text)
+
+		-- No pending changes: no buffer and no vim.fn.confirm call.
+		local noop_state = drive_confirm("quit")
+		local asked = 0
+		vim.fn.confirm = function()
+			asked = asked + 1
+			return 1
+		end
+		local noop = yap.update({ "demo" }, { confirm_ui = true, self = false })
+		noop_state.done = true
+		assert(#noop.updated == 0 and #noop.unchanged == 1, vim.inspect(noop))
+		assert(not noop_state.seen, "no-op update opened a confirmation buffer")
+		assert(asked == 0, "no-op update called vim.fn.confirm")
+
+		-- Default (confirm_ui unset): confirm=true still uses legacy vim.fn.confirm and no confirmation buffer.
+		local repo2 = make_repo("confirm-ui-default", {
+			{ tag = "v1.0.0", value = "one" },
+			{ tag = "v1.1.0", value = "two" },
+		})
+		local pack2 = vim.fs.joinpath(new_dir("pack-confirm-ui-default"), "pack", "yap")
+		local url2 = "file://" .. repo2
+		yap.setup({ { url = url2, name = "demo", version = "1.0.0" } }, setup_opts(pack2))
+		assert(#yap.sync().installed == 1, "second initial install failed")
+		yap.setup({ { url = url2, name = "demo" } }, setup_opts(pack2))
+		local confirm_text
+		vim.fn.confirm = function(msg)
+			asked = asked + 1
+			confirm_text = msg
+			return 2
+		end
+		local default_state = drive_confirm("quit")
+		local cancelled = yap.update(nil, { confirm = true, self = false })
+		default_state.done = true
+		assert(cancelled.cancelled == true and asked == 1, vim.inspect(cancelled))
+		assert(not default_state.seen, "default update opened a confirm_ui buffer")
+		assert(confirm_text and confirm_text:find("demo", 1, true), tostring(confirm_text))
+
+		-- No attached UI: confirm_ui falls back to the legacy auto-accept behavior without prompting or opening a buffer.
+		vim.api.nvim_list_uis = function()
+			return {}
+		end
+		vim.fn.confirm = function()
+			asked = asked + 1
+			return 2
+		end
+		local fallback_state = drive_confirm("quit")
+		local applied = yap.update(nil, { confirm_ui = true, self = false })
+		fallback_state.done = true
+		assert(#applied.updated == 1 and asked == 1, vim.inspect(applied))
+		assert(not fallback_state.seen, "headless confirm_ui update opened a confirmation buffer")
+	end)
+	vim.api.nvim_list_uis = orig_uis
+	vim.fn.confirm = orig_confirm
+	if not ok then
+		error(err, 0)
+	end
+end)
+
+test("installer: confirm_ui buffer supports sync confirmation", function()
+	local repo = make_repo("sync-confirm-ui", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-sync-confirm-ui"), "pack", "yap")
+	local url = "file://" .. repo
+	yap.setup({ { url = url, name = "demo" } }, setup_opts(pack_dir, { confirm_ui = true }))
+
+	local orig_uis = vim.api.nvim_list_uis
+	local ok, err = pcall(function()
+		vim.api.nvim_list_uis = function()
+			return { {} }
+		end
+		local cancel_state = drive_confirm("quit")
+		local cancelled = yap.sync({ confirm = true })
+		cancel_state.done = true
+		assert(cancelled.cancelled == true, vim.inspect(cancelled))
+		assert(cancel_state.seen and cancel_state.action_ok, tostring(cancel_state.action_err))
+		local text = table.concat(cancel_state.lines, "\n")
+		assert(text:find("## demo", 1, true) and text:find("Source:", 1, true), text)
+		assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/demo")) == 0, "cancelled sync installed demo")
+
+		local accept_state = drive_confirm("write")
+		local report = yap.sync({ confirm = true })
+		accept_state.done = true
+		assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+		assert(accept_state.seen and accept_state.action_ok, tostring(accept_state.action_err))
+		assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/demo")) == 1, "accepted sync did not install demo")
+	end)
+	vim.api.nvim_list_uis = orig_uis
+	if not ok then
+		error(err, 0)
+	end
+end)
+
 test("installer: offline partial relocation failure preserves old package kind and manifest", function()
 	local f = make_partial_install("partial-reloc")
 	local manifest_path = vim.fs.joinpath(f.pack_dir, ".yap-manifest.json")

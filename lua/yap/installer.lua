@@ -123,8 +123,16 @@ end
 ---@param entries table[]
 ---@param action string
 ---@param opts table
+---@param ui? { items?: table[], failures?: table[] }
 ---@return boolean
-local function confirm(entries, action, opts)
+local function confirm(entries, action, opts, ui)
+	if opts.confirm_ui == true and opts.confirm ~= false and #vim.api.nvim_list_uis() > 0 then
+		local ok, accepted =
+			pcall(require("yap.internal.confirm_ui").confirm, action, (ui and ui.items) or entries, ui and ui.failures)
+		if ok then
+			return accepted
+		end
+	end
 	if opts.confirm ~= true or #vim.api.nvim_list_uis() == 0 then
 		return true
 	end
@@ -708,11 +716,17 @@ function M.sync(compiled, opts)
 	end
 	if #installs > 0 or #relocations > 0 then
 		local confirm_entries = {}
+		local ui_items = {}
 		for _, entry in ipairs(installs) do
 			confirm_entries[#confirm_entries + 1] = entry
+			ui_items[#ui_items + 1] = { id = entry.id, src = entry.src, install = true }
 		end
 		for _, reloc in ipairs(relocations) do
 			confirm_entries[#confirm_entries + 1] = reloc.entry
+			ui_items[#ui_items + 1] = {
+				id = reloc.entry.id,
+				relocate = { from = reloc.from, to = reloc.to },
+			}
 		end
 		local action
 		if #installs > 0 and #relocations > 0 then
@@ -722,7 +736,7 @@ function M.sync(compiled, opts)
 		else
 			action = ("Relocate %d plugin(s)"):format(#relocations)
 		end
-		if not confirm(confirm_entries, action, opts) then
+		if not confirm(confirm_entries, action, opts, { items = ui_items, failures = failures }) then
 			return { installed = {}, repaired = {}, failed = {}, cancelled = true }
 		end
 	end
@@ -1107,7 +1121,8 @@ function M.update(compiled, names, opts)
 		return { updated = {}, unchanged = unchanged, failed = failures, installed = {}, self = self_report }
 	end
 
-	if opts.force ~= true and opts.confirm ~= false then
+	local wants_confirm = opts.confirm == true or (opts.confirm_ui == true and opts.confirm ~= false)
+	if opts.force ~= true and wants_confirm then
 		local action = "Update"
 		for _, c in ipairs(changes) do
 			if not c.install then
@@ -1119,10 +1134,32 @@ function M.update(compiled, names, opts)
 		local items = vim.tbl_map(function(c)
 			return { id = c.entry.id, old_rev = c.old_rev, new_rev = c.new_rev }
 		end, changes)
+		local ui_items = {}
+		for i, c in ipairs(changes) do
+			ui_items[i] = {
+				id = c.entry.id,
+				old_rev = c.old_rev,
+				new_rev = c.new_rev,
+				label = c.label,
+				src = c.entry.src,
+				install = c.install,
+			}
+		end
 		if self_change then
 			items[#items + 1] = { id = "yap (itself)", old_rev = self_change.old, new_rev = self_change.new }
+			ui_items[#ui_items + 1] = {
+				id = "yap (itself)",
+				old_rev = self_change.old,
+				new_rev = self_change.new,
+				self_update = true,
+			}
 		end
-		local ok = confirm(items, ("%s %d plugin(s)"):format(action, #items), { confirm = true })
+		local ok = confirm(
+			items,
+			("%s %d plugin(s)"):format(action, #items),
+			vim.tbl_extend("force", opts, { confirm = true }),
+			{ items = ui_items, failures = failures }
+		)
 		if not ok then
 			for _, c in ipairs(changes) do
 				rm(c.temp)

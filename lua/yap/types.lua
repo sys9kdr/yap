@@ -10,6 +10,7 @@
 ---@class YapSetupOpts
 ---@field pack_dir? string Package root; defaults to stdpath('data')/site/pack/yap. The lockfile lives inside it.
 ---@field confirm? boolean Ask before replacing installations (needs a UI).
+---@field confirm_ui? boolean Opt in to buffer confirmation instead of vim.fn.confirm; also requests confirmation unless confirm=false (requires a UI).
 ---@field offline? boolean Never touch the network.
 ---@field force? boolean Update even when the resolved revision is unchanged.
 ---@field force_pin? boolean Update plugins declared with `pin = true` too.

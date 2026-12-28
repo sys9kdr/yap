@@ -36,10 +36,15 @@ end
 ---@param lock_path string
 ---@return table
 local function install_opts(opts, pack_dir, lock_path)
+	local confirm = opts.confirm
+	if confirm ~= true and confirm ~= false then
+		confirm = nil
+	end
 	return {
 		pack_dir = pack_dir,
 		lock_path = lock_path,
-		confirm = opts.confirm == true,
+		confirm = confirm,
+		confirm_ui = opts.confirm_ui == true,
 		offline = opts.offline == true,
 		force = opts.force == true,
 		force_pin = opts.force_pin == true,
@@ -327,7 +332,7 @@ end
 --- moves packages between start/ and opt/ when their eager flag changed, and removes abandoned temporary directories.
 --- This is the explicit network-capable step (`update` advances revisions; `sync` installs at the locked revision when
 --- one exists).
----@param opts? { confirm?: boolean, offline?: boolean }
+---@param opts? { confirm?: boolean, confirm_ui?: boolean, offline?: boolean }
 ---@return table report
 function M.sync(opts)
 	local state = require_setup("sync")
@@ -337,7 +342,7 @@ end
 
 --- Update installed plugins, keeping the previous installation when checkout/build/replacement fails.
 ---@param names? string[] Restrict to these plugin ids.
----@param opts? { confirm?: boolean, offline?: boolean, force?: boolean, target?: "lockfile", force_pin?: boolean }
+---@param opts? { confirm?: boolean, confirm_ui?: boolean, offline?: boolean, force?: boolean, target?: "lockfile", force_pin?: boolean }
 ---@return table report
 function M.update(names, opts)
 	if names ~= nil and type(names) ~= "table" then
