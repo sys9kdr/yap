@@ -981,19 +981,20 @@ end)
 -- Startup and lazy activation (child Neovim processes)
 ---------------------------------------------------------------------------
 
-test("startup: local start package sources once, config sees plugin and after files", function()
+test("startup: eager local config runs in setup before plugin and after files", function()
 	local dir = make_local_plugin("local-start", "S")
 	run_child(
 		"local-start",
-		("yap.setup({ { dir = %q, name = 'local-start', config = function() vim.g.local_config = (vim.g.local_config or 0) + 1; vim.g.local_config_order = vim.g.order; vim.g.local_config_after = vim.g.local_after end } })"):format(
+		("yap.setup({ { dir = %q, name = 'local-start', config = function() vim.g.local_config = (vim.g.local_config or 0) + 1; vim.g.local_config_did_init = vim.v.vim_did_init; vim.g.local_config_order = vim.g.order; vim.g.local_config_after = vim.g.local_after end } })"):format(
 			dir
 		),
 		table.concat({
 			"assert(vim.g.order == 'S', 'plugin order ' .. tostring(vim.g.order))",
 			"assert(vim.g.local_after == 1, 'after count ' .. tostring(vim.g.local_after))",
 			"assert(vim.g.local_config == 1, 'config count ' .. tostring(vim.g.local_config))",
-			"assert(vim.g.local_config_order == 'S', 'config ran before plugin/: ' .. tostring(vim.g.local_config_order))",
-			"assert(vim.g.local_config_after == 1, 'config ran before after/plugin/: ' .. tostring(vim.g.local_config_after))",
+			"assert(vim.g.local_config_did_init == 0, 'config did not run during setup(): ' .. tostring(vim.g.local_config_did_init))",
+			"assert(vim.g.local_config_order == nil, 'config ran after plugin/: ' .. tostring(vim.g.local_config_order))",
+			"assert(vim.g.local_config_after == nil, 'config ran after after/plugin/: ' .. tostring(vim.g.local_config_after))",
 			"assert(vim.fn.exists(':LocalCmd') == 2, 'plugin command missing')",
 		}, "\n")
 	)
@@ -1133,6 +1134,47 @@ test("startup: shared after dependency is configured before an eager dependent",
 			"assert(vim.g.shared_after_plugin == 1, 'ft dep plugin count ' .. tostring(vim.g.shared_after_plugin))",
 			"assert(vim.g.shared_after_parent == 1, 'eager parent plugin count ' .. tostring(vim.g.shared_after_parent))",
 			"assert(vim.g.shared_after_order == 'DP', 'config order ' .. tostring(vim.g.shared_after_order))",
+		}, "\n")
+	)
+end)
+
+test("startup: eager config ordering follows dependencies and priority", function()
+	local dep = new_dir("eager-config-order-dep")
+	local parent = new_dir("eager-config-order-parent")
+	local high = new_dir("eager-config-order-high")
+	local low = new_dir("eager-config-order-low")
+	for _, item in ipairs({
+		{ dep, "D" },
+		{ parent, "P" },
+		{ high, "H" },
+		{ low, "L" },
+	}) do
+		write(
+			vim.fs.joinpath(item[1], "plugin/plugin.lua"),
+			("vim.g.eager_config_order_plugin = (vim.g.eager_config_order_plugin or 0) + 1 -- %s\n"):format(item[2])
+		)
+	end
+	run_child(
+		"eager-config-order",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'z-dep', priority = 10, config = function() vim.g.eager_config_order = (vim.g.eager_config_order or '') .. 'D' end },"):format(
+				dep
+			),
+			("  { dir = %q, name = 'a-parent', priority = 100, dependencies = { 'z-dep' }, config = function() vim.g.eager_config_order = (vim.g.eager_config_order or '') .. 'P' end },"):format(
+				parent
+			),
+			("  { dir = %q, name = 'm-high', priority = 80, config = function() vim.g.eager_config_order = (vim.g.eager_config_order or '') .. 'H' end },"):format(
+				high
+			),
+			("  { dir = %q, name = 'n-low', priority = 20, config = function() vim.g.eager_config_order = (vim.g.eager_config_order or '') .. 'L' end },"):format(
+				low
+			),
+			"})",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.eager_config_order == 'DPHL', 'config order ' .. tostring(vim.g.eager_config_order))",
+			"assert(vim.g.eager_config_order_plugin == 4, 'plugin files ' .. tostring(vim.g.eager_config_order_plugin))",
 		}, "\n")
 	)
 end)
@@ -1400,11 +1442,11 @@ test("startup: config receives the loaded plugin table with spec fields", functi
 	)
 end)
 
-test("startup: init runs inside setup(), before the plugin round and config", function()
+test("startup: init runs inside setup(), before config and the plugin round", function()
 	-- lazy.nvim users disable netrw with `vim.g.loaded_netrw` guards that must land before Neovim's
 	-- startup plugin round sources `runtime/plugin/netrwPlugin.vim`. yap runs `init` synchronously in
-	-- setup(), so a global set there is visible to plugin/ files sourced in that round; `config` runs
-	-- after its own plugin/ and after/plugin/ files (load-relative) and sees it too. Locks both halves.
+	-- setup(), then eager `config` synchronously in setup() (before native plugin/ files), so both see
+	-- the init guard before the plugin round sources plugin/ files.
 	local dir = new_dir("guard-order")
 	write(
 		vim.fs.joinpath(dir, "plugin/plugin.lua"),
@@ -1418,7 +1460,7 @@ test("startup: init runs inside setup(), before the plugin round and config", fu
 			"  config = function() vim.g.seq = vim.g.seq .. 'c'; vim.g.guard_at_config = vim.g.guard end } })",
 		}, "\n")):format(dir),
 		table.concat({
-			"assert(vim.g.seq == 'ipc', 'order ' .. tostring(vim.g.seq))",
+			"assert(vim.g.seq == 'icp', 'order ' .. tostring(vim.g.seq))",
 			"assert(vim.g.guard_at_plugin == 'set-in-init', 'plugin saw ' .. tostring(vim.g.guard_at_plugin))",
 			"assert(vim.g.guard_at_config == 'set-in-init', 'config saw ' .. tostring(vim.g.guard_at_config))",
 		}, "\n")
@@ -1445,11 +1487,56 @@ test("startup: eager config runs before the startup buffer is entered", function
 	)
 end)
 
-test("startup: VimEnter finalizer still configures when loadplugins is disabled after setup()", function()
-	-- The after/plugin hook is only sourced while 'loadplugins' is on. If the vimrc turns it off after setup(),
-	-- Neovim never sources native start packages; the VimEnter finalizer still runs config once. That edge is
-	-- documented: config does not run first, the files are simply never sourced. Turning 'loadplugins' off
-	-- before setup() follows the normal plugin -> after/plugin -> config rule (test below).
+test("startup: eager config handlers see startup argv directory and file buffers", function()
+	local dir = new_dir("argv-eager-config")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.argv_eager_plugin = (vim.g.argv_eager_plugin or 0) + 1",
+			"vim.g.argv_eager_order = (vim.g.argv_eager_order or '') .. 'p'",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(dir, "after/plugin/plugin.lua"),
+		table.concat({
+			"vim.g.argv_eager_after = (vim.g.argv_eager_after or 0) + 1",
+			"vim.g.argv_eager_order = (vim.g.argv_eager_order or '') .. 'a'",
+		}, "\n")
+	)
+	local setup = table.concat({
+		("yap.setup({ { dir = %q, name = 'argv-eager', config = function()"):format(dir),
+		"  vim.g.argv_eager_config = (vim.g.argv_eager_config or 0) + 1",
+		"  vim.g.argv_eager_config_did_init = vim.v.vim_did_init",
+		"  vim.g.argv_eager_config_saw_plugin = vim.g.argv_eager_plugin",
+		"  vim.g.argv_eager_order = (vim.g.argv_eager_order or '') .. 'c'",
+		"  vim.api.nvim_create_autocmd('BufEnter', { callback = function() vim.g.argv_eager_bufenter = (vim.g.argv_eager_bufenter or 0) + 1 end })",
+		"  vim.api.nvim_create_autocmd('BufReadPost', { callback = function() vim.g.argv_eager_bufreadpost = (vim.g.argv_eager_bufreadpost or 0) + 1 end })",
+		"end } })",
+	}, "\n")
+	local body = table.concat({
+		"assert(vim.g.argv_eager_config == 1, 'config count ' .. tostring(vim.g.argv_eager_config))",
+		"assert(vim.g.argv_eager_config_did_init == 0, 'config did not run during setup(): ' .. tostring(vim.g.argv_eager_config_did_init))",
+		"assert(vim.g.argv_eager_config_saw_plugin == nil, 'config ran after plugin/: ' .. tostring(vim.g.argv_eager_config_saw_plugin))",
+		"assert(vim.g.argv_eager_order == 'cpa', 'order ' .. tostring(vim.g.argv_eager_order))",
+		"assert(vim.g.argv_eager_plugin == 1, 'plugin count ' .. tostring(vim.g.argv_eager_plugin))",
+		"assert(vim.g.argv_eager_after == 1, 'after count ' .. tostring(vim.g.argv_eager_after))",
+		"assert((vim.g.argv_eager_bufenter or 0) >= 1, 'config BufEnter handler did not see startup buffer')",
+	}, "\n")
+	local startup_dir = new_dir("argv-eager-startup-dir")
+	run_child("argv-eager-dir", setup, body, { startup_dir })
+	local target = vim.fs.joinpath(TMP, "argv-eager-startup-file.txt")
+	write(target, "startup file\n")
+	run_child(
+		"argv-eager-file",
+		setup,
+		body .. "\nassert((vim.g.argv_eager_bufreadpost or 0) >= 1, 'config BufReadPost handler did not see startup file')",
+		{ target }
+	)
+end)
+
+test("startup: eager config already ran when loadplugins is disabled after setup()", function()
+	-- Eager config runs synchronously inside setup() during vimrc. Turning 'loadplugins' off afterwards prevents
+	-- Neovim's native start plugin sourcing, but does not postpone or duplicate the config hook that already ran.
 	local dir = make_local_plugin("late-noplugin", "N")
 	run_child(
 		"late-noplugin",
@@ -1458,22 +1545,23 @@ test("startup: VimEnter finalizer still configures when loadplugins is disabled 
 			"  config = function()",
 			"    vim.g.late_config = (vim.g.late_config or 0) + 1",
 			"    vim.g.late_config_at = vim.v.vim_did_enter",
+			"    vim.g.late_config_did_init = vim.v.vim_did_init",
 			"    vim.g.late_config_saw_plugin = vim.g.order",
 			"  end } })",
 			"vim.go.loadplugins = false",
 		}, "\n")):format(dir),
 		table.concat({
 			"assert(vim.g.late_config == 1, 'config count ' .. tostring(vim.g.late_config))",
-			"assert(vim.g.late_config_at == 1, 'config did not run from the VimEnter finalizer')",
+			"assert(vim.g.late_config_at == 0, 'config did not run during setup()')",
+			"assert(vim.g.late_config_did_init == 0, 'config did not run during init.lua')",
 			"assert(vim.g.late_config_saw_plugin == nil, 'native start plugin was sourced with loadplugins off')",
 		}, "\n")
 	)
 end)
 
-test("startup: eager config runs after its own and other plugins' after/plugin scripts", function()
-	-- Load-relative contract: config never runs before its own plugin/ or after/plugin/ files are sourced. At startup
-	-- it lands after the whole native after/plugin pass too ("pac" for this plugin, and the other plugin's scripts
-	-- have already run), while still before the first startup buffer.
+test("startup: eager config runs in setup before plugin and after/plugin scripts", function()
+	-- Eager startup config runs synchronously inside setup() (vimrc time), before Neovim's native plugin and
+	-- after/plugin rounds: "cpa" for this plugin, and the other plugin's scripts are also still pending at config.
 	local dir = new_dir("config-after-order")
 	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.seq = (vim.g.seq or '') .. 'p'\n")
 	write(vim.fs.joinpath(dir, "after/plugin/plugin.lua"), "vim.g.seq = (vim.g.seq or '') .. 'a'\n")
@@ -1485,17 +1573,18 @@ test("startup: eager config runs after its own and other plugins' after/plugin s
 		(table.concat({
 			"yap.setup({ { dir = %q, name = 'config-after-other' },",
 			"  { dir = %q, name = 'config-after-order', config = function()",
-			"    vim.g.seq = vim.g.seq .. 'c'",
+			"    vim.g.seq = (vim.g.seq or '') .. 'c'",
 			"    vim.g.config_saw_other_plugin = vim.g.other_plugin",
 			"    vim.g.config_saw_other_after = vim.g.other_after",
 			"    vim.g.config_did_enter = vim.v.vim_did_enter",
 			"  end } })",
 		}, "\n")):format(other, dir),
 		table.concat({
-			"assert(vim.g.seq == 'pac', 'order ' .. tostring(vim.g.seq))",
-			"assert(vim.g.config_saw_other_plugin == 1, 'other plugin/ missing at config')",
-			"assert(vim.g.config_saw_other_after == 1, 'other after/plugin missing at config')",
+			"assert(vim.g.seq == 'cpa', 'order ' .. tostring(vim.g.seq))",
+			"assert(vim.g.config_saw_other_plugin == nil, 'other plugin/ ran before config')",
+			"assert(vim.g.config_saw_other_after == nil, 'other after/plugin ran before config')",
 			"assert(vim.g.config_did_enter == 0, 'config ran at VimEnter')",
+			"assert(vim.g.other_plugin == 1 and vim.g.other_after == 1, 'other plugin/after did not run once')",
 		}, "\n")
 	)
 end)
@@ -3162,12 +3251,12 @@ test("status: reports managed and local states and counts missing locals", funct
 	assert(status.summary.missing == #status.missing, "summary missing mismatch")
 end)
 
-test("startup: opts function feeds config=true with auto-detected main", function()
+test("startup: eager opts function feeds config=true with auto-detected main in setup", function()
 	local dir = new_dir("config-true-auto")
 	write(vim.fs.joinpath(dir, "plugin/plugin.lua"), "vim.g.cfg_true_loaded = (vim.g.cfg_true_loaded or 0) + 1\n")
 	write(
 		vim.fs.joinpath(dir, "lua/cfgtrue.lua"),
-		"return { setup = function(opts) vim.g.cfg_true_setup = { x = opts.x, plugin = vim.g.cfg_true_loaded } end }\n"
+		"return { setup = function(opts) vim.g.cfg_true_setup = { x = opts.x, plugin = vim.g.cfg_true_loaded, did_init = vim.v.vim_did_init } end }\n"
 	)
 	run_child(
 		"config-true-auto",
@@ -3181,7 +3270,96 @@ test("startup: opts function feeds config=true with auto-detected main", functio
 		table.concat({
 			"local v = vim.g.cfg_true_setup or {}",
 			"assert(v.x == 13, 'opts x ' .. tostring(v.x))",
-			"assert(v.plugin == 1, 'setup ran before plugin files: ' .. tostring(v.plugin))",
+			"assert(v.did_init == 0, 'config=true setup did not run during setup(): ' .. tostring(v.did_init))",
+			"assert(v.plugin == nil, 'setup ran after plugin files: ' .. tostring(v.plugin))",
+			"assert(vim.g.cfg_true_loaded == 1, 'plugin files did not load once')",
+		}, "\n")
+	)
+end)
+
+test("startup: eager managed start config=true and explicit main resolve modules in setup", function()
+	local auto_repo = new_dir("eager-managed-auto-src")
+	sh({ "git", "init", "-q", "-b", "main" }, auto_repo)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, auto_repo)
+	sh({ "git", "config", "user.name", "yap tests" }, auto_repo)
+	write(
+		vim.fs.joinpath(auto_repo, "plugin/plugin.lua"),
+		"vim.g.ema_plugin = (vim.g.ema_plugin or 0) + 1\nvim.g.ema_order = (vim.g.ema_order or '') .. 'p'\n"
+	)
+	write(
+		vim.fs.joinpath(auto_repo, "after/plugin/plugin.lua"),
+		"vim.g.ema_after = (vim.g.ema_after or 0) + 1\nvim.g.ema_order = (vim.g.ema_order or '') .. 'a'\n"
+	)
+	write(
+		vim.fs.joinpath(auto_repo, "lua/demo.lua"),
+		table.concat({
+			"return { setup = function(opts)",
+			"  local before = vim.g.ema_order or ''",
+			"  vim.g.ema_setup = { x = opts.x, did_init = vim.v.vim_did_init, plugin = vim.g.ema_plugin, order_before = before }",
+			"  vim.g.ema_order = before .. 'c'",
+			"end }",
+		}, "\n")
+	)
+	sh({ "git", "add", "-A" }, auto_repo)
+	sh({ "git", "commit", "-qm", "initial" }, auto_repo)
+
+	local alt_repo = new_dir("eager-managed-alt-src")
+	sh({ "git", "init", "-q", "-b", "main" }, alt_repo)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, alt_repo)
+	sh({ "git", "config", "user.name", "yap tests" }, alt_repo)
+	write(
+		vim.fs.joinpath(alt_repo, "plugin/plugin.lua"),
+		"vim.g.ealt_plugin = (vim.g.ealt_plugin or 0) + 1\nvim.g.ealt_order = (vim.g.ealt_order or '') .. 'p'\n"
+	)
+	write(
+		vim.fs.joinpath(alt_repo, "after/plugin/plugin.lua"),
+		"vim.g.ealt_after = (vim.g.ealt_after or 0) + 1\nvim.g.ealt_order = (vim.g.ealt_order or '') .. 'a'\n"
+	)
+	write(
+		vim.fs.joinpath(alt_repo, "lua/altmain.lua"),
+		table.concat({
+			"return { setup = function(opts)",
+			"  local before = vim.g.ealt_order or ''",
+			"  vim.g.ealt_setup = { y = opts.y, did_init = vim.v.vim_did_init, plugin = vim.g.ealt_plugin, order_before = before }",
+			"  vim.g.ealt_order = before .. 'c'",
+			"end }",
+		}, "\n")
+	)
+	sh({ "git", "add", "-A" }, alt_repo)
+	sh({ "git", "commit", "-qm", "initial" }, alt_repo)
+
+	local pack_dir = vim.fs.joinpath(new_dir("pack-eager-managed-config"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{ url = "file://" .. auto_repo, name = "demo", opts = { x = 21 } },
+		{ url = "file://" .. alt_repo, name = "altplugin", main = "altmain", opts = { y = 34 } },
+	}, opts)
+	local report = yap.sync()
+	assert(#report.installed == 2 and #report.failed == 0, vim.inspect(report))
+
+	run_child(
+		"eager-managed-config-true",
+		table.concat({
+			"yap.setup({",
+			("  { url = 'file://%s', name = 'demo', opts = { x = 21 } },"):format(auto_repo),
+			("  { url = 'file://%s', name = 'altplugin', main = 'altmain', opts = { y = 34 } },"):format(alt_repo),
+			("}, { pack_dir = %q })"):format(pack_dir),
+		}, "\n"),
+		table.concat({
+			"local a = vim.g.ema_setup or {}",
+			"assert(a.x == 21, 'auto opts x ' .. tostring(a.x))",
+			"assert(a.did_init == 0, 'auto setup did not run during setup(): ' .. tostring(a.did_init))",
+			"assert(a.plugin == nil, 'auto setup ran after plugin/: ' .. tostring(a.plugin))",
+			"assert(a.order_before == '', 'auto setup saw plugin/order: ' .. tostring(a.order_before))",
+			"assert(vim.g.ema_plugin == 1 and vim.g.ema_after == 1, 'auto plugin/after counts')",
+			"assert(vim.g.ema_order == 'cpa', 'auto order ' .. tostring(vim.g.ema_order))",
+			"local b = vim.g.ealt_setup or {}",
+			"assert(b.y == 34, 'explicit opts y ' .. tostring(b.y))",
+			"assert(b.did_init == 0, 'explicit setup did not run during setup(): ' .. tostring(b.did_init))",
+			"assert(b.plugin == nil, 'explicit setup ran after plugin/: ' .. tostring(b.plugin))",
+			"assert(b.order_before == '', 'explicit setup saw plugin/order: ' .. tostring(b.order_before))",
+			"assert(vim.g.ealt_plugin == 1 and vim.g.ealt_after == 1, 'explicit plugin/after counts')",
+			"assert(vim.g.ealt_order == 'cpa', 'explicit order ' .. tostring(vim.g.ealt_order))",
 		}, "\n")
 	)
 end)
@@ -4006,6 +4184,52 @@ test("startup: failed reload preserves partial pending hook and early-source pro
 			"assert(vim.g.rollback_partial_config == 1, 'pending config ran again at finalization: ' .. tostring(vim.g.rollback_partial_config))",
 			"assert(vim.g.rollback_partial_ft_replay == 1, 'pending ft replay lost: ' .. tostring(vim.g.rollback_partial_ft_replay))",
 			"assert(vim.g.rollback_partial_new_init == 1, 'new init side effect changed')",
+		}, "\n")
+	)
+end)
+
+test("startup: failed setup after eager config restores old plan and keeps config side effects", function()
+	local old_dir = new_dir("rollback-eager-old")
+	write(
+		vim.fs.joinpath(old_dir, "plugin/plugin.lua"),
+		"vim.g.rollback_eager_old_plugin = (vim.g.rollback_eager_old_plugin or 0) + 1\n"
+	)
+	local new_dir_path = new_dir("rollback-eager-new")
+	write(
+		vim.fs.joinpath(new_dir_path, "plugin/plugin.lua"),
+		"vim.g.rollback_eager_new_plugin = (vim.g.rollback_eager_new_plugin or 0) + 1\n"
+	)
+	local bad_dir = new_dir("rollback-eager-bad-[1]{x},comma")
+	write(vim.fs.joinpath(bad_dir, "plugin/plugin.lua"), "error('eager config rollback boom')\n")
+	local old_pack = vim.fs.joinpath(new_dir("pack-rollback-eager-old"), "pack", "yap")
+	local new_pack = vim.fs.joinpath(new_dir("pack-rollback-eager-new"), "pack", "yap")
+	run_child(
+		"rollback-eager-config",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'rollback-eager-old', config = function() vim.g.rollback_eager_old_config = (vim.g.rollback_eager_old_config or 0) + 1 end } }, { pack_dir = %q })"):format(
+				old_dir,
+				old_pack
+			),
+			"old_compiled = yap.get_compiled()",
+			"local ok, err = pcall(yap.setup, {",
+			("  { dir = %q, name = 'rollback-eager-new', config = function() vim.g.rollback_eager_new_config = (vim.g.rollback_eager_new_config or 0) + 1 end },"):format(
+				new_dir_path
+			),
+			("  { dir = %q, name = 'rollback-eager-bad', config = function() vim.g.rollback_eager_bad_config = (vim.g.rollback_eager_bad_config or 0) + 1 end },"):format(
+				bad_dir
+			),
+			("}, { pack_dir = %q })"):format(new_pack),
+			"assert(not ok and tostring(err):find('eager config rollback boom', 1, true), tostring(err))",
+			"assert(yap.get_compiled() == old_compiled, 'failed setup replaced old plan')",
+			("assert(not vim.o.runtimepath:find(%q, 1, true), 'failed setup leaked new dir rtp')"):format(new_dir_path),
+			("assert(vim.o.runtimepath:find(%q, 1, true), 'failed setup lost old dir rtp')"):format(old_dir),
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.rollback_eager_old_plugin == 1, 'old plugin count ' .. tostring(vim.g.rollback_eager_old_plugin))",
+			"assert(vim.g.rollback_eager_old_config == 1, 'old config count ' .. tostring(vim.g.rollback_eager_old_config))",
+			"assert(vim.g.rollback_eager_new_config == 1, 'new config side effect lost')",
+			"assert(vim.g.rollback_eager_bad_config == 1, 'bad config side effect lost')",
+			"assert(vim.g.rollback_eager_new_plugin == nil, 'failed setup leaked new plugin files')",
 		}, "\n")
 	)
 end)
@@ -6974,7 +7198,37 @@ test("startup: reload does not rerun init or re-emit VeryLazy", function()
 	)
 end)
 
-test("startup: startup reload cancels disabled pending config", function()
+test("startup: startup reload does not rerun eager config", function()
+	local dir = new_dir("reload-eager-config-once")
+	local eager = new_dir("reload-eager-config-once-eager")
+	write(
+		vim.fs.joinpath(eager, "plugin/plugin.lua"),
+		"vim.g.reload_eager_plugin = (vim.g.reload_eager_plugin or 0) + 1\n"
+	)
+	run_child(
+		"reload-eager-config-once",
+		table.concat({
+			"vim.g.reload_init_count = 0",
+			"vim.g.reload_eager_config_count = 0",
+			"yap.setup({",
+			("  { dir = %q, name = 'reload-eager-config-once-eager', config = function() vim.g.reload_eager_config_count = vim.g.reload_eager_config_count + 1 end },"):format(
+				eager
+			),
+			("  { dir = %q, name = 'reload-eager-config-once', lazy = true, init = function() vim.g.reload_init_count = vim.g.reload_init_count + 1 end },"):format(
+				dir
+			),
+			"})",
+			"yap.reload()",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.reload_init_count == 1, 'init count ' .. tostring(vim.g.reload_init_count))",
+			"assert(vim.g.reload_eager_config_count == 1, 'eager config count ' .. tostring(vim.g.reload_eager_config_count))",
+			"assert(vim.g.reload_eager_plugin == 1, 'eager plugin count ' .. tostring(vim.g.reload_eager_plugin))",
+		}, "\n")
+	)
+end)
+
+test("startup: startup reload cancels disabled pending lazy config", function()
 	local dir = new_dir("reload-pending-disabled")
 	write(
 		vim.fs.joinpath(dir, "plugin/plugin.lua"),
@@ -6983,12 +7237,12 @@ test("startup: startup reload cancels disabled pending config", function()
 	run_child(
 		"reload-pending-disabled",
 		table.concat({
-			"yap_pending = nil",
 			"vim.g.reload_pending_old = 0",
 			"vim.g.reload_pending_new = 0",
-			("yap.setup({ { dir = %q, name = 'reload-pending', config = function() vim.g.reload_pending_old = vim.g.reload_pending_old + 1 end } })"):format(
+			("yap.setup({ { dir = %q, name = 'reload-pending', event = 'User YapReloadPending', config = function() vim.g.reload_pending_old = vim.g.reload_pending_old + 1 end } })"):format(
 				dir
 			),
+			"vim.api.nvim_exec_autocmds('User', { pattern = 'YapReloadPending' })",
 			("yap.reload({ { dir = %q, name = 'reload-pending', cond = false, config = function() vim.g.reload_pending_new = vim.g.reload_pending_new + 1 end } })"):format(
 				dir
 			),
@@ -6996,6 +7250,7 @@ test("startup: startup reload cancels disabled pending config", function()
 		table.concat({
 			"assert(vim.g.reload_pending_old == 0, 'old pending config ran')",
 			"assert(vim.g.reload_pending_new == 0, 'new disabled config ran')",
+			"assert(vim.g.reload_pending_plugin == nil, 'disabled pending plugin files were sourced')",
 		}, "\n")
 	)
 end)
@@ -7474,7 +7729,7 @@ test("startup: init callback sees event, command, filetype, key and colorscheme 
 			"assert(vim.g.init_cb_color_after == 1, 'color after ' .. tostring(vim.g.init_cb_color_after))",
 			"assert(vim.g.init_cb_color_config == 1, 'color config ' .. tostring(vim.g.init_cb_color_config))",
 			"assert(vim.g.init_cb_color_module == 'ok', 'color module require ' .. tostring(vim.g.init_cb_color_module))",
-			"assert(vim.g.init_cb_color_order == 'PCAc', 'color order ' .. tostring(vim.g.init_cb_color_order))",
+			"assert(vim.g.init_cb_color_order == 'PCcA', 'color order ' .. tostring(vim.g.init_cb_color_order))",
 		}, "\n")
 	)
 end)
@@ -7881,7 +8136,9 @@ test("startup: eager managed package under special-character pack_dir sources on
 			"yap.setup({",
 			"  { url = 'https://example.invalid/demo', name = 'demo', lazy = false, config = function()",
 			"    vim.g.ems_config = (vim.g.ems_config or 0) + 1",
-			"    vim.g.ems_config_saw = vim.g.ems_plugin .. ':' .. vim.g.ems_after",
+			"    vim.g.ems_config_saw_plugin = vim.g.ems_plugin",
+			"    vim.g.ems_config_saw_after = vim.g.ems_after",
+			"    vim.g.ems_config_req = require('emsmod').v",
 			"    vim.g.ems_order = (vim.g.ems_order or '') .. 'c'",
 			"  end },",
 			"  { url = 'https://example.invalid/nocfg', name = 'nocfg', lazy = false },",
@@ -7893,8 +8150,10 @@ test("startup: eager managed package under special-character pack_dir sources on
 			"assert(vim.g.ems_after == 1, 'after count ' .. tostring(vim.g.ems_after))",
 			"assert(vim.g.ems_config == 1, 'config count ' .. tostring(vim.g.ems_config))",
 			"assert(vim.g.ems_req == 'ok', 'plugin module require ' .. tostring(vim.g.ems_req))",
-			"assert(vim.g.ems_config_saw == '1:1', 'config saw ' .. tostring(vim.g.ems_config_saw))",
-			"assert(vim.g.ems_order == 'PFAc', 'order ' .. tostring(vim.g.ems_order))",
+			"assert(vim.g.ems_config_saw_plugin == nil, 'config saw plugin/: ' .. tostring(vim.g.ems_config_saw_plugin))",
+			"assert(vim.g.ems_config_saw_after == nil, 'config saw after/plugin/: ' .. tostring(vim.g.ems_config_saw_after))",
+			"assert(vim.g.ems_config_req == 'ok', 'config module require ' .. tostring(vim.g.ems_config_req))",
+			"assert(vim.g.ems_order == 'cPFA', 'order ' .. tostring(vim.g.ems_order))",
 			"assert(vim.g.ems_nocfg_plugin == 1, 'nocfg plugin count ' .. tostring(vim.g.ems_nocfg_plugin))",
 			"assert(vim.g.ems_nocfg_ftdetect == 1, 'nocfg ftdetect count ' .. tostring(vim.g.ems_nocfg_ftdetect))",
 			"assert(vim.g.ems_nocfg_after == 1, 'nocfg after count ' .. tostring(vim.g.ems_nocfg_after))",
@@ -8156,7 +8415,7 @@ test("startup: eager local special path plugin requires its module and sources o
 	write(vim.fs.joinpath(dir, "lua/elsmod.lua"), "return { v = 'ok' }\n")
 	run_child(
 		"eager-local-special",
-		("yap.setup({ { dir = %q, name = 'els', lazy = false, config = function() vim.g.els_config = (vim.g.els_config or 0) + 1; vim.g.els_saw = vim.g.els_plugin .. ':' .. vim.g.els_after end } })"):format(
+		("yap.setup({ { dir = %q, name = 'els', lazy = false, config = function() vim.g.els_config = (vim.g.els_config or 0) + 1; vim.g.els_saw_plugin = vim.g.els_plugin; vim.g.els_saw_after = vim.g.els_after; vim.g.els_config_req = require('elsmod').v end } })"):format(
 			dir
 		),
 		table.concat({
@@ -8165,7 +8424,9 @@ test("startup: eager local special path plugin requires its module and sources o
 			"assert(vim.g.els_after == 1, 'after count ' .. tostring(vim.g.els_after))",
 			"assert(vim.g.els_config == 1, 'config count ' .. tostring(vim.g.els_config))",
 			"assert(vim.g.els_req == 'ok', 'plugin require ' .. tostring(vim.g.els_req))",
-			"assert(vim.g.els_saw == '1:1', 'config saw ' .. tostring(vim.g.els_saw))",
+			"assert(vim.g.els_saw_plugin == nil, 'config saw plugin/: ' .. tostring(vim.g.els_saw_plugin))",
+			"assert(vim.g.els_saw_after == nil, 'config saw after/plugin/: ' .. tostring(vim.g.els_saw_after))",
+			"assert(vim.g.els_config_req == 'ok', 'config module require ' .. tostring(vim.g.els_config_req))",
 			("assert(vim.tbl_contains(vim.api.nvim_list_runtime_paths(), %q), 'literal dir missing from runtimepath')"):format(
 				dir
 			),

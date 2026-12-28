@@ -104,11 +104,11 @@ local function ensure_packpath(pack_dir)
 	return false
 end
 
---- Deferred startup `config` hooks run from `after/plugin/yap.lua`. In normal startup that lands after the whole
---- native `plugin/` and `after/plugin/` pass, so `config` is load-relative: never before its own files are sourced,
---- and still before the first startup buffer. That directory has to be on 'runtimepath'; appending it keeps it at
---- the end of the after scan (`:packadd` inserts a package's dirs before the first existing after entry). Best-effort:
---- 'runtimepath' edits or a `:packadd` after the pass can still source later scripts.
+--- Deferred/pending startup hooks and files are finalized from `after/plugin/yap.lua` (eager startup `config`
+--- already runs synchronously inside `setup()`). In normal startup that lands after the whole native `plugin/` and
+--- `after/plugin/` pass, before the first startup buffer. That directory has to be on 'runtimepath'; appending it
+--- keeps it at the end of the after scan (`:packadd` inserts a package's dirs before the first existing after entry).
+--- Best-effort: 'runtimepath' edits or a `:packadd` after the pass can still source later scripts.
 local function ensure_after_plugin_hook()
 	local info = debug.getinfo(1, "S")
 	local source = info and info.source
@@ -185,13 +185,13 @@ function M.compile(specs, opts)
 end
 
 --- Register plugin specifications and the lazy-loading triggers. Safe during startup: no git, no lockfile writes and no
---- network. Eager `start` packages are only placed on 'runtimepath' here; `init` functions run now (synchronously,
---- before Neovim's plugin phase), Neovim sources the plugin files, and yap runs the declared `config` from its own
---- after/plugin hook: after the plugin's own `plugin/` and `after/plugin/` files, and at startup after the whole native
---- pass, before the first buffer is entered, so startup handlers registered there still see that buffer. With
---- `loadplugins` off before `setup()`, eager plugins load and configure immediately in the same order. If it is turned
---- off after `setup()`, the VimEnter finalizer still runs `config` once even though native start packages are never
---- sourced.
+--- network. During vimrc/init.lua, `init` functions run synchronously inside `setup()`, then eager `config` hooks run
+--- synchronously inside `setup()` before Neovim's native plugin round (so handlers they register see `nvim <file|dir>`
+--- startup buffers, while native `plugin/` and `after/plugin/` sourcing stays untouched and happens afterwards). Lazy
+--- `config` hooks still run after trigger activation. With `loadplugins` off before `setup()`, eager plugins are
+--- sourced explicitly and configured inside `setup()` in `plugin/` -> `after/plugin/` -> `config` order. If
+--- `loadplugins` is turned off after `setup()`, eager config already ran once and native start packages are simply
+--- never sourced. Calling `setup()` after startup loads and configures immediately as before.
 ---@param specs YapSpec|YapSpec[]|string
 ---@param opts? YapSetupOpts
 ---@return YapCompiled compiled
