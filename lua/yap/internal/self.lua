@@ -1,6 +1,6 @@
 --- Self-update support. yap itself is often installed with a plain `git clone` into the package root, which makes it
---- an ordinary checkout: `:Yap update` fast-forwards it like any other plugin. Only a clean checkout on the default
---- branch is ever touched; anything else is reported and skipped.
+--- an ordinary checkout: `update(..., { self = true })` opts in to fast-forwarding it like any other plugin (off by
+--- default). Only a clean checkout on the default branch is ever touched; anything else is reported and skipped.
 local M = {}
 
 local uv = vim.uv

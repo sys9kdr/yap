@@ -248,26 +248,14 @@ function M.setup(specs, opts)
 		-- Level 2 points at the direct caller of setup().
 		error("yap.setup: opts must be a table", 2)
 	end
-	if opts.startup_takeover ~= nil and type(opts.startup_takeover) ~= "boolean" then
-		error("yap.setup: startup_takeover must be a boolean", 2)
-	end
-	local takeover = opts.startup_takeover == true
 	local pack_dir = resolve_pack_dir(opts)
 	-- One location for everything yap owns: the lockfile sits in the pack root (Neovim only reads `<root>/start` and
 	-- `<root>/opt` there), so a custom pack_dir moves installations and lock together and no option can desync them.
 	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
 	plan_lib.begin_option_txn()
-	local previous_loadplugins
 	local ok, result = pcall(function()
-		if takeover and vim.v.vim_did_init == 0 and vim.v.vim_did_enter == 0 then
-			-- EXPERIMENTAL opt-in: take ownership of startup plugin sourcing. Neovim's native plugin/ and
-			-- after/plugin/ pass is disabled before load_plugins(); the planner sources each plugin in
-			-- per-plugin plugin/ -> ftdetect/ -> config -> after/plugin order below.
-			previous_loadplugins = vim.go.loadplugins
-			vim.go.loadplugins = false
-		end
 		local added_packpath = ensure_packpath(pack_dir)
-		if vim.v.vim_did_enter == 0 and not takeover then
+		if vim.v.vim_did_enter == 0 then
 			ensure_after_plugin_hook()
 		end
 		-- If user ran `:packloadall` before setup() and setup() added a new packpath, Neovim's load_plugins() will not
@@ -293,7 +281,6 @@ function M.setup(specs, opts)
 			enabled_ok = enabled_ok,
 			cond_ok = cond_ok,
 			packloadall_ran = packloadall_ran,
-			startup_takeover = takeover,
 		})
 		local ok_plan, err = pcall(plan_fn)
 		if not ok_plan then
@@ -303,9 +290,6 @@ function M.setup(specs, opts)
 	end)
 	if not ok then
 		plan_lib.rollback_option_txn()
-		if previous_loadplugins ~= nil then
-			vim.go.loadplugins = previous_loadplugins
-		end
 		error(result, 0)
 	end
 	plan_lib.commit_option_txn()
@@ -358,7 +342,7 @@ end
 
 --- Update installed plugins, keeping the previous installation when checkout/build/replacement fails.
 ---@param names? string[] Restrict to these plugin ids.
----@param opts? { confirm?: boolean, confirm_ui?: boolean, offline?: boolean, force?: boolean, target?: "lockfile", force_pin?: boolean }
+---@param opts? { confirm?: boolean, confirm_ui?: boolean, offline?: boolean, force?: boolean, target?: "lockfile", force_pin?: boolean, self?: boolean }
 ---@return table report
 function M.update(names, opts)
 	if names ~= nil and type(names) ~= "table" then
