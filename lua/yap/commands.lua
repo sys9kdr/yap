@@ -1,39 +1,7 @@
---- Optional `:Yap` command. The Lua API is the real interface (design.md); this is a thin, discoverable shell around it.
---- Nothing registers the command implicitly; call `require("yap.extras").setup()` (default `use_command = true`),
+--- Optional commands. The Lua API is the real interface (design.md); these are thin, discoverable shells around it.
+--- Nothing registers them implicitly; call `require("yap.extras").setup()` (default `use_command = true`),
 --- which runs `M.register()` below.
 local M = {}
-
-local SUBCOMMANDS = { "status", "sync", "update", "clean", "reload" }
-
--- Commands that may precede `:Yap` on the command line. `filter` takes a pattern argument; the rest take none.
-local MODIFIERS = {
-	"silent",
-	"unsilent",
-	"noautocmd",
-	"keepalt",
-	"keepjumps",
-	"keeppatterns",
-	"lockmarks",
-	"keepmarks",
-	"verbose",
-	"vertical",
-	"horizontal",
-	"aboveleft",
-	"belowright",
-	"leftabove",
-	"rightbelow",
-	"topleft",
-	"botright",
-	"tab",
-	"hide",
-	"sandbox",
-	"confirm",
-	"browse",
-	"noswapfile",
-	"legacy",
-	"vim9cmd",
-	"filter",
-}
 
 ---@param candidates string[]
 ---@param prefix string
@@ -62,119 +30,10 @@ local function plugin_ids()
 	return ids
 end
 
---- Split a command line into whitespace-delimited words, honoring simple backslash escapes and quotes.
----@param cmdline string
----@return string[]
-local function split_cmdline(cmdline)
-	local tokens = {}
-	local i, n = 1, #cmdline
-	while i <= n do
-		local c = cmdline:sub(i, i)
-		if c:match("%s") then
-			i = i + 1
-		else
-			local buf = {}
-			while i <= n do
-				c = cmdline:sub(i, i)
-				if c:match("%s") then
-					break
-				end
-				if c == "\\" and i < n then
-					buf[#buf + 1] = cmdline:sub(i + 1, i + 1)
-					i = i + 2
-				elseif c == "'" or c == '"' then
-					local quote = c
-					i = i + 1
-					while i <= n and cmdline:sub(i, i) ~= quote do
-						if quote == '"' and cmdline:sub(i, i) == "\\" and i < n then
-							buf[#buf + 1] = cmdline:sub(i + 1, i + 1)
-							i = i + 2
-						else
-							buf[#buf + 1] = cmdline:sub(i, i)
-							i = i + 1
-						end
-					end
-					if i <= n then
-						i = i + 1
-					end
-				else
-					buf[#buf + 1] = c
-					i = i + 1
-				end
-			end
-			tokens[#tokens + 1] = table.concat(buf)
-		end
-	end
-	return tokens
-end
-
---- Return "arg" for modifiers taking an argument, "mod" for plain modifiers, or nil.
----@param token string
----@return string?
-local function modifier_kind(token)
-	local name = token:gsub("!$", ""):lower()
-	if #name < 2 then
-		return nil
-	end
-	for _, modifier in ipairs(MODIFIERS) do
-		if modifier:sub(1, #name) == name then
-			return modifier == "filter" and "arg" or "mod"
-		end
-	end
-	return nil
-end
-
---- Find the `:Yap` command token after optional leading colon/range and command modifiers.
----@param tokens string[]
----@return integer?
-local function command_index(tokens)
-	if #tokens == 0 then
-		return nil
-	end
-	tokens[1] = tokens[1]:gsub("^:+", "")
-	tokens[1] = tokens[1]:gsub("^[%d%.%$%%'<>%-%,;]+", "")
-	local i = 1
-	while i <= #tokens do
-		local token = tokens[i]
-		if token:gsub("!$", "") == "Yap" then
-			return i
-		end
-		local kind = modifier_kind(token)
-		if kind == "arg" then
-			i = i + 2
-		elseif kind == "mod" then
-			i = i + 1
-		else
-			return nil
-		end
-	end
-	return nil
-end
-
 ---@param arglead string
----@param cmdline string
 ---@return string[]
-function M.complete(arglead, cmdline)
-	local trailing = cmdline:match("%s$") ~= nil
-	local tokens = split_cmdline(cmdline)
-	local index = command_index(tokens)
-	if not index then
-		return {}
-	end
-	local args = {}
-	for i = index + 1, #tokens do
-		args[#args + 1] = tokens[i]
-	end
-	if not trailing and #args > 0 then
-		args[#args] = nil
-	end
-	if #args == 0 then
-		return filter_prefix(SUBCOMMANDS, arglead)
-	end
-	if args[1] == "update" then
-		return filter_prefix(plugin_ids(), arglead)
-	end
-	return {}
+function M.complete_update(arglead)
+	return filter_prefix(plugin_ids(), arglead)
 end
 
 ---@param self_info table
@@ -309,7 +168,7 @@ local function notify_status(status)
 			extra = extra .. (" — error: %s"):format(tostring(self_info.error))
 		end
 		if self_info.state == "behind" then
-			extra = extra .. " — run :Yap update"
+			extra = extra .. " — run :YapUpdate"
 		end
 		lines[#lines + 1] = ("%-24s %-8s %s%s"):format("yap (itself)", "self", self_info.state, extra)
 	end
@@ -337,68 +196,111 @@ end
 
 ---@param api table
 ---@param cmd table
-function M.dispatch(api, cmd)
-	local function run(fn, ...)
-		local ok, err = pcall(fn, ...)
-		if not ok then
-			vim.notify("yap: " .. tostring(err), vim.log.levels.ERROR)
-		end
-	end
+local function run_status(api, _)
+	notify_status(api.status())
+end
 
-	local sub = cmd.fargs[1]
-	if sub == nil then
-		vim.notify("yap: expected one of: " .. table.concat(SUBCOMMANDS, " "), vim.log.levels.WARN)
-		return
-	end
-	if sub == "status" then
-		run(function()
-			notify_status(api.status())
-		end)
-	elseif sub == "sync" then
-		run(function()
-			local report = api.sync({ confirm = not cmd.bang, force = cmd.bang })
-			notify_report(report, vim.log.levels.INFO)
-		end)
-	elseif sub == "update" then
-		run(function()
-			local names = vim.list_slice(cmd.fargs, 2)
-			local report = api.update(#names > 0 and names or nil, {
-				confirm = not cmd.bang,
-				force = cmd.bang,
-			})
-			notify_report(report, vim.log.levels.INFO)
-		end)
-	elseif sub == "clean" then
-		run(function()
-			local report = api.clean({ dry_run = not cmd.bang })
-			notify_report(report, vim.log.levels.INFO)
-		end)
-	elseif sub == "reload" then
-		run(function()
-			local report = api.reload()
-			if report then
-				vim.notify("yap: reloaded the plan", vim.log.levels.INFO)
-			end
-		end)
-	else
-		vim.notify("yap: unknown subcommand '" .. sub .. "'", vim.log.levels.WARN)
+---@param api table
+---@param cmd table
+local function run_sync(api, cmd)
+	notify_report(api.sync({ confirm = not cmd.bang, force = cmd.bang }), vim.log.levels.INFO)
+end
+
+---@param api table
+---@param cmd table
+local function run_update(api, cmd)
+	local names = cmd.fargs or {}
+	notify_report(
+		api.update(#names > 0 and names or nil, {
+			confirm = not cmd.bang,
+			force = cmd.bang,
+		}),
+		vim.log.levels.INFO
+	)
+end
+
+---@param api table
+---@param cmd table
+local function run_clean(api, cmd)
+	notify_report(api.clean({ dry_run = not cmd.bang }), vim.log.levels.INFO)
+end
+
+---@param api table
+---@param cmd table
+local function run_reload(api, _)
+	local report = api.reload()
+	if report then
+		vim.notify("yap: reloaded the plan", vim.log.levels.INFO)
 	end
 end
 
---- Register the `:Yap` user command. Idempotent.
----@param api? table The public `yap` module; defaults to requiring it at invocation time (no require cycle).
-function M.register(api)
-	if vim.fn.exists(":Yap") ~= 0 then
-		return
-	end
-	vim.api.nvim_create_user_command("Yap", function(cmd)
-		M.dispatch(api or require("yap"), cmd)
-	end, {
+local COMMANDS = {
+	YapStatus = {
+		nargs = 0,
+		bang = false,
+		desc = "yap: print package status",
+		run = run_status,
+	},
+	YapSync = {
+		nargs = 0,
+		bang = true,
+		desc = "yap: install missing plugins (bang skips confirmation)",
+		run = run_sync,
+	},
+	YapUpdate = {
 		nargs = "*",
 		bang = true,
-		complete = M.complete,
-		desc = "yap: native package manager (status/sync/update/clean/reload)",
-	})
+		desc = "yap: update plugins (bang skips confirmation)",
+		complete = function(arglead, _, _)
+			return M.complete_update(arglead)
+		end,
+		run = run_update,
+	},
+	YapClean = {
+		nargs = 0,
+		bang = true,
+		desc = "yap: preview undeclared managed plugins (bang removes them)",
+		run = run_clean,
+	},
+	YapReload = {
+		nargs = 0,
+		bang = false,
+		desc = "yap: rebuild the load plan from the last setup()",
+		run = run_reload,
+	},
+}
+
+--- Run one registered command by name. Exposed so tests and user wrappers can dispatch without registering commands.
+---@param name string
+---@param api? table
+---@param cmd? table
+function M.run(name, api, cmd)
+	local def = COMMANDS[name]
+	if not def then
+		error(("unknown yap command %q"):format(tostring(name)), 0)
+	end
+	cmd = cmd or {}
+	local ok, err = pcall(def.run, api or require("yap"), cmd)
+	if not ok then
+		vim.notify("yap: " .. tostring(err), vim.log.levels.ERROR)
+	end
+end
+
+--- Register the `:YapStatus`, `:YapSync`, `:YapUpdate`, `:YapClean` and `:YapReload` user commands. Idempotent.
+---@param api? table The public `yap` module; defaults to requiring it at invocation time (no require cycle).
+function M.register(api)
+	for name, def in pairs(COMMANDS) do
+		if vim.fn.exists(":" .. name) == 0 then
+			vim.api.nvim_create_user_command(name, function(cmd)
+				M.run(name, api, cmd)
+			end, {
+				nargs = def.nargs,
+				bang = def.bang,
+				complete = def.complete,
+				desc = def.desc,
+			})
+		end
+	end
 end
 
 return M

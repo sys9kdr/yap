@@ -2062,7 +2062,7 @@ test("startup: disabled managed start package still sourced natively (documented
 	)
 end)
 
-test("extras: setup() registers no command; yap.extras.setup() registers :Yap once by default", function()
+test("extras: setup() registers no command; yap.extras.setup() registers Yap* commands once by default", function()
 	local repo = make_repo("extras", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-extras"), "pack", "yap")
 	local opts = setup_opts(pack_dir)
@@ -2073,29 +2073,30 @@ test("extras: setup() registers no command; yap.extras.setup() registers :Yap on
 		"extras",
 		("yap.setup({ { url = 'file://%s', name = 'demo' } }, { pack_dir = %q })"):format(repo, pack_dir),
 		table.concat({
-			"assert(vim.fn.exists(':Yap') == 0, 'setup() must not register :Yap')",
+			"assert(vim.fn.exists(':Yap') == 0 and vim.fn.exists(':YapStatus') == 0, 'setup() must not register commands')",
 			"local api = require('yap')",
 			"local calls = {}",
 			"api.status = function() calls[#calls + 1] = 'status'; return { plugins = {}, summary = {} } end",
-			"api.sync = function(opts) calls[#calls + 1] = 'sync'; assert(opts.confirm == true and opts.force == false, 'sync opts: ' .. vim.inspect(opts)); return { installed = {} } end",
-			"api.update = function(names) calls[#calls + 1] = 'update:' .. table.concat(names or {}, ','); return { updated = {} } end",
-			"api.clean = function(opts) calls[#calls + 1] = 'clean'; assert(opts.dry_run == true, 'clean opts: ' .. vim.inspect(opts)); return { removed = {}, would_remove = {} } end",
+			"api.sync = function(opts) calls[#calls + 1] = 'sync:' .. tostring(opts.confirm); assert(opts.confirm == (not opts.force), 'sync opts: ' .. vim.inspect(opts)); return { installed = {} } end",
+			"api.update = function(names, opts) calls[#calls + 1] = 'update:' .. table.concat(names or {}, ','); assert(opts.confirm == true and opts.force == false, 'update opts: ' .. vim.inspect(opts)); return { updated = {} } end",
+			"api.clean = function(opts) calls[#calls + 1] = 'clean:' .. tostring(opts.dry_run); return { removed = {}, would_remove = {}, dry_run = opts.dry_run } end",
 			"api.reload = function() calls[#calls + 1] = 'reload'; return { diagnostics = {} } end",
 			"require('yap.extras').setup({ use_command = false })",
-			"assert(vim.fn.exists(':Yap') == 0, 'use_command=false must skip :Yap')",
+			"assert(vim.fn.exists(':YapStatus') == 0, 'use_command=false must skip commands')",
 			"require('yap.extras').setup()",
 			"require('yap.extras').setup({ use_command = true })",
-			"assert(vim.fn.exists(':Yap') == 2, ':Yap registered after extras.setup()')",
+			"for _, name in ipairs({ 'YapStatus', 'YapSync', 'YapUpdate', 'YapClean', 'YapReload' }) do assert(vim.fn.exists(':' .. name) == 2, name .. ' not registered') end",
+			"assert(vim.api.nvim_get_commands({})['Yap'] == nil, 'built-in :Yap subcommand must not be registered')",
 			"local ok, err = pcall(require('yap.extras').setup, { use_command = 'yes' })",
 			"assert(not ok and tostring(err):find('use_command', 1, true), 'invalid use_command accepted')",
-			-- no subcommand: warns, must not error
-			"vim.cmd('Yap')",
-			"vim.cmd('Yap status')",
-			"vim.cmd('Yap sync')",
-			"vim.cmd('Yap update demo')",
-			"vim.cmd('Yap clean')",
-			"vim.cmd('Yap reload')",
-			"assert(table.concat(calls, ',') == 'status,sync,update:demo,clean,reload', 'dispatched: ' .. table.concat(calls, ','))",
+			"vim.cmd('YapStatus')",
+			"vim.cmd('YapSync')",
+			"vim.cmd('YapSync!')",
+			"vim.cmd('YapUpdate demo')",
+			"vim.cmd('YapClean')",
+			"vim.cmd('YapClean!')",
+			"vim.cmd('YapReload')",
+			"assert(table.concat(calls, ',') == 'status,sync:true,sync:false,update:demo,clean:true,clean:false,reload', 'dispatched: ' .. table.concat(calls, ','))",
 		}, "\n")
 	)
 end)
@@ -6899,45 +6900,19 @@ local function capture_notify(fn)
 	return calls
 end
 
-test("commands: completion handles modifiers, bang and update plugin names", function()
+test("commands: update completion lists plugin names", function()
 	local commands = require("yap.commands")
 	local pack_dir = vim.fs.joinpath(new_dir("pack-commands-complete"), "pack", "yap")
 	yap.setup({ { "author/alpha" }, { "author/beta" } }, { pack_dir = pack_dir })
-	local subcommands = { "status", "sync", "update", "clean", "reload" }
 	local plugins = { "alpha", "beta" }
 
 	local function expect(actual, expected, label)
 		assert(vim.deep_equal(actual, expected), label .. ": " .. vim.inspect(actual))
 	end
 
-	expect(commands.complete("", "Yap "), subcommands, "plain subcommands")
-	expect(commands.complete("up", "Yap up"), { "update" }, "plain subcommand prefix")
-	expect(commands.complete("", "Yap update "), plugins, "plain update names")
-	expect(commands.complete("a", "Yap update a"), { "alpha" }, "plain update name prefix")
-
-	for _, prefix in ipairs({
-		":silent Yap ",
-		":silent! Yap ",
-		":noautocmd Yap ",
-		"Yap! ",
-		":silent Yap! ",
-	}) do
-		expect(commands.complete("", prefix), subcommands, "subcommands after " .. prefix)
-	end
-
-	for _, prefix in ipairs({
-		":silent Yap update ",
-		":silent! Yap update ",
-		":noautocmd Yap update ",
-		"Yap! update ",
-		":silent Yap! update ",
-		":filter /alpha/ Yap update ",
-	}) do
-		expect(commands.complete("", prefix), plugins, "update names after " .. prefix)
-	end
-
-	expect(commands.complete("a", ":silent Yap update a"), { "alpha" }, "update prefix after modifier")
-	expect(commands.complete("", ":silent Yap status "), {}, "no names after status")
+	expect(commands.complete_update(""), plugins, "all update names")
+	expect(commands.complete_update("a"), { "alpha" }, "update name prefix")
+	expect(commands.complete_update("z"), {}, "no update name match")
 end)
 
 test("commands: update report renders self states and avoids contradictory output", function()
@@ -6945,13 +6920,13 @@ test("commands: update report renders self states and avoids contradictory outpu
 	local function dispatch_update(report, bang)
 		bang = bang == true
 		local calls = capture_notify(function()
-			commands.dispatch({
+			commands.run("YapUpdate", {
 				update = function(names, opts)
 					assert(names == nil, "unexpected names: " .. vim.inspect(names))
 					assert(opts.confirm == not bang and opts.force == bang, "update opts: " .. vim.inspect(opts))
 					return report
 				end,
-			}, { fargs = { "update" }, bang = bang })
+			}, { fargs = {}, bang = bang })
 		end)
 		assert(#calls == 1, "expected one notification: " .. vim.inspect(calls))
 		return calls[1]
@@ -7065,11 +7040,11 @@ test("commands: status summary includes errors, unmanaged and error detail", fun
 		summary = { total = 2, installed = 2, missing = 0, mismatch = 0, errors = 1, stale = 0, warnings = 2 },
 	}
 	local calls = capture_notify(function()
-		commands.dispatch({
+		commands.run("YapStatus", {
 			status = function()
 				return status
 			end,
-		}, { fargs = { "status" }, bang = false })
+		}, {})
 	end)
 	assert(#calls == 1, "expected one notification: " .. vim.inspect(calls))
 	local msg = calls[1].msg
@@ -7087,7 +7062,7 @@ test("commands: status summary includes errors, unmanaged and error detail", fun
 	assert(contains(msg, "warnings 2"), msg)
 
 	local fallback_calls = capture_notify(function()
-		commands.dispatch({
+		commands.run("YapStatus", {
 			status = function()
 				return {
 					plugins = {},
@@ -7096,7 +7071,7 @@ test("commands: status summary includes errors, unmanaged and error detail", fun
 					summary = { total = 0, installed = 0, missing = 0, mismatch = 0, stale = 0 },
 				}
 			end,
-		}, { fargs = { "status" }, bang = false })
+		}, {})
 	end)
 	assert(contains(fallback_calls[1].msg, "errors 1"), fallback_calls[1].msg)
 end)
@@ -7106,12 +7081,12 @@ test("commands: clean previews unless bang and sync! skips confirmation", functi
 	local sync_opts = {}
 	for _, bang in ipairs({ false, true }) do
 		local calls = capture_notify(function()
-			commands.dispatch({
+			commands.run("YapSync", {
 				sync = function(opts)
 					sync_opts[bang and "bang" or "plain"] = opts
 					return { installed = {} }
 				end,
-			}, { fargs = { "sync" }, bang = bang })
+			}, { fargs = {}, bang = bang })
 		end)
 		assert(#calls == 1, "expected one notification: " .. vim.inspect(calls))
 	end
@@ -7130,18 +7105,18 @@ test("commands: clean previews unless bang and sync! skips confirmation", functi
 	local beta_dir = vim.fs.joinpath(pack_dir, "start/beta")
 
 	local preview_calls = capture_notify(function()
-		commands.dispatch(yap, { fargs = { "clean" }, bang = false })
+		commands.run("YapClean", yap, { fargs = {}, bang = false })
 	end)
 	assert(#preview_calls == 1, vim.inspect(preview_calls))
 	assert(contains(preview_calls[1].msg, "would remove 1: beta"), preview_calls[1].msg)
-	assert(vim.fn.isdirectory(beta_dir) == 1, ":Yap clean deleted instead of previewing")
+	assert(vim.fn.isdirectory(beta_dir) == 1, ":YapClean deleted instead of previewing")
 
 	local clean_calls = capture_notify(function()
-		commands.dispatch(yap, { fargs = { "clean" }, bang = true })
+		commands.run("YapClean", yap, { fargs = {}, bang = true })
 	end)
 	assert(#clean_calls == 1, vim.inspect(clean_calls))
 	assert(contains(clean_calls[1].msg, "removed 1: beta"), clean_calls[1].msg)
-	assert(vim.fn.isdirectory(beta_dir) == 0, ":Yap clean! did not delete")
+	assert(vim.fn.isdirectory(beta_dir) == 0, ":YapClean! did not delete")
 end)
 
 ---------------------------------------------------------------------------

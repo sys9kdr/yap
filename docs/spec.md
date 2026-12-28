@@ -8,7 +8,8 @@ from lazy.nvim see [Known differences](known-differences.md).
 ## Public API
 
 The Lua API is the real interface; `setup()` registers no user commands. Opt in to the optional
-`:Yap` command with `require("yap.extras").setup()`.
+`:YapStatus`, `:YapSync`, `:YapUpdate`, `:YapClean` and `:YapReload` commands with
+`require("yap.extras").setup()`.
 
 ### `setup(specs, opts?)`
 
@@ -47,11 +48,11 @@ checkout). Missing or stale metadata is repaired only when HEAD satisfies the de
 constraint. Directories not recorded in yap's lockfile are only adopted when their origin matches
 the declared source; foreign directories are reported and left untouched. Failures are reported
 per plugin, while successful installs still update the lockfile and manifest. With
-`confirm = true`, cancelling returns `{ cancelled = true, ... }`. The `:Yap sync!` command skips
+`confirm = true`, cancelling returns `{ cancelled = true, ... }`. The `:YapSync!` command skips
 confirmation.
 
 yap never clones during startup: after `git clone`-ing yap and declaring specs, run
-`require("yap").sync()` (or `:Yap sync` after registering the optional command) once to populate
+`require("yap").sync()` (or `:YapSync` after registering the optional commands) once to populate
 the package root. Startup then only warns about missing plugins
 (`plugin <id> is not installed; run require('yap').sync()`) instead of installing them, which
 keeps `setup()` free of network work and process spawning.
@@ -95,7 +96,7 @@ Useful options:
 - `force_pin = true` — update plugins declared with `pin = true` too.
 - `self = true` — include yap's own checkout in the self-update check described under
   [Installation](../README.md#installation). Self-update is opt-in; it is skipped unless
-  `self = true` is passed (in `setup()` options or per call). `:Yap update!` still skips
+  `self = true` is passed (in `setup()` options or per call). `:YapUpdate!` still skips
   confirmation.
 
 The report gains a `self` field when a self-update was attempted, describing what happened to
@@ -111,7 +112,7 @@ that yap did not install are never touched, even under the same package root.
 
 The default API call is destructive. With `dry_run = true`, `clean()` previews what would be
 removed without deleting anything. Returns a report with `removed = { "plugin-a" }` (or the
-corresponding preview when `dry_run = true`). The `:Yap clean` command previews; `:Yap clean!`
+corresponding preview when `dry_run = true`). The `:YapClean` command previews; `:YapClean!`
 deletes.
 
 ### `status()`
@@ -188,7 +189,7 @@ Set `confirm_ui = true` in `setup()` (or per call in `update(..., { confirm_ui =
 buffer instead of the legacy `vim.fn.confirm` prompt. The buffer opens in a separate tabpage and
 shows pending updates/installs/relocations, revision before/after and labels, source, self-update
 details and failures. `:write` accepts, `:quit`/closing the window cancels, and `]]`/`[[` jump
-between item sections. `:Yap sync!` and `:Yap update!` skip confirmation. With no UI attached it
+between item sections. `:YapSync!` and `:YapUpdate!` skip confirmation. With no UI attached it
 falls back to the existing auto-accept behavior; the default (without `confirm_ui`) is unchanged.
 
 The former experimental `startup_takeover` option has been removed from core; yap always keeps
@@ -363,31 +364,52 @@ work through the runtime fallback. `status()` reports missing, invalid or stale 
 
 ## Commands
 
-`:Yap` is not registered by default; the Lua API is the interface. To get the command, opt in
+The commands are not registered by default; the Lua API is the interface. To get them, opt in
 after `setup()`:
 
 ```lua
-require("yap.extras").setup() -- registers :Yap; idempotent (use_command defaults to true)
--- To skip registering :Yap: require("yap.extras").setup({ use_command = false })
+require("yap.extras").setup() -- registers the Yap* commands; idempotent (use_command defaults to true)
+-- To skip registering commands: require("yap.extras").setup({ use_command = false })
 ```
 
 ```vim
-:Yap status             " print a summary table
-:Yap sync               " install missing plugins (asks for confirmation)
-:Yap sync!              " install missing plugins without confirmation
-:Yap update [name ...]  " update all or named plugins; ! skips confirmation
-:Yap clean              " preview removal of undeclared managed plugins
-:Yap clean!             " remove undeclared managed plugins
-:Yap reload             " rebuild the plan from the last setup()
+:YapStatus              " print a summary table
+:YapSync                " install missing plugins (asks for confirmation)
+:YapSync!               " install missing plugins without confirmation
+:YapUpdate [name ...]   " update all or named plugins; ! skips confirmation
+:YapClean               " preview removal of undeclared managed plugins
+:YapClean!              " remove undeclared managed plugins
+:YapReload              " rebuild the plan from the last setup()
 ```
 
-`:Yap status` prints each declared plugin (including error details), stale lock entries, yap's own
+yap deliberately ships separate commands instead of a `:Yap` subcommand dispatcher. Users who
+prefer subcommands can wrap the API themselves, for example:
+
+```lua
+vim.api.nvim_create_user_command("Yap", function(cmd)
+  local sub = cmd.fargs[1]
+  if sub == "status" then
+    require("yap.commands").run("YapStatus")
+  elseif sub == "sync" then
+    require("yap.commands").run("YapSync", nil, cmd)
+  elseif sub == "update" then
+    require("yap.commands").run("YapUpdate", nil, { fargs = vim.list_slice(cmd.fargs, 2), bang = cmd.bang })
+  elseif sub == "clean" then
+    require("yap.commands").run("YapClean", nil, cmd)
+  elseif sub == "reload" then
+    require("yap.commands").run("YapReload")
+  end
+end, { nargs = "+", bang = true, complete = function(arglead, line)
+  return require("yap.commands").complete_update(arglead)
+end })
+```
+
+`:YapStatus` prints each declared plugin (including error details), stale lock entries, yap's own
 checkout state, warnings and a summary with installed, missing, mismatch, stale, errors and
-unmanaged counts. `:Yap update` reports installed, updated, unchanged and failed plugins plus yap's
+unmanaged counts. `:YapUpdate` reports installed, updated, unchanged and failed plugins plus yap's
 self-update result when enabled (`updated`, `up-to-date`, or a `skipped-*` state such as
 `skipped-dirty`, `skipped-off-branch`, `skipped-diverged`, `skipped-offline` or
-`skipped-no-remote-ref`). Completion understands command modifiers and `!`, and completes declared
-plugin names after `:Yap update`.
+`skipped-no-remote-ref`). Completion completes declared plugin names after `:YapUpdate`.
 
 ## Development and audits
 

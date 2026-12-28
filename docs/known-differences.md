@@ -69,8 +69,8 @@ The experimental `startup_takeover` option has been removed from core. yap never
 - Self-update of yap's own checkout is opt-in with `self = true`; `update()` skips it by default.
   `status()` still reports yap's offline checkout state by default.
 - `clean()` defaults to destructive when called through the Lua API, with `dry_run = true` for a
-  preview. The command is safer by default: `:Yap clean` previews and `:Yap clean!` deletes.
-- `:Yap sync` asks for confirmation and `:Yap sync!` skips it; `:Yap update!` also skips
+  preview. The command is safer by default: `:YapClean` previews and `:YapClean!` deletes.
+- `:YapSync` asks for confirmation and `:YapSync!` skips it; `:YapUpdate!` also skips
   confirmation.
 - `status()` includes `warnings` for manifest missing/invalid/stale conditions, temporary/backup
   leftovers and orphan package directories.

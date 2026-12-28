@@ -43,9 +43,9 @@ require("yap").setup({
   },
 })
 
--- Optional: register the :Yap user command (use_command defaults to true)
+-- Optional: register :YapStatus/:YapSync/:YapUpdate/:YapClean/:YapReload (use_command defaults to true)
 require("yap.extras").setup()
--- To skip registering the command: require("yap.extras").setup({ use_command = false })
+-- To skip registering the commands: require("yap.extras").setup({ use_command = false })
 ```
 
 `setup()` only plans and registers triggers. It never clones, fetches or writes the lockfile.
@@ -55,7 +55,7 @@ Install missing plugins explicitly:
 require("yap").sync()
 ```
 
-The optional `:Yap sync` command does the same once you have registered it (see
+The optional `:YapSync` command does the same once you have registered it (see
 [Commands](#commands)).
 
 yap clones complete repositories and submodules (no partial/promisor clones), so installation,
@@ -69,7 +69,8 @@ and skipped. `status()` still reports yap's offline self state by default.
 ## Public API
 
 The Lua API is the real interface; `setup()` registers no user commands. Opt in to the optional
-`:Yap` command with `require("yap.extras").setup()`.
+`:YapStatus`, `:YapSync`, `:YapUpdate`, `:YapClean` and `:YapReload` commands with
+`require("yap.extras").setup()`.
 
 - `setup(specs, opts?)` — normalizes specs, registers lazy triggers and puts installed packages
   in place. Safe during startup; transactional on failure.
@@ -133,22 +134,43 @@ builds, identity/layout, lockfile and manifest details, and
 
 ## Commands
 
-`:Yap` is not registered by default; the Lua API is the interface. To get the command, opt in
+The commands are not registered by default; the Lua API is the interface. To get them, opt in
 after `setup()`:
 
 ```lua
-require("yap.extras").setup() -- registers :Yap; idempotent (use_command defaults to true)
--- To skip registering :Yap: require("yap.extras").setup({ use_command = false })
+require("yap.extras").setup() -- registers the Yap* commands; idempotent (use_command defaults to true)
+-- To skip registering commands: require("yap.extras").setup({ use_command = false })
 ```
 
 ```vim
-:Yap status             " print a summary table
-:Yap sync               " install missing plugins (asks for confirmation)
-:Yap sync!              " install missing plugins without confirmation
-:Yap update [name ...]  " update all or named plugins; ! skips confirmation
-:Yap clean              " preview removal of undeclared managed plugins
-:Yap clean!             " remove undeclared managed plugins
-:Yap reload             " rebuild the plan from the last setup()
+:YapStatus              " print a summary table
+:YapSync                " install missing plugins (asks for confirmation)
+:YapSync!               " install missing plugins without confirmation
+:YapUpdate [name ...]   " update all or named plugins; ! skips confirmation
+:YapClean               " preview removal of undeclared managed plugins
+:YapClean!              " remove undeclared managed plugins
+:YapReload              " rebuild the plan from the last setup()
+```
+
+yap deliberately ships separate commands instead of a `:Yap` subcommand dispatcher. Users who
+prefer subcommands can wrap the API themselves, for example:
+
+```lua
+vim.api.nvim_create_user_command("Yap", function(cmd)
+  local commands = require("yap.commands")
+  local sub = cmd.fargs[1]
+  if sub == "status" then
+    commands.run("YapStatus")
+  elseif sub == "sync" then
+    commands.run("YapSync", nil, cmd)
+  elseif sub == "update" then
+    commands.run("YapUpdate", nil, { fargs = vim.list_slice(cmd.fargs, 2), bang = cmd.bang })
+  elseif sub == "clean" then
+    commands.run("YapClean", nil, cmd)
+  elseif sub == "reload" then
+    commands.run("YapReload")
+  end
+end, { nargs = "+", bang = true })
 ```
 
 See [docs/spec.md](docs/spec.md#commands) for command output, completion and confirmation UI

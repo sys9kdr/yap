@@ -90,8 +90,9 @@ for package paths whose literal `$`/glob characters Neovim's native runtime look
 The public interface consists of Lua functions.
 
 The Lua API is the primary interface; `setup()` registers no user command.
-`require("yap.extras").setup()` opts in to the optional `:Yap` command (`use_command` defaults to
-`true`; `{ use_command = false }` opts out).
+`require("yap.extras").setup()` opts in to the optional `:YapStatus`, `:YapSync`, `:YapUpdate`,
+`:YapClean` and `:YapReload` commands (`use_command` defaults to `true`; `{ use_command = false }`
+opts out).
 
 ### `setup(specs, opts?)`
 

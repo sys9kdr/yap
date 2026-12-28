@@ -5,8 +5,8 @@
 --- to enabled when this module is set up.
 local M = {}
 
---- Register the `:Yap` user command (status/sync/update/clean/reload). Idempotent; safe on every startup and after
---- `:Yap reload`. Requires setup() to have run for the command to do anything useful.
+--- Register the `:YapStatus`, `:YapSync`, `:YapUpdate`, `:YapClean` and `:YapReload` user commands. Idempotent;
+--- safe on every startup and after `:YapReload`. Requires setup() to have run for the commands to do anything useful.
 ---@param opts? YapExtrasOpts
 function M.setup(opts)
 	if opts ~= nil and type(opts) ~= "table" then

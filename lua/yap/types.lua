@@ -22,7 +22,7 @@
 ---@field dev? YapDevOpts Dev checkout probing options.
 
 ---@class YapExtrasOpts
----@field use_command? boolean Register the `:Yap` user command (default true).
+---@field use_command? boolean Register the `:YapStatus`/`:YapSync`/`:YapUpdate`/`:YapClean`/`:YapReload` commands (default true).
 
 ---@class YapLastSetup
 ---@field specs YapSpec[]|YapSpec|string
