@@ -847,9 +847,8 @@ Optional integrations were also added without changing default startup cost or r
   legacy `vim.fn.confirm` unchanged);
 - opt-in `yap.extras.rockspec` build function (lazy module; `luarocks make` via argv list, default
   `deps_mode = "none"`, offline forces `none`);
-- experimental opt-in `startup_takeover = true` prototype (lazy `internal.startup_takeover`;
-  per-plugin `plugin/ -> ftdetect/ -> config -> after/plugin/` order; currently covers declared
-  specs only, so it remains opt-in and is not enabled by default).
+- the experimental opt-in `startup_takeover = true` prototype was subsequently removed from
+  core; yap always keeps Neovim's native plugin pass.
 
 Default startup remains native `loadplugins`, with require graph `yap`, `yap.plan`, `yap.spec`
 and 238 tests passing.

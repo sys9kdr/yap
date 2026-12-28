@@ -154,15 +154,17 @@ legacy `vim.fn.confirm` prompt with a `vim.pack.update`-style confirmation buffe
 accepts, `:quit` cancels, `]]`/`[[` navigate pending items); default behavior is unchanged.
 
 When yap itself was installed as a git clone (the documented layout), `update()`
-also fast-forwards yap's own checkout, but only from a clean tree on the default
-branch and only when the move is a true fast-forward; ahead/diverged and other
-non-fast-forward states are reported and skipped. `self = false` opts out.
+can fast-forward yap's own checkout when `self = true` is opted in, but only from a
+clean tree on the default branch and only when the move is a true fast-forward;
+ahead/diverged and other non-fast-forward states are reported and skipped.
+Self-update is skipped by default.
 
-### `clean()`
+### `clean(opts?)`
 
 Remove installed plugins no longer present in the desired specification.
 
-Only yap-managed installations are eligible for removal.
+Only yap-managed installations are eligible for removal. The API is destructive by
+default; `dry_run = true` previews the removals without deleting anything.
 
 ### `status()`
 
@@ -175,7 +177,9 @@ Possible information:
 - Lockfile source/revision mismatches and stale lock entries.
 - Failed installations and invalid checkouts.
 - yap's own offline checkout state (`up-to-date`, `behind`, `ahead`, `diverged`, `dirty`,
-  `off-branch`, `no-remote-ref` or error).
+  `off-branch`, `no-remote-ref` or error), reported by default even though self-update is opt-in.
+- Warnings for manifest missing/invalid/stale conditions, temp/backup leftovers and orphan
+  directories.
 - Summary counts.
 
 The API is offline (no fetch) and should return structured Lua data rather than requiring users to
@@ -398,12 +402,8 @@ sequences that never source the hook (`loadplugins` disabled after `setup()`, or
 missing from 'runtimepath'). If `loadplugins` is turned off after `setup()`, Neovim never sources
 native start packages; the finalizer still runs their `config` once.
 
-An experimental opt-in `startup_takeover = true` instead disables Neovim's native plugin pass during
-`init.lua` and lets yap source declared plugins itself in per-plugin
-`plugin/ -> ftdetect/ -> config -> after/plugin/` order (with `loadplugins`/plan rollback on setup
-failure). It currently covers yap-declared specs only; unmanaged `pack/*/start` packages and
-non-pack runtime plugin directories are not scanned in takeover mode, so it remains opt-in and
-does not change the default contract.
+The experimental `startup_takeover` option has been removed from core. yap never disables
+Neovim's native plugin pass itself; the default contract above is the only loading mode.
 
 ### Reload and startup trigger replay
 
@@ -724,7 +724,7 @@ The startup path should primarily consist of:
 
 The hot require path is limited to `yap`, `yap.spec` and `yap.plan` (enforced by the startup
 audit); cold modules such as installer, git, lock, manifest, diag, dispatch and optional
-confirm_ui/rockspec/startup_takeover integrations load lazily. `make perf-audit` separately guards
+confirm_ui/rockspec integrations load lazily. `make perf-audit` separately guards
 cold-start compile/setup/plan timings and scaling with generous offline budgets.
 
 ### Caching
