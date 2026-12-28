@@ -212,6 +212,7 @@ require("yap").setup(specs, {
   confirm_ui = false,  -- opt-in buffer confirmation UI for update/sync (requires a UI)
   offline = false,     -- never touch the network
   force = false,       -- skip update confirmation
+  -- startup_takeover = false, -- EXPERIMENTAL opt-in takeover (see Loading model)
   dev = { path = "~/projects", patterns = { "my-org/" }, fallback = false },
 })
 ```
@@ -316,9 +317,10 @@ Builds run only for managed plugins during `sync()`/`update()`, in the temporary
 it is swapped in. An explicit `build = "*.lua"` path (resolved relative to the checkout) or an
 auto-detected `build.lua` / `build/init.lua` (`build.lua` wins when both exist) runs with the
 checkout as `cwd` and `plugin.dir`, receives the same spec-derived plugin table as `init`/`config`
-(with `dir` pointing at the temporary checkout), and has the checkout prepared on `runtimepath`
-like a function build. Shell build commands use `$SHELL` (falling back to `'shell'`, then `sh`,
-with `/c` for `cmd.exe`). `build = false` or an empty list disables auto-detection; list items
+(with `dir` pointing at the temporary checkout, plus `offline` for the current operation), and has
+the checkout prepared on `runtimepath` like a function build. Shell build commands use `$SHELL`
+(falling back to `'shell'`, then `sh`, with `/c` for `cmd.exe`). `build = false` or an empty list
+disables auto-detection; list items
 (shell commands, `:` Ex commands, `.lua` files, functions) run in order. Local `dir`/`dev` checkouts never run builds (an explicit `build` warns unless
 `silent = true`). Preparing a `:` build command sources the checkout's `plugin/`/`ftdetect/`
 files and then restores `runtimepath` and unloads Lua modules loaded from the temporary checkout;
