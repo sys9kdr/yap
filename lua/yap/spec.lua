@@ -185,10 +185,18 @@ local function derive_name(src)
 		trimmed = true
 	end
 	if not trimmed then
-		-- Fast path for the common `owner/repo` or plain name: C pattern extraction and validation replace the
-		-- per-byte Lua loop. Any unusual character falls through to the exact-reason byte scan below.
-		local name = src:match("([^/:]+)$")
-		if name and name ~= "." and name ~= ".." and not name:find("[^%w%-%._]") and not name:find(".yap-", 1, true) then
+		-- Fast path for the common `owner/repo` or plain name: find the last separator with one greedy C match,
+		-- slice once, then validate with an anchored C pattern. Any unusual character falls through to the exact-reason
+		-- byte scan below.
+		local _, sep = src:find("^.*[/:]")
+		local name = sep and src:sub(sep + 1) or src
+		if
+			name ~= ""
+			and name ~= "."
+			and name ~= ".."
+			and name:find("^[%w%-%._]+$")
+			and not name:find(".yap-", 1, true)
+		then
 			return name
 		end
 	end
@@ -257,7 +265,7 @@ local function invalid_pkg_name(name)
 	-- Fast path for the common plain id: a positive C pattern scan over the usual `[A-Za-z0-9._-]` alphabet avoids
 	-- the slower forbidden-byte class scan and per-byte Lua loop. Unusual (still allowed) or invalid characters fall
 	-- through to the exact checks below.
-	if not name:find("[^%w%-%._]") then
+	if name:find("^[%w%-%._]+$") then
 		return reserved_name_reason(name)
 	end
 	if not name:find("[\\/%*%?%[%]{}%c%s]") then
@@ -391,7 +399,11 @@ end
 ---@param src string
 ---@return boolean
 local function is_url_src(src)
-	if src:sub(1, 4) == "git@" or src:sub(1, 5) == "ext::" then
+	local b1, b2, b3, b4, b5 = src:byte(1, 5)
+	if
+		(b1 == 103 and b2 == 105 and b3 == 116 and b4 == 64) -- "git@"
+		or (b1 == 101 and b2 == 120 and b3 == 116 and b4 == 58 and b5 == 58) -- "ext::"
+	then
 		return true
 	end
 	local colon = src:find(":", 1, true)
@@ -604,6 +616,10 @@ local EVENT_ALIASES = {
 ---@param s string
 ---@return {event: string, pattern?: string}
 local function parse_event_string(s)
+	-- The common spec is a bare event name; skip the anchored capture pattern unless the string contains whitespace.
+	if not s:find("%s") then
+		return { event = EVENT_ALIASES[s] or s }
+	end
 	local ev, pat = s:match("^(%w+)%s+(.*)$")
 	if ev then
 		pat = (pat and pat ~= "") and pat or nil
@@ -858,11 +874,14 @@ local function add_to_key_route(route_map, keys, plugin_id, warn, canon_index)
 				elseif type(ft) == "table" then
 					ft = copy_array(ft)
 				end
-				local want = ft_id(ft)
+				local want
 				-- lazy.nvim resolves a plugin's own keys into an id-keyed map: a later declaration (including false)
 				-- replaces/removes this plugin's id, and a later binding re-adds it. A shared variant only loses this
 				-- plugin's id; other plugins keep the key.
-				remove_plugin_key_variants(route_map, canon_index, lhs, canon, mode, want, plugin_id)
+				if canon_list == nil or canon_list[1] ~= nil then
+					want = ft_id(ft)
+					remove_plugin_key_variants(route_map, canon_index, lhs, canon, mode, want, plugin_id)
+				end
 				if ke.rhs ~= false then
 					local variants = route_map[lhs]
 					if not variants then
@@ -872,46 +891,53 @@ local function add_to_key_route(route_map, keys, plugin_id, warn, canon_index)
 					if canon_list and not contains(canon_list, lhs) then
 						canon_list[#canon_list + 1] = lhs
 					end
-					-- A later declaration by the same plugin replaces its earlier binding for the same effective key,
-					-- mode and ft (last wins). Detach it from the old variant first; a variant shared with other
-					-- plugins keeps those plugins.
-					for k = #variants, 1, -1 do
-						local old = variants[k]
-						if
-							old.mode == mode
-							and ft_id(old.ft) == want
-							and not same_key_options(old, ke)
-							and contains(old.ids, plugin_id)
-						then
-							for n = #old.ids, 1, -1 do
-								if old.ids[n] == plugin_id then
-									table.remove(old.ids, n)
+					local variant
+					-- The common case is the first declaration for this lhs/mode: the variant list is empty, so the
+					-- detach/match/warn passes below would all scan nothing. Skip them and append directly.
+					if #variants > 0 then
+						want = want or ft_id(ft)
+						-- A later declaration by the same plugin replaces its earlier binding for the same effective key,
+						-- mode and ft (last wins). Detach it from the old variant first; a variant shared with other
+						-- plugins keeps those plugins.
+						for k = #variants, 1, -1 do
+							local old = variants[k]
+							if
+								old.mode == mode
+								and ft_id(old.ft) == want
+								and not same_key_options(old, ke)
+								and contains(old.ids, plugin_id)
+							then
+								for n = #old.ids, 1, -1 do
+									if old.ids[n] == plugin_id then
+										table.remove(old.ids, n)
+									end
+								end
+								if #old.ids == 0 then
+									table.remove(variants, k)
 								end
 							end
-							if #old.ids == 0 then
-								table.remove(variants, k)
-							end
 						end
-					end
-					local variant
-					for k = 1, #variants do
-						if variants[k].mode == mode and ft_id(variants[k].ft) == want and same_key_options(variants[k], ke) then
-							variant = variants[k]
-							break
-						end
-					end
-					if not variant then
 						for k = 1, #variants do
-							if variants[k].mode == mode and ft_id(variants[k].ft) == want then
-								warn(
-									("keys %q in mode %q is shared by multiple plugins with different rhs/opts — keeping the first"):format(
-										lhs,
-										mode
-									)
-								)
+							if variants[k].mode == mode and ft_id(variants[k].ft) == want and same_key_options(variants[k], ke) then
+								variant = variants[k]
 								break
 							end
 						end
+						if not variant then
+							for k = 1, #variants do
+								if variants[k].mode == mode and ft_id(variants[k].ft) == want then
+									warn(
+										("keys %q in mode %q is shared by multiple plugins with different rhs/opts — keeping the first"):format(
+											lhs,
+											mode
+										)
+									)
+									break
+								end
+							end
+						end
+					end
+					if not variant then
 						variant = {
 							mode = mode,
 							ids = {},
@@ -927,12 +953,14 @@ local function add_to_key_route(route_map, keys, plugin_id, warn, canon_index)
 							unique = ke.unique,
 							ft = ft,
 						}
-						table.insert(variants, variant)
+						variants[#variants + 1] = variant
 					end
 					-- A plugin may declare the same (lhs, mode) more than once;
 					-- its id still appears once (it is loaded at most once).
-					if not contains(variant.ids, plugin_id) then
-						table.insert(variant.ids, plugin_id)
+					if #variant.ids == 0 then
+						variant.ids[1] = plugin_id
+					elseif not contains(variant.ids, plugin_id) then
+						variant.ids[#variant.ids + 1] = plugin_id
 					end
 				end
 			end
@@ -1003,8 +1031,6 @@ local KEY_OPTION_FIELDS = {
 	unique = true,
 	ft = true,
 }
-
-local KEY_BOOLEAN_OPTIONS = { "silent", "nowait", "noremap", "remap", "expr", "script", "replace_keycodes", "unique" }
 
 --- Options accepted by a keys entry but dropped by yap. Returns
 --- the sorted option names shared with the route, or nil.
@@ -1114,15 +1140,16 @@ local function dependency_items(dependencies)
 	-- or be map-only (`{ dir = ..., name = ... }`). Other numeric keys mean a sparse list.
 	local has_numeric, has_string, max_numeric, bad_numeric = false, false, 0, false
 	for k in pairs(dependencies) do
-		if type(k) == "number" then
+		local tk = type(k)
+		if tk == "string" then
+			has_string = true
+		elseif tk == "number" then
 			has_numeric = true
 			if k < 1 or k % 1 ~= 0 then
 				bad_numeric = true
 			elseif k > max_numeric then
 				max_numeric = k
 			end
-		elseif type(k) == "string" then
-			has_string = true
 		end
 	end
 	if has_numeric and not has_string then
@@ -1584,11 +1611,29 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 							trigger_bad(idx, spec_id, "keys[" .. i .. "].rhs", reason)
 						end
 					end
-					for _, field in ipairs(KEY_BOOLEAN_OPTIONS) do
-						local value = item[field]
-						if value ~= nil and type(value) ~= "boolean" then
-							trigger_bad(idx, spec_id, "keys[" .. i .. "]." .. field, "must be a boolean")
-						end
+					if item.silent ~= nil and type(item.silent) ~= "boolean" then
+						trigger_bad(idx, spec_id, "keys[" .. i .. "].silent", "must be a boolean")
+					end
+					if item.nowait ~= nil and type(item.nowait) ~= "boolean" then
+						trigger_bad(idx, spec_id, "keys[" .. i .. "].nowait", "must be a boolean")
+					end
+					if item.noremap ~= nil and type(item.noremap) ~= "boolean" then
+						trigger_bad(idx, spec_id, "keys[" .. i .. "].noremap", "must be a boolean")
+					end
+					if item.remap ~= nil and type(item.remap) ~= "boolean" then
+						trigger_bad(idx, spec_id, "keys[" .. i .. "].remap", "must be a boolean")
+					end
+					if item.expr ~= nil and type(item.expr) ~= "boolean" then
+						trigger_bad(idx, spec_id, "keys[" .. i .. "].expr", "must be a boolean")
+					end
+					if item.script ~= nil and type(item.script) ~= "boolean" then
+						trigger_bad(idx, spec_id, "keys[" .. i .. "].script", "must be a boolean")
+					end
+					if item.replace_keycodes ~= nil and type(item.replace_keycodes) ~= "boolean" then
+						trigger_bad(idx, spec_id, "keys[" .. i .. "].replace_keycodes", "must be a boolean")
+					end
+					if item.unique ~= nil and type(item.unique) ~= "boolean" then
+						trigger_bad(idx, spec_id, "keys[" .. i .. "].unique", "must be a boolean")
 					end
 					if item.ft ~= nil then
 						if type(item.ft) == "string" then
@@ -2032,7 +2077,7 @@ end
 ---@param visiting table
 local function flatten_spec(spec, out, label, visiting)
 	if type(spec) == "string" then
-		table.insert(out, { spec })
+		out[#out + 1] = { spec }
 		return
 	end
 	if type(spec) ~= "table" then
@@ -2046,7 +2091,10 @@ local function flatten_spec(spec, out, label, visiting)
 	local numeric, string, bad_numeric = false, false, false
 	for k in pairs(spec) do
 		count = count + 1
-		if type(k) == "number" then
+		local tk = type(k)
+		if tk == "string" then
+			string = true
+		elseif tk == "number" then
 			numeric = true
 			if k < 1 or k % 1 ~= 0 then
 				bad_numeric = true
@@ -2056,8 +2104,6 @@ local function flatten_spec(spec, out, label, visiting)
 					max_numeric = k
 				end
 			end
-		elseif type(k) == "string" then
-			string = true
 		end
 	end
 	if numeric_count == count and max_numeric == count and not bad_numeric then
@@ -2088,7 +2134,7 @@ local function flatten_spec(spec, out, label, visiting)
 		or spec.import ~= nil
 		or spec.specs ~= nil
 	then
-		table.insert(out, spec)
+		out[#out + 1] = spec
 		return
 	end
 
@@ -2551,10 +2597,19 @@ local function compile(specs, opts)
 		if not has_fn_trigger then
 			norm_event, norm_ft, norm_cmd, norm_keys = validated_event, validated_ft, validated_cmd, validated_keys
 		end
-		local resolved_src = cached_src[spec] or resolve_src(src, dir, url)
 		local remote_src = cached_remote[spec]
 		if remote_src == nil then
 			remote_src = resolve_remote(src, url)
+		end
+		local resolved_src = cached_src[spec]
+		if resolved_src == nil then
+			if dir then
+				resolved_src = dir:byte(1) == 126 and expand_home(dir) or dir
+			elseif remote_src then
+				resolved_src = remote_src
+			else
+				error("resolve_src: no source available (specify [1], .dir, or .url)", 0)
+			end
 		end
 
 		-- Module name(s) that trigger on require(). Explicit only: repo names

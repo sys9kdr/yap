@@ -524,18 +524,26 @@ local function resolve_verdicts(registry, pack_dir)
 
 	local enabled_ok, cond_ok = {}, {}
 	local inline_ids
+	local all_active = true
 	for id, entry in pairs(registry) do
 		local en = entry.enabled
+		local en_ok
 		if type(en) == "function" then
-			enabled_ok[id] = verdict(en, "enabled", id, entry)
+			en_ok = verdict(en, "enabled", id, entry)
 		else
-			enabled_ok[id] = en ~= false
+			en_ok = en ~= false
 		end
+		enabled_ok[id] = en_ok
 		local cd = entry.cond
+		local cd_ok
 		if type(cd) == "function" then
-			cond_ok[id] = verdict(cd, "cond", id, entry)
+			cd_ok = verdict(cd, "cond", id, entry)
 		else
-			cond_ok[id] = cd ~= false
+			cd_ok = cd ~= false
+		end
+		cond_ok[id] = cd_ok
+		if not en_ok or not cd_ok then
+			all_active = false
 		end
 		if entry.inline_dep then
 			inline_ids = inline_ids or {}
@@ -545,8 +553,9 @@ local function resolve_verdicts(registry, pack_dir)
 
 	-- Inline dependencies are declared only through their parents. If every parent is disabled, drop the dep too,
 	-- cascading to its own inline deps; lazy.nvim removes the disabled plugin's dependency fragments. Demoted deps
-	-- move to opt/ so Neovim's native start scan cannot source them behind the plan's back.
-	if inline_ids then
+	-- move to opt/ so Neovim's native start scan cannot source them behind the plan's back. When nothing is disabled
+	-- every parent is active, so the cascade is a no-op and can be skipped entirely.
+	if inline_ids and not all_active then
 		local active_cache = {}
 		local function active(id)
 			if not (enabled_ok[id] and cond_ok[id]) then
@@ -1137,8 +1146,16 @@ local function build_plan(compiled, opts)
 					if canon == nil then
 						canon = lhs:find("[<>]") and vim.api.nvim_replace_termcodes(lhs, true, true, true) or lhs
 					end
-					local group_id = canon .. "\0" .. entry.mode .. "\0" .. (entry.ft and table.concat(entry.ft, "\0") or "")
-					local group_entry = key_groups[group_id]
+					local ft_key = entry.ft and table.concat(entry.ft, "\0") or ""
+					-- No ft (the common case) keys directly by mode; ft entries get a NUL-separated namespace so a
+					-- filetype name can never collide with a mode shortname.
+					local lookup = ft_key == "" and entry.mode or (entry.mode .. "\0" .. ft_key)
+					local by_canon = key_groups[canon]
+					if not by_canon then
+						by_canon = {}
+						key_groups[canon] = by_canon
+					end
+					local group_entry = by_canon[lookup]
 					if not group_entry then
 						local rhs = entry.rhs
 						local is_static = type(rhs) == "string" and (rhs == "" or rhs:lower() == "<nop>")
@@ -1176,12 +1193,20 @@ local function build_plan(compiled, opts)
 								group_entry.declared_opts = build_key_opts(group_entry, true)
 							end
 						end
-						key_groups[group_id] = group_entry
-						table.insert(key_order, group_entry)
+						by_canon[lookup] = group_entry
+						key_order[#key_order + 1] = group_entry
 					end
+					local ids = group_entry.ids
 					for _, id in ipairs(active_ids) do
-						if not vim.list_contains(group_entry.ids, id) then
-							table.insert(group_entry.ids, id)
+						local seen = false
+						for j = 1, #ids do
+							if ids[j] == id then
+								seen = true
+								break
+							end
+						end
+						if not seen then
+							ids[#ids + 1] = id
 						end
 					end
 				end

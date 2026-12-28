@@ -176,18 +176,24 @@ local function annotate(compiled, pack_dir)
 			base = pack_dir .. "/"
 		end
 	end
+	-- The pack_dir portion of every install path is shared; probe its special characters once instead of rescanning
+	-- each full path. Plugin ids are validated at compile time to exclude glob characters, whitespace and control
+	-- bytes, so only `$`/backtick (and comma for the native start scan) can still come from the id.
+	local pack_special = pack_dir:find("$", 1, true)
+		or pack_dir:find("[", 1, true)
+		or pack_dir:find("]", 1, true)
+		or pack_dir:find("{", 1, true)
+		or pack_dir:find("}", 1, true)
+		or pack_dir:find("`", 1, true)
+	local pack_comma = pack_dir:find(",", 1, true)
 	for _, entry in pairs(compiled.registry) do
 		if not entry.local_plugin and entry.pkg then
 			local install_dir = base and (base .. entry.pack_kind .. "/" .. entry.pkg)
 				or vim.fs.joinpath(pack_dir, entry.pack_kind, entry.pkg)
 			entry.install_dir = install_dir
-			local special = install_dir:find("$", 1, true)
-				or install_dir:find("[", 1, true)
-				or install_dir:find("]", 1, true)
-				or install_dir:find("{", 1, true)
-				or install_dir:find("}", 1, true)
-				or install_dir:find("`", 1, true)
-			entry.managed_native_start_ok = not special and not install_dir:find(",", 1, true)
+			local pkg = entry.pkg
+			local special = pack_special or pkg:find("$", 1, true) or pkg:find("`", 1, true)
+			entry.managed_native_start_ok = not special and not pack_comma and not pkg:find(",", 1, true)
 			entry.managed_start_native_plugin_ok = not special
 		end
 		-- Only entries with init/config hooks build plugin views or resolve opts at load time; keep the common
