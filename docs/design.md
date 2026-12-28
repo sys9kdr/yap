@@ -153,7 +153,8 @@ name/option tables are rejected.
 
 When yap itself was installed as a git clone (the documented layout), `update()`
 also fast-forwards yap's own checkout, but only from a clean tree on the default
-branch and only when the move is a true fast-forward. `self = false` opts out.
+branch and only when the move is a true fast-forward; ahead/diverged and other
+non-fast-forward states are reported and skipped. `self = false` opts out.
 
 ### `clean()`
 
@@ -357,7 +358,7 @@ plugin loading. Disabled lazy plugins live under `opt/` and are never activated.
 
 ### Startup `config` timing
 
-The normal startup contract is load-relative, not phase-based: `init` runs synchronously inside
+The normal startup contract is load-relative rather than tied to a fixed startup phase: `init` runs synchronously inside
 `setup()`, after trigger routes are registered and before any plugin is loaded or sourced, so
 events, commands, filetypes, keys and colorscheme selections made from `init` are routed normally;
 `config` runs only after the plugin's own `plugin/` and `after/plugin/` files have been sourced,
@@ -566,11 +567,9 @@ The implementation must not replace `packadd` or implement a general-purpose plu
 
 ### Exactly-once execution is not guaranteed
 
-yap does not attempt to determine whether Neovim's startup after-pass has already executed a particular script.
+yap does not claim to determine exactly whether Neovim's startup after-pass has already executed a particular script. It keeps a small best-effort startup-phase tracker in `lua/yap/plan.lua`: `SourcePre`/`SourcePost` autocmds watch `plugin/` and `after/plugin/` paths and maintain `after_started`, `plugin_depth` and `after_depth` (cleared at `VimEnter`, and bypassed when `loadplugins` is off or startup has already finished). That tracker only classifies the current startup window (`before`, `plugin_round`, `after_round`, `post`) to decide whether activation may rely on Neovim's native pass or must source/restore files itself; it does not prove which individual scripts Neovim has sourced.
 
-It does not introduce a global startup-phase variable or infer the state from unrelated events.
-
-An optional package's `after/plugin` script may therefore execute more than once in some startup sequences.
+An optional package's `after/plugin` script may therefore still execute more than once in some startup sequences, and exactly-once `after/plugin` execution is not guaranteed.
 
 This is an intentional trade-off.
 
@@ -578,7 +577,7 @@ Reasons:
 
 - Plugin scripts can and often do provide their own `g:loaded_*` guards.
 - Arbitrary script side effects cannot be reliably analyzed by a plugin manager.
-- Tracking Neovim's internal loading state introduces complexity and fragile assumptions.
+- Tracking Neovim's internal loading state exactly introduces complexity and fragile assumptions; the phase tracker is deliberately best-effort.
 - Exact coordination with the startup after-pass is not worth expanding the manager's responsibilities.
 
 ### Ordering guarantees
@@ -597,7 +596,7 @@ The implementation must avoid accidentally re-running every installed plugin's `
 
 The handling should be scoped to the activated package.
 
-The exact mechanism must be validated against Neovim's runtime and command semantics before implementation is finalized.
+The per-package handling and startup-phase tracker in `lua/yap/plan.lua` stay scoped to the activated package; they do not re-run every installed plugin's `after/plugin` scripts.
 
 ---
 

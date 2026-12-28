@@ -646,7 +646,7 @@ snapshots check raw `maparg` existence before fetching the dictionary. Measured 
   from allocating normalized metadata; ordinary configs without `module` fields avoid most of
   that cost, and the tradeoff is accepted for simpler/faster load-time paths.
 
-`make test` passes with 203 tests, `make startup-audit` still reports only `yap`, `yap.plan` and
+`make test` passes with 223 tests, `make startup-audit` still reports only `yap`, `yap.plan` and
 `yap.spec` in the normal startup graph, and the audit's rollback/special-path smoke checks pass.
 
 ## LuaCATS validation and plan precompute (2026-12-27)
@@ -780,6 +780,7 @@ risk), and module-level event-name caches (boundary search already avoids alloca
 The same integration also verified the issue #1 startup-buffer case against the existing
 `after/plugin` hook timing (`plugin/` -> `after/plugin/` -> `config`, before `BufEnter`/argv
 buffers) and ported the still-relevant hardening fixes from old PRs #2/#4; a setup-time config
-experiment was reverted to preserve `plugin/` -> `config` ordering. The full suite covers both
-startup argv directory and file cases with the startup require graph still `yap`, `yap.plan`,
+experiment was reverted to preserve `plugin/` -> `after/plugin/` -> `config` ordering. The full
+223-test suite covers both startup argv directory and file cases, the startup audit's
+rollback/special-path smoke checks pass, and the startup require graph remains `yap`, `yap.plan`,
 `yap.spec`.

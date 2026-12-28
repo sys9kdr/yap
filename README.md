@@ -12,8 +12,10 @@ Requires **Neovim 0.12+** (developed and tested on 0.12.6).
 > **Experimental.** The public API and the spec format are not stable yet: they may change
 > between commits without a deprecation cycle. Pin a revision if you depend on one.
 
-- `start` packages belong to Neovim; yap never sources their files by hand.
-- `opt` packages are activated with `:packadd`; `after/plugin` is the only manual sourcing step.
+- `start` packages belong to Neovim; yap never sources their files by hand (except documented
+  special-character paths).
+- `opt` packages are activated with `:packadd`; `after/plugin` is handled explicitly, with
+  documented exceptions for lazy `ftdetect/` pre-sourcing and special-character paths.
 - Installation, updates and the lockfile are explicit operations.
 
 ## Installation
@@ -28,7 +30,8 @@ git clone https://github.com/<you>/yap \
 
 That layout makes yap itself an ordinary git checkout, so `require("yap").update()` fast-forwards
 yap along with your plugins whenever its tree is clean and on the default branch (opt out with
-`self = false`). Other states — dirty, off-branch, ahead, diverged — are reported and skipped.
+`self = false`). Other states — dirty, off-branch, ahead, diverged, no-remote-ref — are reported
+and skipped.
 
 Then call `setup()` from `init.lua`:
 
@@ -148,8 +151,9 @@ Useful options:
 - `self = false` — skip the self-update check described under [Installation](#installation).
 
 The report gains a `self` field describing what happened to yap itself (`up-to-date`, `updated`,
-`skipped-dirty`, `skipped-off-branch`, `skipped-ahead`, `skipped-diverged`, `failed`, or absent
-when yap was not cloned from a remote).
+`failed`, `cancelled`, a `skipped-*` state such as `skipped-dirty`, `skipped-off-branch`,
+`skipped-ahead`, `skipped-diverged`, `skipped-offline` or `skipped-no-remote-ref`, or absent when
+yap was not cloned from a remote).
 
 ### `clean()`
 
@@ -264,8 +268,9 @@ name/glob/metacharacter rules, duplicate ids and dependency cycles, Git ref/comm
 constraints, and lazy.nvim compatibility shapes (`keys` string/array, `mode = ""`/`mode = {}`,
 `rhs = false`/`vim.NIL`, `config = true` + `opts`, `build = false`/empty lists, sparse/map-shaped
 field handling). Key `mode` shortnames and Neovim event names are also validated during compile:
-known Neovim events are accepted (including `"User <pattern>"` and synthetic `VeryLazy`), and
-unknown events or invalid modes fail before plan application.
+known events are accepted from a shared supported-release event table, with the running Neovim
+event list as a fallback for newer/older names (including `"User <pattern>"` and synthetic
+`VeryLazy`), and unknown events or invalid modes fail before plan application.
 
 Malformed values of relaxed scalar fields fail safely rather than producing raw runtime errors:
 a non-function `init` is ignored, malformed non-table/non-function `opts` does not trigger
@@ -512,7 +517,7 @@ release only unlinks the lock it created, so concurrent runs do not corrupt or d
 Startup regressions are audited separately (CI runs it after the test suite):
 
 ```sh
-make startup-audit                    # require graph + warm --startuptime budgets
+make startup-audit                    # require graph + smoke checks + warm --startuptime budgets
 YAP_STARTUP_AUDIT_RUNS=7 make startup-audit
 ```
 
@@ -527,6 +532,8 @@ starts headless child Neovim processes with isolated `XDG_*` directories and a w
 - **Startup time:** the median wrapper (`init.lua`) self time, total startup and aggregate
   `require('yap...')` self time from `--startuptime` across warm fresh child processes must stay
   under conservative budgets.
+- **Offline smoke checks:** non-timed child processes verify failed setup/reload rollback and
+  special-character `pack_dir`/runtimepath escaping.
 
 Budgets default to 3.0 ms wrapper self (`YAP_STARTUP_AUDIT_MAX_SELF_MS`), 100 ms total startup
 (`YAP_STARTUP_AUDIT_MAX_TOTAL_MS`) and 3.0 ms yap require self (`YAP_STARTUP_AUDIT_MAX_REQUIRE_MS`);
