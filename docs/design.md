@@ -181,10 +181,11 @@ Possible information:
   `off-branch`, `no-remote-ref` or error), reported by default even though self-update is opt-in.
 - Warnings for manifest missing/invalid/stale conditions, temp/backup leftovers and orphan
   directories.
-- Summary counts.
+- Summary counts, plus the resolved package root and lockfile path.
 
 The API is offline (no fetch) and should return structured Lua data rather than requiring users to
-parse command output.
+parse command output. Neovim's built-in `:checkhealth yap` renders the same diagnostics through
+`vim.health` without adding any startup require; `yap.health` is loaded only on demand.
 
 ---
 

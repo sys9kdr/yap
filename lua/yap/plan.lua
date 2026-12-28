@@ -1,7 +1,7 @@
 local uv = vim.uv
 
 -- Load-state owner kept in this hot module instead of a separate tiny module: avoiding one extra startup require
--- saves parse/lookup overhead. setup() shares one instance so :Yap reload preserves load state; direct build_plan
+-- saves parse/lookup overhead. setup() shares one instance so :YapReload preserves load state; direct build_plan
 -- callers get a fresh instance per plan.
 local Loader = {}
 Loader.__index = Loader
@@ -882,7 +882,7 @@ local function build_plan(compiled, opts)
 	local routes = compiled.routes
 	local pack_dir = opts.pack_dir or (vim.fn.stdpath("data") .. "/site/pack/yap")
 	-- Load state lives in the loader, not in this closure: setup() passes the shared instance so a plan rebuild
-	-- (:Yap reload) keeps sourced plugins sourced; direct build_plan callers get a fresh one per plan.
+	-- (:YapReload) keeps sourced plugins sourced; direct build_plan callers get a fresh one per plan.
 	local loader = opts.loader or new_loader()
 	local rtp_index = nil
 	local startup_cmd_calls = {}

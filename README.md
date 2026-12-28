@@ -82,6 +82,7 @@ The Lua API is the real interface; `setup()` registers no user commands. Opt in 
   is destructive by default; `dry_run = true` previews.
 - `status()` — returns structured offline state for plugins, lock mismatches, yap's own checkout
   and `warnings` (manifest missing/invalid/stale, temp/backup leftovers, orphan directories).
+  `:checkhealth yap` renders the same diagnostics in Neovim's health UI.
 - `reload(specs?)` — refreshes triggers and plans from the last `setup()` (or given specs);
   loaded plugins stay loaded.
 
@@ -151,6 +152,10 @@ require("yap.extras").setup() -- registers the Yap* commands; idempotent (use_co
 :YapClean!              " remove undeclared managed plugins
 :YapReload              " rebuild the plan from the last setup()
 ```
+
+`:checkhealth yap` is built in and needs no extras opt-in. It renders `status()` diagnostics
+(package root and lockfile, plugin problems, stale lock entries, warnings and yap's own checkout
+state) in Neovim's health UI; call `setup()` first.
 
 yap deliberately ships separate commands instead of a `:Yap` subcommand dispatcher. Users who
 prefer subcommands can wrap the API themselves, for example:

@@ -121,6 +121,8 @@ Returns structured data without network access or `git fetch`:
 
 ```lua
 {
+  pack_dir = "…/site/pack/yap",
+  lock_path = "…/site/pack/yap/yap-lock.json",
   plugins = {
     {
       id = "telescope.nvim",
@@ -146,9 +148,20 @@ Returns structured data without network access or `git fetch`:
 }
 ```
 
-`warnings` reports manifest problems (missing, invalid or stale), abandoned temporary/backup
-leftovers (`.yap-tmp-*` / `.yap-old-*`), and orphan package directories under the package root.
-yap's own offline self state is still reported by default even though self-update is opt-in.
+`pack_dir` and `lock_path` report the resolved package root and its lockfile path. `warnings`
+reports manifest problems (missing, invalid or stale), abandoned temporary/backup leftovers
+(`.yap-tmp-*` / `.yap-old-*`), and orphan package directories under the package root. yap's own
+offline self state is still reported by default even though self-update is opt-in.
+
+### Health check
+
+`:checkhealth yap` runs `require("yap.health").check()` without requiring `yap.extras`. It is
+read-only and offline and renders the same diagnostics as `status()`: setup state, resolved
+package root and lockfile path/presence, unhealthy plugin states, stale lock entries,
+manifest/leftover/orphan warnings and yap's own checkout state. A missing `setup()` call or a
+`status()` failure (for example an invalid lockfile) is reported as a health warning or error
+rather than raised. The health module is loaded only on demand by `:checkhealth` and stays off
+the startup path.
 
 ### `reload(specs?)`
 
@@ -382,6 +395,9 @@ require("yap.extras").setup() -- registers the Yap* commands; idempotent (use_co
 :YapReload              " rebuild the plan from the last setup()
 ```
 
+Neovim's built-in `:checkhealth yap` requires no command registration; see
+[Health check](#health-check).
+
 yap deliberately ships separate commands instead of a `:Yap` subcommand dispatcher. Users who
 prefer subcommands can wrap the API themselves, for example:
 
@@ -477,7 +493,7 @@ starts headless child Neovim processes with isolated `XDG_*` directories and a w
 
 - **Require graph:** only the hot-path allowlist (`yap`, `yap.spec`, `yap.plan`) may be in
   `package.loaded` after startup. Loading cold-path modules such as `yap.internal.atomic`,
-  `manifest`, `installer`, `git`, `lock`, `semver`, `commands`, `path`, `plan_cold`, `mainmod`,
+  `manifest`, `installer`, `git`, `lock`, `semver`, `commands`, `health`, `path`, `plan_cold`, `mainmod`,
   `diag` or `dispatch` fails the audit.
 - **Startup time:** the median wrapper (`init.lua`) self time, total startup and aggregate
   `require('yap...')` self time from `--startuptime` across warm fresh child processes must stay

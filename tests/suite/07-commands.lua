@@ -1,7 +1,7 @@
 --# selene: allow(undefined_variable)
 -- Concatenated with tests/suite/*.lua into one chunk by tests/run.lua; helpers share lexical scope.
 ---------------------------------------------------------------------------
--- :Yap command completion and report rendering
+-- Yap* command completion and report rendering
 ---------------------------------------------------------------------------
 
 local function contains(haystack, needle)

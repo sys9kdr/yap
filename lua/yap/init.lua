@@ -312,7 +312,7 @@ function M.setup(specs, opts)
 		lock_path = lock_path,
 	}
 	M._install_opts = install_opts(opts, pack_dir, lock_path)
-	-- No user command is registered here on purpose; require("yap.extras").setup() opts in to `:Yap`.
+	-- No user command is registered here on purpose; require("yap.extras").setup() opts in to the `:Yap*` commands.
 	return compiled
 end
 

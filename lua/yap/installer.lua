@@ -1386,7 +1386,8 @@ end
 ---@return table
 function M.status(compiled, opts)
 	local root = pack_dir(opts)
-	local lock = locklib.read(lock_path(opts))
+	local lockfile = lock_path(opts)
+	local lock = locklib.read(lockfile)
 	local plugins = {}
 	local missing, mismatch, unmanaged, errors = {}, {}, {}, {}
 	local wanted = {}
@@ -1477,7 +1478,7 @@ function M.status(compiled, opts)
 		warnings[#warnings + 1] = {
 			kind = "manifest-missing",
 			path = manifest_path,
-			message = "manifest is missing; run :Yap sync to rebuild it",
+			message = "manifest is missing; run :YapSync to rebuild it",
 		}
 	else
 		manifest = manifestlib.read(root)
@@ -1562,7 +1563,7 @@ function M.status(compiled, opts)
 		end
 	end
 
-	-- yap itself as an ordinary checkout: report (offline) by default so `:Yap status` shows whether an update is pending.
+	-- yap itself as an ordinary checkout: report (offline) by default so `:YapStatus` shows whether an update is pending.
 	-- Read-only, so this stays on unless the caller explicitly disables it with `self = false`.
 	local selflib = require("yap.internal.self")
 	local self_entry = opts.self ~= false and selflib.detect(opts) or nil
@@ -1573,6 +1574,8 @@ function M.status(compiled, opts)
 	end
 
 	return {
+		pack_dir = root,
+		lock_path = lockfile,
 		plugins = plugins,
 		missing = missing,
 		mismatch = mismatch,

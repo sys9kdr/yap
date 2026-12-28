@@ -4,6 +4,7 @@ local M = {}
 
 local uv = vim.uv
 local git_version ---@type vim.Version?
+local parallel_workers = setmetatable({}, { __mode = "k" })
 
 -- Inherited Git variables can redirect object/index/config lookup or point at another worktree. Clear them so an
 -- ambient shell cannot make a checkout appear dirty or fetch from the wrong repository. Ambient GIT_CONFIG_* entries
@@ -84,7 +85,9 @@ function M.run(args, opts)
 	}
 	local co = coroutine.running()
 	local res
-	if co then
+	-- Only yield in yap's own parallel worker coroutines. Arbitrary coroutine callers (such as `:checkhealth` tasks)
+	-- expect `status()` and friends to stay synchronous and cannot handle a raw `coroutine.yield()`.
+	if co and parallel_workers[co] then
 		local done = false
 		vim.system(cmd, sys_opts, function(completed)
 			res = completed
@@ -141,6 +144,7 @@ function M.run_parallel(tasks, limit)
 			end
 			remaining = remaining - 1
 		end)
+		parallel_workers[co] = true
 		local ok, err = coroutine.resume(co)
 		if not ok and not first_err then
 			first_err = err

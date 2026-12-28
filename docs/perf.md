@@ -136,7 +136,7 @@ Ordered by expected saving (current yap overhead budget ≈ 1.2ms self cost):
    **Current result:** the startup audit enforces the hot-path allowlist
    `yap`, `yap.spec`, `yap.plan`; `yap.internal.loader` was inlined into
    `yap.plan` and removed; `installer`, `git`, `lock`, `manifest`, `semver`,
-   `commands`, `path`, `plan_cold`, `mainmod`, `diag` and `dispatch` stay off
+   `commands`, `health`, `path`, `plan_cold`, `mainmod`, `diag` and `dispatch` stay off
    the startup path (manifest is required lazily only when needed).
 
 4. **Lock off the hot path.** Done: startup never reads `yap-lock.json`; it is
