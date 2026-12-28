@@ -799,3 +799,33 @@ avoided a trailing-slash `gsub` in `join_path` for clean roots, and reused `dirn
 0.20µs vs 0.71µs for the equivalent Lua character-class pattern), so no further path work was
 kept; remaining cold-start cost is in require/validation/allocation work rather than path
 handling.
+
+## Cold-start execution path pass (2026-12-28)
+
+A follow-up pass profiled the cold-start execution path (module load, compile/validation,
+setup/annotate, `build_plan`/`run_plan`) on the real bench config (`/root/mbench/common.lua`,
+14 top-level specs → 21 entries) with fresh headless Neovim 0.13 children, isolated XDG, warm
+`vim.loader`, interleaved A/B against clean `8c83e77`:
+
+| probe | base | candidate | delta |
+|---|---:|---:|---:|
+| cold compile fresh process, n=71 (JIT on, median / min) | 270.1µs / 223.3µs | 243.3µs / 184.2µs | paired **-30.8µs (-11.4%)** |
+| cold compile fresh process, n=71 (`jit.off`, median / min) | 177.6µs / 170.8µs | 163.8µs / 154.4µs | paired **-12.9µs (-7.3%)** |
+| warm repeated compile, 300 iters (JIT on / off) | 84.0µs / 117.3µs | 77.4µs / 105.8µs | **-7.8% / -9.8%** |
+| `resolve_verdicts` fresh process, n=71 | 6.2µs | 3.9µs | paired **-2.1µs (-33.9%)** |
+| `build_plan` fresh process, n=71 | 41.6µs | 35.2µs | paired **-10.4µs (-25.0%)** |
+| `annotate` instrumented init children, n=101 | 12.2µs | 11.8µs | paired **-0.9µs (-7.4%)** |
+| instrumented `setup()` total, n=51 | 652.7µs | 586.2µs | paired **-49.3µs** |
+| full startup wrapper self, n=31 (median) | 0.824ms | 0.767ms | paired mean **-0.074ms** |
+
+Require self time and `run_plan` were unchanged within noise; full `NVIM STARTED` totals were
+host-load dominated (paired median moved -0.572ms in the lighter session, no claim across
+sessions). The changes cover a faster `derive_name`/`invalid_pkg_name` fast path, byte-prefix
+URL checks, a whitespace-free `parse_event_string` fast path, removing duplicate remote-source
+resolution, inlined key boolean validation and first-declaration fast paths, cheaper
+`build_plan` key-route grouping, skipping the inline-dependency verdict cascade when no entry is
+disabled, and probing shared `pack_dir` special characters once in `annotate`. Rejected after
+measurement: manual byte-loop `unsafe_text_reason` (cold regression from JIT trace overhead),
+single-string `canon_index` storage (regressed compile), `allowed_ids` single-id fast path (no
+win), and two-level key-group tables (warm regression). The hot require graph remains exactly
+`yap`, `yap.plan`, `yap.spec`.
