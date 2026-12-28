@@ -1,0 +1,18 @@
+# Local logs
+*.log
+
+# Editor and OS files
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Compiled Lua and generated Neovim help tags
+*.luac
+luac.out
+doc/tags
+
+# Local LuaRocks build artifacts
+*.rock
+/.luarocks/
