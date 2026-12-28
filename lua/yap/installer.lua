@@ -4,6 +4,7 @@
 local atomic = require("yap.internal.atomic")
 local git = require("yap.git")
 local locklib = require("yap.lock")
+local oplock = require("yap.internal.oplock")
 local pathlib = require("yap.internal.path")
 
 local uv = vim.uv
@@ -53,6 +54,15 @@ local function lock_path(opts)
 	local path = opts.lock_path
 	assert(type(path) == "string" and path ~= "", "installer: opts.lock_path is required")
 	return path
+end
+
+---@param opts table
+---@return { timeout_ms?: integer, stale_ms?: integer }
+local function op_lock_opts(opts)
+	return {
+		timeout_ms = opts.lock_timeout_ms or opts.operation_lock_timeout_ms,
+		stale_ms = opts.lock_stale_ms or opts.operation_lock_stale_ms,
+	}
 end
 
 ---@param entry table
@@ -631,7 +641,7 @@ end
 ---@param compiled table
 ---@param opts table
 ---@return table report
-function M.sync(compiled, opts)
+local function sync_impl(compiled, opts)
 	opts = opts or {}
 	local root = pack_dir(opts)
 	local lock = locklib.read(lock_path(opts))
@@ -883,7 +893,7 @@ end
 ---@param names string[]?
 ---@param opts table
 ---@return table report
-function M.update(compiled, names, opts)
+local function update_impl(compiled, names, opts)
 	opts = opts or {}
 	local root = pack_dir(opts)
 	local filter = name_filter(names)
@@ -1268,7 +1278,7 @@ end
 ---@param compiled table
 ---@param opts table
 ---@return table report
-function M.clean(compiled, opts)
+local function clean_impl(compiled, opts)
 	local root = pack_dir(opts)
 	local lock = locklib.read(lock_path(opts))
 	local wanted = {}
@@ -1302,6 +1312,38 @@ function M.clean(compiled, opts)
 		require("yap.internal.diag").warn(("clean failed for %s: %s"):format(f.id, f.err))
 	end
 	return { removed = removed, failed = failures }
+end
+
+--- Serialize mutating installer work under the pack root's advisory operation lock; read-only status never locks.
+---@param compiled table
+---@param opts table
+---@return table report
+function M.sync(compiled, opts)
+	opts = opts or {}
+	return oplock.with_lock(pack_dir(opts), op_lock_opts(opts), function()
+		return sync_impl(compiled, opts)
+	end)
+end
+
+---@param compiled table
+---@param names string[]?
+---@param opts table
+---@return table report
+function M.update(compiled, names, opts)
+	opts = opts or {}
+	return oplock.with_lock(pack_dir(opts), op_lock_opts(opts), function()
+		return update_impl(compiled, names, opts)
+	end)
+end
+
+---@param compiled table
+---@param opts table
+---@return table report
+function M.clean(compiled, opts)
+	opts = opts or {}
+	return oplock.with_lock(pack_dir(opts), op_lock_opts(opts), function()
+		return clean_impl(compiled, opts)
+	end)
 end
 
 --- Structured status: no network, no git fetch. `mismatch` means the checkout's HEAD differs from the locked revision.

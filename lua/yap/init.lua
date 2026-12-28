@@ -50,6 +50,8 @@ local function install_opts(opts, pack_dir, lock_path)
 		force_pin = opts.force_pin == true,
 		target = opts.target,
 		self = opts.self,
+		lock_timeout_ms = opts.lock_timeout_ms,
+		lock_stale_ms = opts.lock_stale_ms,
 	}
 end
 

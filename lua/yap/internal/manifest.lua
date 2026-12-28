@@ -19,6 +19,61 @@ local function has_dir(dir)
 	return st ~= nil and st.type == "directory"
 end
 
+---@param value any
+---@return boolean
+local function has_control(value)
+	if type(value) ~= "string" then
+		return true
+	end
+	for i = 1, #value do
+		local b = value:byte(i)
+		if b < 32 or b == 127 then
+			return true
+		end
+	end
+	return false
+end
+
+--- Module names are dotted Lua module identifiers without empty/dot-dot path segments. Used both to filter inspected
+--- files and to validate untrusted manifest JSON at runtime.
+---@param value any
+---@return boolean
+local function safe_module(value)
+	if type(value) ~= "string" or value == "" or has_control(value) then
+		return false
+	end
+	if value:find("/", 1, true) or value:find("\\", 1, true) then
+		return false
+	end
+	for segment in (value .. "."):gmatch("([^.]*)%.") do
+		if segment == "" or segment == "." or segment == ".." then
+			return false
+		end
+	end
+	return true
+end
+
+--- Colorscheme names are safe relative paths (usually a plain basename) without extension.
+---@param value any
+---@return boolean
+local function safe_color(value)
+	if type(value) ~= "string" or value == "" or has_control(value) then
+		return false
+	end
+	if value:sub(1, 1) == "/" or value:find("\\", 1, true) or value:match("^%a:") then
+		return false
+	end
+	if value:sub(-1) == "/" or value:find("//", 1, true) then
+		return false
+	end
+	for segment in (value .. "/"):gmatch("([^/]*)/") do
+		if segment == "" or segment == "." or segment == ".." then
+			return false
+		end
+	end
+	return true
+end
+
 ---@param dir string
 ---@param prefix string
 ---@param out string[]
@@ -53,6 +108,107 @@ local function collect_scripts(dir, prefix, out)
 	end
 end
 
+---@param dir string
+---@param prefix string
+---@param out table<string, boolean>
+local function collect_modules(dir, prefix, out)
+	local handle = uv.fs_scandir(dir)
+	if not handle then
+		return
+	end
+	local subdirs = {}
+	while true do
+		local name, t = uv.fs_scandir_next(handle)
+		if not name then
+			break
+		end
+		local full = dir .. "/" .. name
+		if t == nil then
+			local st = uv.fs_stat(full)
+			t = st and st.type or nil
+		end
+		if t == "directory" then
+			subdirs[#subdirs + 1] = { name = name, full = full }
+		elseif t == "file" or t == "link" then
+			local ext
+			if name:sub(-4) == ".lua" then
+				ext = ".lua"
+			elseif name:sub(-4) == ".dll" then
+				ext = ".dll"
+			elseif name:sub(-3) == ".so" then
+				ext = ".so"
+			end
+			if ext then
+				local stem = name:sub(1, #name - #ext)
+				local rel
+				if stem == "init" then
+					rel = prefix ~= "" and prefix or "init"
+				else
+					rel = prefix ~= "" and (prefix .. "/" .. stem) or stem
+				end
+				local modname = rel:gsub("/", ".")
+				if safe_module(modname) then
+					out[modname] = true
+				end
+			end
+		end
+	end
+	for i = 1, #subdirs do
+		local sub = subdirs[i]
+		local next_prefix = prefix ~= "" and (prefix .. "/" .. sub.name) or sub.name
+		collect_modules(sub.full, next_prefix, out)
+	end
+end
+
+---@param dir string
+---@param prefix string
+---@param out table<string, boolean>
+local function collect_colors(dir, prefix, out)
+	local handle = uv.fs_scandir(dir)
+	if not handle then
+		return
+	end
+	local subdirs = {}
+	while true do
+		local name, t = uv.fs_scandir_next(handle)
+		if not name then
+			break
+		end
+		local full = dir .. "/" .. name
+		if t == nil then
+			local st = uv.fs_stat(full)
+			t = st and st.type or nil
+		end
+		if t == "directory" then
+			subdirs[#subdirs + 1] = { name = name, full = full }
+		elseif t == "file" or t == "link" then
+			if name:sub(-4) == ".lua" or name:sub(-4) == ".vim" then
+				local stem = name:sub(1, -5)
+				local rel = prefix ~= "" and (prefix .. "/" .. stem) or stem
+				if safe_color(rel) then
+					out[rel] = true
+				end
+			end
+		end
+	end
+	for i = 1, #subdirs do
+		local sub = subdirs[i]
+		local next_prefix = prefix ~= "" and (prefix .. "/" .. sub.name) or sub.name
+		collect_colors(sub.full, next_prefix, out)
+	end
+end
+
+---@param set table<string, boolean>
+---@return string[]
+local function sorted_keys(set)
+	local list = {}
+	for name in pairs(set) do
+		list[#list + 1] = name
+	end
+	table.sort(list)
+	return list
+end
+
 --- Inspect a single installed package directory and return its precomputed runtime metadata.
 ---@param id string
 ---@param dir string
@@ -74,11 +230,17 @@ function M.inspect(id, dir, kind)
 			end
 		end
 	end
+	local modules = {}
+	collect_modules(dir .. "/lua", "", modules)
+	local colors = {}
+	collect_colors(dir .. "/colors", "", colors)
 	return {
 		kind = kind,
 		main = main or false,
 		has_after_dir = has_after_dir,
 		after_files = after_files,
+		modules = sorted_keys(modules),
+		colors = sorted_keys(colors),
 	}
 end
 
@@ -116,21 +278,6 @@ function M.build(pack_dir, broken)
 		end
 	end
 	return { version = MANIFEST_VERSION, plugins = plugins }
-end
-
----@param value any
----@return boolean
-local function has_control(value)
-	if type(value) ~= "string" then
-		return true
-	end
-	for i = 1, #value do
-		local b = value:byte(i)
-		if b < 32 or b == 127 then
-			return true
-		end
-	end
-	return false
 end
 
 ---@param value any
@@ -239,6 +386,26 @@ function M.read(pack_dir)
 			end
 			for i = 1, #entry.after_files do
 				if not safe_after_file(entry.after_files[i]) then
+					return nil
+				end
+			end
+		end
+		if entry.modules ~= nil then
+			if not is_dense_array(entry.modules) then
+				return nil
+			end
+			for i = 1, #entry.modules do
+				if not safe_module(entry.modules[i]) then
+					return nil
+				end
+			end
+		end
+		if entry.colors ~= nil then
+			if not is_dense_array(entry.colors) then
+				return nil
+			end
+			for i = 1, #entry.colors do
+				if not safe_color(entry.colors[i]) then
 					return nil
 				end
 			end
