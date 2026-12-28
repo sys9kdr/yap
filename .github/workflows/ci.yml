@@ -20,8 +20,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # README requires Neovim 0.12+; nightly guards the next release.
-        nvim: [stable, nightly]
+        # README requires Neovim 0.12+: test the minimum supported release,
+        # current stable, and nightly to guard the next release.
+        nvim: [v0.12.7, stable, nightly]
     steps:
       - uses: actions/checkout@v5
       - name: Install Neovim ${{ matrix.nvim }}
@@ -35,6 +36,9 @@ jobs:
       - name: Static source audit
         run: make static-audit
       - run: make test
+      - name: Sequential test run (minimum Neovim)
+        if: matrix.nvim == 'v0.12.7'
+        run: make test-sequential
       - name: Startup require/startuptime audit
         run: make startup-audit
 
