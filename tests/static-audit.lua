@@ -439,15 +439,6 @@ for _, name in ipairs({
 	BUILTIN_TYPES[name] = true
 end
 
--- Contract classes referenced by the base tree before the dedicated annotation
--- module lands; WS-A defines these as @class entries, which supersede this list.
-local PENDING_PROJECT_TYPES = {
-	YapCompiled = true,
-	YapEntry = true,
-	YapPlan = true,
-	YapSpec = true,
-}
-
 local function is_ident_start(c)
 	return c ~= "" and c:find("[%a_]") ~= nil
 end
@@ -1170,7 +1161,7 @@ for _, rel in ipairs(lua_files) do
 	end
 end
 for _, ref in ipairs(type_refs) do
-	if not defined_types[ref.name] and not BUILTIN_TYPES[ref.name] and not PENDING_PROJECT_TYPES[ref.name] then
+	if not defined_types[ref.name] and not BUILTIN_TYPES[ref.name] then
 		add_diag(
 			ref.rel,
 			ref.line,
@@ -1179,7 +1170,7 @@ for _, ref in ipairs(type_refs) do
 	end
 end
 
--- Check 7: annotation-only modules (including lua/yap/types.lua when present) must stay
+-- Check 7: annotation-only modules (including lua/yap/types.lua) must stay
 -- free of runtime statements and must not be required anywhere.
 local function module_names_for_rel(rel)
 	if rel:sub(1, 4) ~= "lua/" or rel:sub(-4) ~= ".lua" then
