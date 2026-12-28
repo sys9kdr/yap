@@ -119,11 +119,12 @@ end
 ---@param pack_dir string
 ---@return boolean added
 local function ensure_packpath(pack_dir)
-	local site = vim.fs.dirname(vim.fs.dirname(pack_dir))
-	if vim.fs.basename(vim.fs.dirname(pack_dir)) ~= "pack" then
+	local parent = vim.fs.dirname(pack_dir)
+	if vim.fs.basename(parent) ~= "pack" then
 		-- Unusual layout: adding the wrong directory would make every `:packadd` miss.
 		error("yap.setup: pack_dir must have a .../pack/<name> layout", 0)
 	end
+	local site = vim.fs.dirname(parent)
 	local packpath = vim.o.packpath
 	if not option_has(packpath, site) then
 		local escaped = plan_lib.rtp_escape(site)

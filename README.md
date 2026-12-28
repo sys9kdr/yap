@@ -7,7 +7,7 @@ own lockfile. It does no network or Git work during startup. It is designed as a
 small subset of lazy.nvim's specification format: enough to be familiar, not enough to be a
 compatibility layer.
 
-Requires **Neovim 0.12+** (developed and tested on 0.12.6).
+Requires **Neovim 0.13+** (developed and tested on the latest stable release).
 
 > **Experimental.** The public API and the spec format are not stable yet: they may change
 > between commits without a deprecation cycle. Pin a revision if you depend on one.

@@ -340,6 +340,20 @@ local function normalize_pack_dir(pack_dir, prefix)
 		error(prefix .. "pack_dir must be a non-empty string", 0)
 	end
 	local expanded = expand_home(pack_dir)
+	-- Fast path for the usual clean absolute Unix root: skip vim.fs.normalize's separator/segment walk.
+	if
+		expanded:byte(1) == 47
+		and expanded ~= "/"
+		and expanded:byte(-1) ~= 47
+		and not expanded:find("\\", 1, true)
+		and not expanded:find("//", 1, true)
+		and not expanded:find("/./", 1, true)
+		and not expanded:find("/../", 1, true)
+		and expanded:sub(-2) ~= "/."
+		and expanded:sub(-3) ~= "/.."
+	then
+		return expanded
+	end
 	local normalized = vim.fs.normalize(expanded, { expand_env = false })
 	if normalized:byte(-1) == 47 then -- "/"
 		normalized = normalized:gsub("/+$", "")
@@ -363,6 +377,9 @@ end
 ---@param leaf string
 ---@return string
 local function join_path(root, leaf)
+	if root:byte(-1) ~= 47 then -- "/"
+		return root .. "/" .. leaf
+	end
 	local trimmed = root:gsub("/+$", "")
 	if trimmed == "" then
 		return "/" .. leaf

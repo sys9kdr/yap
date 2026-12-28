@@ -750,9 +750,9 @@ redundant whitespace parsing were removed, normalized trigger tables allocate la
 field, dependency-free specs skip `expand_dependencies` work, `build_plan` avoids copying route id
 lists when all ids stay active, and pure rollback helpers moved out of the per-plan closure.
 
-`KNOWN_EVENTS` was also reduced to the exact 144-event intersection of supported Neovim 0.12.6
-and 0.13.0 event lists. Events outside the intersection still validate through the running
-Neovim event list fallback with case-sensitive checks, so older/newer event names work without
+`KNOWN_EVENTS` was also reduced to the exact 144-event intersection of the Neovim 0.12.6 and
+0.13.0 event lists. Events outside the intersection still validate through the running Neovim
+event list fallback with case-sensitive checks, so older/newer event names work without
 reintroducing the per-process `getcompletion` cost.
 
 Measurements (25-spec/26-entry fixture with local dirs, eager/lazy mix, events/`User` patterns,
@@ -785,10 +785,17 @@ experiment was reverted to preserve `plugin/` -> `after/plugin/` -> `config` ord
 rollback/special-path smoke checks pass, and the startup require graph remains `yap`, `yap.plan`,
 `yap.spec`.
 
-CI now also runs the minimum supported Neovim release (`v0.12.7`) alongside `stable` and
-`nightly`, with `make test-sequential` on the minimum release. That caught and fixed three
-0.12.7 compatibility issues without changing startup cost: backticks in package/runtime paths
-are now escaped for runtimepath/glob/source handling; semver prerelease `.x` identifiers and
-`^`/`~` upper-bound prerelease clearing are normalized across Neovim 0.12/0.13; and the test
-runner/startup audit write worker markers to stdout via `io.write` because 0.12 routes `print()`
-in `-l` scripts to stderr.
+A short-lived CI check on Neovim `v0.12.7` caught three compatibility issues that were fixed
+without changing startup cost: backticks in package/runtime paths are now escaped for
+runtimepath/glob/source handling; semver prerelease `.x` identifiers and `^`/`~` upper-bound
+prerelease clearing are normalized across Neovim 0.12/0.13; and the test runner/startup audit
+write worker markers to stdout via `io.write` because 0.12 routes `print()` in `-l` scripts to
+stderr. CI now targets the latest stable Neovim release only (with `make test-sequential`).
+
+A final cold-start path audit added a clean-absolute-path fast path to `normalize_pack_dir`
+(skipping `vim.fs.normalize`'s separator/segment walk; `jit.off` microbench 2.03µs → 0.28µs),
+avoided a trailing-slash `gsub` in `join_path` for clean roots, and reused `dirname` in
+`ensure_packpath`. The remaining hot path checks already use plain C substring scans (measured
+0.20µs vs 0.71µs for the equivalent Lua character-class pattern), so no further path work was
+kept; remaining cold-start cost is in require/validation/allocation work rather than path
+handling.
