@@ -446,7 +446,10 @@ contain no runtime code and are never required, and that `NOTICE`/`LICENSE` exis
 `after/plugin/yap.lua` reads `package.loaded` without requiring anything.
 
 The test suite is self-contained: it creates local Git fixtures in a temporary directory and runs
-startup/lazy behaviour in child Neovim processes. It never touches the network.
+startup/lazy behaviour in child Neovim processes. It never touches the network. Test cases live in
+`tests/suite/*.lua` area fragments; `tests/run.lua` concatenates them in lexical order into one
+chunk so helpers and section-local declarations share scope. Add new tests to the matching area
+fragment (or a new lexically ordered fragment).
 
 ```sh
 make check                            # run all CI gates in order
