@@ -50,6 +50,7 @@ local function install_opts(opts, pack_dir, lock_path)
 		force_pin = opts.force_pin == true,
 		target = opts.target,
 		self = opts.self,
+		dry_run = opts.dry_run == true,
 	}
 end
 
@@ -348,7 +349,7 @@ end
 --- moves packages between start/ and opt/ when their eager flag changed, and removes abandoned temporary directories.
 --- This is the explicit network-capable step (`update` advances revisions; `sync` installs at the locked revision when
 --- one exists).
----@param opts? { confirm?: boolean, confirm_ui?: boolean, offline?: boolean }
+---@param opts? { confirm?: boolean, confirm_ui?: boolean, offline?: boolean, force?: boolean }
 ---@return table report
 function M.sync(opts)
 	local state = require_setup("sync")
@@ -400,11 +401,14 @@ function M.update(names, opts)
 end
 
 --- Remove yap-managed installations that are no longer declared. Directories not recorded in yap's own lockfile are
---- never eligible, so another package manager's tree is untouched even under a shared pack root.
+--- never eligible, so another package manager's tree is untouched even under a shared pack root. With
+--- `opts.dry_run = true`, report what would be removed without touching directories, the lockfile or the manifest.
+---@param opts? { dry_run?: boolean }
 ---@return table report
-function M.clean()
+function M.clean(opts)
 	local state = require_setup("clean")
-	return require("yap.installer").clean(state.compiled, M._install_opts)
+	local o = install_opts(vim.tbl_extend("force", state.opts, opts or {}), state.pack_dir, state.lock_path)
+	return require("yap.installer").clean(state.compiled, o)
 end
 
 --- Structured installation state. No network and no fetch: only filesystem metadata and local git HEADs.

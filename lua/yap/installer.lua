@@ -1269,6 +1269,7 @@ end
 ---@param opts table
 ---@return table report
 function M.clean(compiled, opts)
+	opts = opts or {}
 	local root = pack_dir(opts)
 	local lock = locklib.read(lock_path(opts))
 	local wanted = {}
@@ -1278,21 +1279,31 @@ function M.clean(compiled, opts)
 		end
 	end
 
-	local removed = {}
-	local failures = {}
+	local candidates = {}
 	for id in pairs(lock.plugins) do
 		if not wanted[id] then
-			local entry = { id = id, pack_kind = "start" }
-			for _, kind in ipairs({ "start", "opt" }) do
-				entry.pack_kind = kind
-				local path = M.install_path(entry, opts)
-				if exists(path) then
-					rm(path)
-				end
-			end
-			lock.plugins[id] = nil
-			removed[#removed + 1] = id
+			candidates[#candidates + 1] = id
 		end
+	end
+	table.sort(candidates)
+
+	if opts.dry_run then
+		return { removed = {}, would_remove = candidates, failed = {}, dry_run = true }
+	end
+
+	local removed = {}
+	local failures = {}
+	for _, id in ipairs(candidates) do
+		local entry = { id = id, pack_kind = "start" }
+		for _, kind in ipairs({ "start", "opt" }) do
+			entry.pack_kind = kind
+			local path = M.install_path(entry, opts)
+			if exists(path) then
+				rm(path)
+			end
+		end
+		lock.plugins[id] = nil
+		removed[#removed + 1] = id
 	end
 	if #removed > 0 then
 		write_lock(lock_path(opts), lock, failures)
@@ -1304,15 +1315,40 @@ function M.clean(compiled, opts)
 	return { removed = removed, failed = failures }
 end
 
+---@param dir string
+---@return { name: string, path: string, type: string? }[]
+local function scan_package_dir(dir)
+	local entries = {}
+	local handle = uv.fs_scandir(dir)
+	if not handle then
+		return entries
+	end
+	while true do
+		local name, t = uv.fs_scandir_next(handle)
+		if not name then
+			break
+		end
+		local full = vim.fs.joinpath(dir, name)
+		if t == nil then
+			local st = uv.fs_stat(full)
+			t = st and st.type or nil
+		end
+		entries[#entries + 1] = { name = name, path = full, type = t }
+	end
+	return entries
+end
+
 --- Structured status: no network, no git fetch. `mismatch` means the checkout's HEAD differs from the locked revision.
 ---@param compiled table
 ---@param opts table
 ---@return table
 function M.status(compiled, opts)
+	local root = pack_dir(opts)
 	local lock = locklib.read(lock_path(opts))
 	local plugins = {}
 	local missing, mismatch, unmanaged, errors = {}, {}, {}, {}
 	local wanted = {}
+	local warnings = {}
 
 	for _, id in ipairs(ordered_ids(compiled)) do
 		local entry = compiled.registry[id]
@@ -1392,6 +1428,98 @@ function M.status(compiled, opts)
 		return a.id < b.id
 	end)
 
+	local manifestlib = require("yap.internal.manifest")
+	local manifest_path = manifestlib.path(root)
+	local manifest
+	if not exists(manifest_path) then
+		warnings[#warnings + 1] = {
+			kind = "manifest-missing",
+			path = manifest_path,
+			message = "manifest is missing; run :Yap sync to rebuild it",
+		}
+	else
+		manifest = manifestlib.read(root)
+		if not manifest then
+			warnings[#warnings + 1] = {
+				kind = "manifest-invalid",
+				path = manifest_path,
+				message = "manifest is invalid or unreadable",
+			}
+		end
+	end
+
+	local actual = {}
+	local dir_warnings = {}
+	for _, kind in ipairs({ "start", "opt" }) do
+		local dir = vim.fs.joinpath(root, kind)
+		for _, item in ipairs(scan_package_dir(dir)) do
+			local base, tag = atomic.parse_temp_name(item.name)
+			if base then
+				dir_warnings[#dir_warnings + 1] = {
+					kind = tag == "tmp" and "temp-leftover" or "backup-leftover",
+					id = base,
+					path = item.path,
+					message = tag == "tmp" and ("leftover temporary directory for %s"):format(base)
+						or ("leftover backup directory for %s"):format(base),
+				}
+			elseif item.type == "directory" or item.type == "link" then
+				actual[item.name] = item.path
+				if not lock.plugins[item.name] and not wanted[item.name] then
+					dir_warnings[#dir_warnings + 1] = {
+						kind = "orphan-dir",
+						id = item.name,
+						path = item.path,
+						message = ("package directory %s is neither declared nor recorded in the lockfile"):format(item.name),
+					}
+				end
+			end
+		end
+	end
+	table.sort(dir_warnings, function(a, b)
+		if a.kind ~= b.kind then
+			return a.kind < b.kind
+		end
+		return a.path < b.path
+	end)
+	vim.list_extend(warnings, dir_warnings)
+
+	if manifest then
+		local manifest_plugins = manifest.plugins or {}
+		local missing_entries = {}
+		for id in pairs(actual) do
+			if not manifest_plugins[id] then
+				missing_entries[#missing_entries + 1] = id
+			end
+		end
+		table.sort(missing_entries)
+		for _, id in ipairs(missing_entries) do
+			warnings[#warnings + 1] = {
+				kind = "manifest-stale",
+				id = id,
+				path = actual[id],
+				message = ("installed plugin %s is missing from the manifest"):format(id),
+			}
+		end
+		local absent_entries = {}
+		for id, entry in pairs(manifest_plugins) do
+			if not actual[id] then
+				absent_entries[#absent_entries + 1] = { id = id, kind = entry.kind or "start" }
+			end
+		end
+		table.sort(absent_entries, function(a, b)
+			return a.id < b.id
+		end)
+		for _, item in ipairs(absent_entries) do
+			local kind = item.kind == "opt" and "opt" or "start"
+			warnings[#warnings + 1] = {
+				kind = "manifest-stale",
+				id = item.id,
+				path = vim.fs.joinpath(root, kind, item.id),
+				message = ("manifest lists %s but its package directory is absent"):format(item.id),
+			}
+		end
+	end
+
 	-- yap itself as an ordinary checkout: report (offline) so `:Yap status` shows whether an update is pending.
 	local selflib = require("yap.internal.self")
 	local self_entry = opts.self ~= false and selflib.detect(opts) or nil
@@ -1408,6 +1536,7 @@ function M.status(compiled, opts)
 		unmanaged = unmanaged,
 		errors = errors,
 		stale = stale,
+		warnings = warnings,
 		self = self_state,
 		summary = {
 			total = #plugins,
@@ -1418,6 +1547,7 @@ function M.status(compiled, opts)
 			mismatch = #mismatch,
 			errors = #errors,
 			stale = #stale,
+			warnings = #warnings,
 		},
 	}
 end

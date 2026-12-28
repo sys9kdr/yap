@@ -2245,9 +2245,9 @@ test("extras: setup() registers no command; yap.extras.setup() registers :Yap on
 			"local api = require('yap')",
 			"local calls = {}",
 			"api.status = function() calls[#calls + 1] = 'status'; return { plugins = {}, summary = {} } end",
-			"api.sync = function() calls[#calls + 1] = 'sync'; return { installed = {} } end",
+			"api.sync = function(opts) calls[#calls + 1] = 'sync'; assert(opts.confirm == true and opts.force == false, 'sync opts: ' .. vim.inspect(opts)); return { installed = {} } end",
 			"api.update = function(names) calls[#calls + 1] = 'update:' .. table.concat(names or {}, ','); return { updated = {} } end",
-			"api.clean = function() calls[#calls + 1] = 'clean'; return { removed = {} } end",
+			"api.clean = function(opts) calls[#calls + 1] = 'clean'; assert(opts.dry_run == true, 'clean opts: ' .. vim.inspect(opts)); return { removed = {}, would_remove = {} } end",
 			"api.reload = function() calls[#calls + 1] = 'reload'; return { diagnostics = {} } end",
 			"require('yap.extras').setup({ use_command = false })",
 			"assert(vim.fn.exists(':Yap') == 0, 'use_command=false must skip :Yap')",
@@ -5409,6 +5409,112 @@ test("status/clean: disabled plugins, stale lock entries, unmanaged and local di
 	assert(vim.tbl_contains(after_status.unmanaged, "orphan"), "orphan should remain unmanaged")
 end)
 
+test("clean: dry_run previews without mutating and default clean removes", function()
+	local repo = make_repo("clean-dry-run", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-clean-dry-run"), "pack", "yap")
+	local lock_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	local manifestlib = require("yap.internal.manifest")
+	local manifest_path = manifestlib.path(pack_dir)
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{ url = "file://" .. repo, name = "alpha" },
+		{ url = "file://" .. repo, name = "beta" },
+		{ url = "file://" .. repo, name = "gamma" },
+	}, opts)
+	assert(#yap.sync().installed == 3, "initial install failed")
+	yap.setup({ { url = "file://" .. repo, name = "alpha" } }, opts)
+
+	local lock_before = read(lock_path)
+	local manifest_before = read(manifest_path)
+	local preview = yap.clean({ dry_run = true })
+	assert(preview.dry_run == true, "dry_run flag missing: " .. vim.inspect(preview))
+	assert(#preview.removed == 0, "dry_run reported removals: " .. vim.inspect(preview))
+	assert(#preview.failed == 0, "dry_run failed: " .. vim.inspect(preview))
+	assert(vim.deep_equal(preview.would_remove, { "beta", "gamma" }), vim.inspect(preview.would_remove))
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/beta")) == 1, "dry_run removed beta")
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/gamma")) == 1, "dry_run removed gamma")
+	assert(read(lock_path) == lock_before, "dry_run modified lockfile")
+	assert(read(manifest_path) == manifest_before, "dry_run modified manifest")
+
+	local cleaned = yap.clean()
+	assert(#cleaned.failed == 0, vim.inspect(cleaned))
+	assert(vim.deep_equal(cleaned.removed, { "beta", "gamma" }), vim.inspect(cleaned.removed))
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/beta")) == 0, "clean kept beta")
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/gamma")) == 0, "clean kept gamma")
+	local lock_after = vim.json.decode(read(lock_path))
+	assert(lock_after.plugins.alpha and not lock_after.plugins.beta and not lock_after.plugins.gamma, "lock not updated")
+	local manifest_after = vim.json.decode(read(manifest_path))
+	assert(manifest_after.plugins.alpha and not manifest_after.plugins.beta, "manifest not rebuilt")
+end)
+
+test("status: reports manifest, leftover and orphan warnings", function()
+	local repo = make_repo("status-warnings", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-status-warnings"), "pack", "yap")
+	local manifestlib = require("yap.internal.manifest")
+	local manifest_path = manifestlib.path(pack_dir)
+	local opts = setup_opts(pack_dir)
+	yap.setup({ { url = "file://" .. repo, name = "alpha" } }, opts)
+	assert(yap.sync().installed[1] == "alpha", "initial install failed")
+
+	local function warnings_of(status, kind)
+		return vim.tbl_filter(function(w)
+			return w.kind == kind
+		end, status.warnings or {})
+	end
+	local function has_warning(status, kind, id)
+		for _, w in ipairs(warnings_of(status, kind)) do
+			if id == nil or w.id == id then
+				return w
+			end
+		end
+		return nil
+	end
+
+	vim.fn.delete(manifest_path)
+	local missing = yap.status()
+	assert(has_warning(missing, "manifest-missing"), "missing manifest not reported: " .. vim.inspect(missing.warnings))
+	assert(missing.summary.warnings == #missing.warnings, "summary warnings mismatch")
+
+	write(manifest_path, "{broken")
+	local invalid = yap.status()
+	assert(has_warning(invalid, "manifest-invalid"), "invalid manifest not reported: " .. vim.inspect(invalid.warnings))
+
+	manifestlib.rebuild(pack_dir)
+	local start_dir = vim.fs.joinpath(pack_dir, "start")
+	write(vim.fs.joinpath(start_dir, "extra/marker"), "x")
+	local manifest = vim.json.decode(read(manifest_path))
+	manifest.plugins.ghost = { kind = "start", main = false, has_after_dir = false }
+	write(manifest_path, vim.json.encode(manifest))
+	write(vim.fs.joinpath(start_dir, "orphan/marker"), "x")
+	local dead = dead_pid()
+	local temp_path = vim.fs.joinpath(start_dir, ("alpha.yap-tmp-%d-1"):format(dead))
+	local backup_path = vim.fs.joinpath(start_dir, ("alpha.yap-old-%d-1"):format(dead))
+	write(vim.fs.joinpath(temp_path, "marker"), "x")
+	write(vim.fs.joinpath(backup_path, "marker"), "x")
+
+	local status = yap.status()
+	assert(
+		has_warning(status, "manifest-stale", "extra"),
+		"missing manifest entry not reported: " .. vim.inspect(status.warnings)
+	)
+	assert(
+		has_warning(status, "manifest-stale", "ghost"),
+		"absent manifest entry not reported: " .. vim.inspect(status.warnings)
+	)
+	local temp = has_warning(status, "temp-leftover", "alpha")
+	assert(temp and temp.path == temp_path, "temp leftover not reported: " .. vim.inspect(status.warnings))
+	local backup = has_warning(status, "backup-leftover", "alpha")
+	assert(backup and backup.path == backup_path, "backup leftover not reported: " .. vim.inspect(status.warnings))
+	local orphan = has_warning(status, "orphan-dir", "orphan")
+	assert(
+		orphan and orphan.path == vim.fs.joinpath(start_dir, "orphan"),
+		"orphan dir not reported: " .. vim.inspect(status.warnings)
+	)
+	for _, w in ipairs(warnings_of(status, "orphan-dir")) do
+		assert(w.id ~= "alpha", "temp/backup reported as orphan: " .. vim.inspect(status.warnings))
+	end
+end)
+
 test("status: reports a lock source that differs from the declared source as mismatch", function()
 	local repo_a = make_repo("status-src-a", { { tag = "v1.0.0", value = "one" } })
 	local repo_b = make_repo("status-src-b", { { tag = "v1.0.0", value = "two" } })
@@ -6899,8 +7005,17 @@ test("commands: status summary includes errors, unmanaged and error detail", fun
 		stale = {},
 		unmanaged = { "extra" },
 		errors = { "broken" },
+		warnings = {
+			{ kind = "manifest-missing", path = "/tmp/manifest", message = "manifest is missing" },
+			{
+				kind = "orphan-dir",
+				id = "stray",
+				path = "/tmp/stray",
+				message = "package directory stray is neither declared nor recorded in the lockfile",
+			},
+		},
 		self = { state = "error", rev = "fedcba987654", error = "could not read HEAD" },
-		summary = { total = 2, installed = 2, missing = 0, mismatch = 0, errors = 1, stale = 0 },
+		summary = { total = 2, installed = 2, missing = 0, mismatch = 0, errors = 1, stale = 0, warnings = 2 },
 	}
 	local calls = capture_notify(function()
 		commands.dispatch({
@@ -6918,6 +7033,11 @@ test("commands: status summary includes errors, unmanaged and error detail", fun
 	assert(contains(msg, "broken"), msg)
 	assert(contains(msg, "fatal: not a git repository"), msg)
 	assert(contains(msg, "could not read HEAD"), msg)
+	assert(contains(msg, "warning [manifest-missing]"), msg)
+	assert(contains(msg, "manifest is missing"), msg)
+	assert(contains(msg, "warning [orphan-dir] stray"), msg)
+	assert(contains(msg, "package directory stray is neither declared nor recorded in the lockfile"), msg)
+	assert(contains(msg, "warnings 2"), msg)
 
 	local fallback_calls = capture_notify(function()
 		commands.dispatch({
@@ -6932,6 +7052,49 @@ test("commands: status summary includes errors, unmanaged and error detail", fun
 		}, { fargs = { "status" }, bang = false })
 	end)
 	assert(contains(fallback_calls[1].msg, "errors 1"), fallback_calls[1].msg)
+end)
+
+test("commands: clean previews unless bang and sync! skips confirmation", function()
+	local commands = require("yap.commands")
+	local sync_opts = {}
+	for _, bang in ipairs({ false, true }) do
+		local calls = capture_notify(function()
+			commands.dispatch({
+				sync = function(opts)
+					sync_opts[bang and "bang" or "plain"] = opts
+					return { installed = {} }
+				end,
+			}, { fargs = { "sync" }, bang = bang })
+		end)
+		assert(#calls == 1, "expected one notification: " .. vim.inspect(calls))
+	end
+	assert(sync_opts.plain.confirm == true and sync_opts.plain.force == false, vim.inspect(sync_opts.plain))
+	assert(sync_opts.bang.confirm == false and sync_opts.bang.force == true, vim.inspect(sync_opts.bang))
+
+	local repo = make_repo("commands-clean", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-commands-clean"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{ url = "file://" .. repo, name = "alpha" },
+		{ url = "file://" .. repo, name = "beta" },
+	}, opts)
+	assert(#yap.sync().installed == 2, "initial install failed")
+	yap.setup({ { url = "file://" .. repo, name = "alpha" } }, opts)
+	local beta_dir = vim.fs.joinpath(pack_dir, "start/beta")
+
+	local preview_calls = capture_notify(function()
+		commands.dispatch(yap, { fargs = { "clean" }, bang = false })
+	end)
+	assert(#preview_calls == 1, vim.inspect(preview_calls))
+	assert(contains(preview_calls[1].msg, "would remove 1: beta"), preview_calls[1].msg)
+	assert(vim.fn.isdirectory(beta_dir) == 1, ":Yap clean deleted instead of previewing")
+
+	local clean_calls = capture_notify(function()
+		commands.dispatch(yap, { fargs = { "clean" }, bang = true })
+	end)
+	assert(#clean_calls == 1, vim.inspect(clean_calls))
+	assert(contains(clean_calls[1].msg, "removed 1: beta"), clean_calls[1].msg)
+	assert(vim.fn.isdirectory(beta_dir) == 0, ":Yap clean! did not delete")
 end)
 
 ---------------------------------------------------------------------------
