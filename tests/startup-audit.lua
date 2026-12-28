@@ -133,10 +133,10 @@ local function lua_quote(value)
 end
 
 local function rtp_escape(path)
-	if not path:find("[\\,%[%]{}*?$]") then
+	if not path:find("[\\,%[%]{}*?$`]") then
 		return path
 	end
-	return (path:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1"))
+	return (path:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$`])", "\\%1"))
 end
 
 local function env_number(name, default, integer, minimum)
@@ -417,15 +417,18 @@ local ok, err = xpcall(function()
 			"        end",
 			"        table.sort(mods)",
 			"        for _, name in ipairs(mods) do",
-			"          print('YAP_AUDIT_MODULE ' .. name)",
+			"          io.write('YAP_AUDIT_MODULE ' .. name .. '\\n')",
 			"        end",
+			"        io.flush()",
 			"      end)",
 			"      if not ok then",
-			"        print('YAP_AUDIT_FAIL ' .. tostring(err))",
+			"        io.write('YAP_AUDIT_FAIL ' .. tostring(err) .. '\\n')",
+			"        io.flush()",
 			"        vim.cmd('cq')",
 			"        return",
 			"      end",
-			"      print('YAP_AUDIT_DONE')",
+			"      io.write('YAP_AUDIT_DONE\\n')",
+			"      io.flush()",
 			"    end",
 			"    vim.cmd('qa!')",
 			"  end,",
@@ -780,11 +783,13 @@ local ok, err = xpcall(function()
 			"      assert(vim.g.audit_rollback_old_plugin == 1, 'new event trigger leaked after failed reload')",
 			"    end)",
 			"    if not ok then",
-			"      print('YAP_AUDIT_FAIL ' .. tostring(err))",
+			"      io.write('YAP_AUDIT_FAIL ' .. tostring(err) .. '\\n')",
+			"      io.flush()",
 			"      vim.cmd('cq')",
 			"      return",
 			"    end",
-			"    print('YAP_AUDIT_SMOKE_DONE')",
+			"    io.write('YAP_AUDIT_SMOKE_DONE\\n')",
+			"    io.flush()",
 			"    vim.cmd('qa!')",
 			"  end,",
 			"})",
@@ -892,11 +897,13 @@ local ok, err = xpcall(function()
 			"      literal_once(runtime_paths, " .. lua_quote(special_managed_dir .. "/after") .. ", 'runtimepath')",
 			"    end)",
 			"    if not ok then",
-			"      print('YAP_AUDIT_FAIL ' .. tostring(err))",
+			"      io.write('YAP_AUDIT_FAIL ' .. tostring(err) .. '\\n')",
+			"      io.flush()",
 			"      vim.cmd('cq')",
 			"      return",
 			"    end",
-			"    print('YAP_AUDIT_SMOKE_DONE')",
+			"    io.write('YAP_AUDIT_SMOKE_DONE\\n')",
+			"    io.flush()",
 			"    vim.cmd('qa!')",
 			"  end,",
 			"})",

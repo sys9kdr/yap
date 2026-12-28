@@ -354,19 +354,19 @@ pack/yap/opt/<name>     lazy plugins; activated with :packadd
   explicit error naming the plugin instead of loading it), or declare `module` explicitly for a
   module name that does not match the checkout layout. Selecting `:colorscheme <name>` likewise
   loads the first unloaded plugin that provides `colors/<name>.{lua,vim}`.
-- Package directories may contain `$`, `#`, `%`, commas and glob metacharacters; this covers both
-  local `dir`/`dev` checkouts and managed installs under a special-character `pack_dir`. yap
-  escapes them when sourcing `plugin/`, `ftdetect/` and `after/plugin/` files and when updating
-  `packpath`/`runtimepath`. When a package directory contains `$` or glob bracket/brace characters
-  (`[`, `]`, `{`, `}`) that Neovim's native runtime lookup cannot resolve, yap explicitly sources
-  its `plugin/`, `ftdetect/` and `after/plugin/` files instead of relying on the native pass (for
-  both local and managed packages). Neovim itself still expands `$VAR` and can fail to resolve
-  entries containing `$` or glob bracket/brace characters when resolving runtime files from
-  `runtimepath` (for example `:colorscheme`, module `require()` or `nvim_get_runtime_file`), so
-  runtime files Neovim resolves itself are subject to that limitation for such paths (including
-  eager/init-time plugins that rely on native lookup); yap's explicit sourcing of those three
-  directories is unaffected. Use a path without those characters when native
-  `require()`/`:colorscheme` resolution from the plugin directory is required.
+- Package directories may contain `$`, `#`, `%`, commas, backticks and glob metacharacters; this
+  covers both local `dir`/`dev` checkouts and managed installs under a special-character
+  `pack_dir`. yap escapes them when sourcing `plugin/`, `ftdetect/` and `after/plugin/` files and
+  when updating `packpath`/`runtimepath`. When a package directory contains `$`, backticks or glob
+  bracket/brace characters (`[`, `]`, `{`, `}`) that Neovim's native runtime lookup cannot
+  resolve, yap explicitly sources its `plugin/`, `ftdetect/` and `after/plugin/` files instead of
+  relying on the native pass (for both local and managed packages). Neovim itself still expands
+  `$VAR` and can fail to resolve entries containing `$` or glob bracket/brace characters when
+  resolving runtime files from `runtimepath` (for example `:colorscheme`, module `require()` or
+  `nvim_get_runtime_file`), so runtime files Neovim resolves itself are subject to that limitation
+  for such paths (including eager/init-time plugins that rely on native lookup); yap's explicit
+  sourcing of those three directories is unaffected. Use a path without those characters when
+  native `require()`/`:colorscheme` resolution from the plugin directory is required.
 - Lazy triggers activate dependencies first, then `:packadd` the plugin, then handle that
   plugin's `after/plugin` scripts. Once a plugin loads (by any path), its key triggers and
   command stubs are removed before its files are sourced, so they cannot shadow mappings or

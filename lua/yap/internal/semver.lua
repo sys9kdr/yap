@@ -222,8 +222,8 @@ end
 
 --- lazy.nvim's SemverRange:matches requires the candidate's prerelease to equal the lower bound's; vim.version.range
 --- does not, so `>1.2.3` would otherwise include `1.2.4-alpha`. Wrap only `has`; the range check stays Neovim's.
---- Neovim intentionally clears the prerelease tag on computed `^`/`~` upper bounds (e.g. `~1.2.3-alpha` has upper
---- bound `1.3.0`), whereas lazy.nvim keeps it on the upper bound; tests document this intentional Neovim difference.
+--- Neovim 0.13 clears the prerelease tag on computed `^`/`~` upper bounds (e.g. `~1.2.3-alpha` has upper bound
+--- `1.3.0`), while Neovim 0.12 retains it; normalize the upper bound here so supported Neovim versions agree.
 ---@param spec string
 ---@param range vim.VersionRange
 ---@return vim.VersionRange
@@ -239,6 +239,13 @@ local function with_lower_prerelease(spec, range)
 	if hyphen then
 		lower = spec:sub(1, hyphen - 1)
 	end
+	-- Neovim 0.12 keeps the prerelease on computed `^`/`~` upper bounds while 0.13 clears it; clear it here so range
+	-- matching is consistent across supported Neovim versions.
+	if lower:match("^[%^~]") and type(range.to) == "table" and range.to.prerelease ~= nil then
+		pcall(function()
+			range.to.prerelease = nil
+		end)
+	end
 	-- lazy.nvim lowercases the whole bound (`spec:lower()` in lazy/manage/semver.lua), so its prerelease tag is
 	-- case-insensitive: `1.2.3-RC.1` accepts `1.2.3-rc.1` and rejects the uppercase spelling. Keep parity.
 	local version = lower:lower():match("^[%^=<>~]*(.*)$") or ""
@@ -247,6 +254,42 @@ local function with_lower_prerelease(spec, range)
 	local core, rest = version:match("^([^-+]*)(.*)$")
 	version = core:gsub("%.[%*x]", "") .. rest
 	local ok, parsed = pcall(vim.version.parse, version)
+	-- Neovim 0.12 strips `.x`/`.X` from prerelease identifiers while 0.13 preserves them. Restore the parsed
+	-- prerelease identifiers on the range bounds so exact and comparator matching is consistent across versions.
+	local function set_prerelease(target, prerelease)
+		if type(target) == "table" and target.prerelease ~= prerelease then
+			pcall(function()
+				target.prerelease = prerelease
+			end)
+		end
+	end
+	if ok and parsed and parsed.prerelease ~= nil then
+		if hyphen then
+			set_prerelease(range.from, parsed.prerelease)
+			local upper = spec:sub(hyphen + 3):lower()
+			local ucore, urest = upper:match("^([^-+]*)(.*)$")
+			local uok, uparsed = pcall(vim.version.parse, ucore:gsub("%.[%*x]", "") .. urest)
+			if uok and uparsed and uparsed.prerelease ~= nil then
+				set_prerelease(range.to, uparsed.prerelease)
+			end
+		else
+			local op = lower:match("^[%^~<>=]*") or ""
+			if op == ">" then
+				set_prerelease(range.from, parsed.prerelease .. ".0")
+			elseif op == "<=" then
+				set_prerelease(range.to, parsed.prerelease .. ".0")
+			elseif op == "<" then
+				set_prerelease(range.to, parsed.prerelease)
+			elseif op == ">=" then
+				set_prerelease(range.from, parsed.prerelease)
+			else -- exact, =, ^, ~
+				set_prerelease(range.from, parsed.prerelease)
+				if op == "" or op == "=" then
+					set_prerelease(range.to, parsed.prerelease)
+				end
+			end
+		end
+	end
 	local want = ok and parsed and parsed.prerelease or nil
 	-- "<"/"<=" has no lower-bound prerelease (lower bound is 0.0.0), but a "<=" boundary
 	-- prerelease candidate itself must still match, so allow nil or the operand's prerelease.

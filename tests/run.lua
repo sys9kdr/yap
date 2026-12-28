@@ -2995,7 +2995,7 @@ test("installer: build preparation and cleanup handle special-character paths an
 	local opts = setup_opts(pack_dir)
 	local original_rtp = vim.o.runtimepath
 	local custom_entry = vim.fs.joinpath(root, "escaped,dir$HOME#%`x")
-	local escaped_entry = custom_entry:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1")
+	local escaped_entry = custom_entry:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$`])", "\\%1")
 	local custom_rtp = escaped_entry .. "," .. original_rtp
 	vim.o.runtimepath = custom_rtp
 	package.loaded["demo"] = nil
@@ -3012,7 +3012,7 @@ test("installer: build preparation and cleanup handle special-character paths an
 					assert(require("demo").v == "one", "plugin module not resolvable from special path")
 					assert(vim.g.demo_plugin == 1, "plugin file not sourced from special path")
 					assert(vim.g.build_special_ftdetect == 1, "ftdetect file not sourced from special path")
-					local escaped_temp = plugin.dir:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1")
+					local escaped_temp = plugin.dir:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$`])", "\\%1")
 					assert(vim.o.runtimepath:find(escaped_temp, 1, true), "escaped temporary runtimepath entry missing")
 					vim.g.build_special_ok = true
 				end,
@@ -10382,7 +10382,9 @@ local function main()
 				vim.fn.delete(TMP, "rf")
 				vim.cmd("cq")
 			end
-			print("__YAP_TEST_RESULTS__" .. encoded)
+			-- Neovim 0.12 routes `print()` in `-l` scripts to stderr; the parent worker parser reads stdout.
+			io.write("__YAP_TEST_RESULTS__" .. encoded .. "\n")
+			io.flush()
 			vim.fn.delete(TMP, "rf")
 			for _, r in ipairs(results) do
 				if not r.ok then

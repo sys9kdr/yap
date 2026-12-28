@@ -474,6 +474,7 @@ local function local_dir_native_runtime_ok(dir)
 		or dir:find("]", 1, true)
 		or dir:find("{", 1, true)
 		or dir:find("}", 1, true)
+		or dir:find("`", 1, true)
 	)
 end
 

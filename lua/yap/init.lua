@@ -69,6 +69,7 @@ local function option_has(value, path)
 			or path:find("*", 1, true)
 			or path:find("?", 1, true)
 			or path:find("$", 1, true)
+			or path:find("`", 1, true)
 		) and not value:find("\\", 1, true)
 	then
 		local n = #value
@@ -184,6 +185,7 @@ local function annotate(compiled, pack_dir)
 				or install_dir:find("]", 1, true)
 				or install_dir:find("{", 1, true)
 				or install_dir:find("}", 1, true)
+				or install_dir:find("`", 1, true)
 			entry.managed_native_start_ok = not special and not install_dir:find(",", 1, true)
 			entry.managed_start_native_plugin_ok = not special
 		end

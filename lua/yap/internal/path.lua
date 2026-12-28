@@ -7,10 +7,10 @@ local M = {}
 ---@param path string
 ---@return string
 function M.rtp_escape(path)
-	if not path:find("[\\,%[%]{}*?$]") then
+	if not path:find("[\\,%[%]{}*?$`]") then
 		return path
 	end
-	return (path:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1"))
+	return (path:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$`])", "\\%1"))
 end
 
 -- Split a raw 'runtimepath' option value on unescaped commas, keeping each entry's original escaping so entries we do
@@ -102,7 +102,7 @@ end
 ---@param segment string
 ---@return string
 function M.glob_escape(segment)
-	return (segment:gsub("[\\%[%]{}*?$]", "\\%0"))
+	return (segment:gsub("[\\%[%]{}*?$`]", "\\%0"))
 end
 
 local source_env_counter = 0

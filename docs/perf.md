@@ -784,3 +784,11 @@ experiment was reverted to preserve `plugin/` -> `after/plugin/` -> `config` ord
 223-test suite covers both startup argv directory and file cases, the startup audit's
 rollback/special-path smoke checks pass, and the startup require graph remains `yap`, `yap.plan`,
 `yap.spec`.
+
+CI now also runs the minimum supported Neovim release (`v0.12.7`) alongside `stable` and
+`nightly`, with `make test-sequential` on the minimum release. That caught and fixed three
+0.12.7 compatibility issues without changing startup cost: backticks in package/runtime paths
+are now escaped for runtimepath/glob/source handling; semver prerelease `.x` identifiers and
+`^`/`~` upper-bound prerelease clearing are normalized across Neovim 0.12/0.13; and the test
+runner/startup audit write worker markers to stdout via `io.write` because 0.12 routes `print()`
+in `-l` scripts to stderr.

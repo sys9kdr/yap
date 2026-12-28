@@ -49,6 +49,7 @@ local function has_rtp_special(path)
 		or path:find("*", 1, true)
 		or path:find("?", 1, true)
 		or path:find("$", 1, true)
+		or path:find("`", 1, true)
 end
 
 ---@param path string
@@ -57,7 +58,7 @@ local function rtp_escape(path)
 	if not has_rtp_special(path) then
 		return path
 	end
-	return (path:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1"))
+	return (path:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$`])", "\\%1"))
 end
 
 -- Split a raw 'runtimepath' option value on unescaped commas, keeping each entry's original escaping so entries we do
@@ -335,6 +336,7 @@ local function local_dir_native_runtime_ok(dir)
 		or dir:find("]", 1, true)
 		or dir:find("{", 1, true)
 		or dir:find("}", 1, true)
+		or dir:find("`", 1, true)
 	)
 end
 
@@ -417,6 +419,7 @@ local function source_ftdetect(dir)
 		or dir:find("*", 1, true)
 		or dir:find("?", 1, true)
 		or dir:find("$", 1, true)
+		or dir:find("`", 1, true)
 	then
 		require("yap.internal.plan_cold").source_ftdetect(dir, sourced_ftdetect)
 		return

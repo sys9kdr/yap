@@ -473,16 +473,17 @@ exactly-once execution of arbitrary detection scripts is not guaranteed.
 
 `pack_dir` is expanded (`~`), normalized, and if relative made absolute once when `setup()` runs;
 `reload()` keeps that anchored root even if the working directory changes. A `pack_dir` containing
-`$`, `#`, `%`, commas or glob metacharacters is escaped when yap adds its `site` directory to
-'packpath' and when it updates 'runtimepath' (as is yap's own `<root>/after` hook path).
+`$`, `#`, `%`, commas, backticks or glob metacharacters is escaped when yap adds its `site`
+directory to 'packpath' and when it updates 'runtimepath' (as is yap's own `<root>/after` hook
+path).
 
 Package directories are treated literally when yap sources `plugin/`, `ftdetect/` and
-`after/plugin/` files and when it updates 'runtimepath': `$`, `#`, `%`, commas and glob
+`after/plugin/` files and when it updates 'runtimepath': `$`, `#`, `%`, commas, backticks and glob
 metacharacters are escaped. This covers both local `dir`/`dev` checkouts and managed installs under
-a special-character `pack_dir`. When a package directory contains `$` or glob bracket/brace
-characters (`[`, `]`, `{`, `}`) that Neovim's native lookup cannot resolve, yap explicitly sources
-its `plugin/`, `ftdetect/` and `after/plugin/` files for both local and managed packages instead of
-relying on the native pass.
+a special-character `pack_dir`. When a package directory contains `$`, backticks or glob
+bracket/brace characters (`[`, `]`, `{`, `}`) that Neovim's native lookup cannot resolve, yap
+explicitly sources its `plugin/`, `ftdetect/` and `after/plugin/` files for both local and managed
+packages instead of relying on the native pass.
 
 Neovim's own runtime-file lookup still expands `$VAR` in 'runtimepath' entries and can fail to
 resolve entries containing `$` or glob bracket/brace characters, so runtime files Neovim resolves
