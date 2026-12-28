@@ -646,7 +646,7 @@ snapshots check raw `maparg` existence before fetching the dictionary. Measured 
   from allocating normalized metadata; ordinary configs without `module` fields avoid most of
   that cost, and the tradeoff is accepted for simpler/faster load-time paths.
 
-`make test` passes with 223 tests, `make startup-audit` still reports only `yap`, `yap.plan` and
+`make test` passes with 238 tests, `make startup-audit` still reports only `yap`, `yap.plan` and
 `yap.spec` in the normal startup graph, and the audit's rollback/special-path smoke checks pass.
 
 ## LuaCATS validation and plan precompute (2026-12-27)
@@ -781,7 +781,7 @@ The same integration also verified the issue #1 startup-buffer case against the 
 `after/plugin` hook timing (`plugin/` -> `after/plugin/` -> `config`, before `BufEnter`/argv
 buffers) and ported the still-relevant hardening fixes from old PRs #2/#4; a setup-time config
 experiment was reverted to preserve `plugin/` -> `after/plugin/` -> `config` ordering. The full
-223-test suite covers both startup argv directory and file cases, the startup audit's
+238-test suite covers both startup argv directory and file cases, the startup audit's
 rollback/special-path smoke checks pass, and the startup require graph remains `yap`, `yap.plan`,
 `yap.spec`.
 
@@ -829,3 +829,27 @@ measurement: manual byte-loop `unsafe_text_reason` (cold regression from JIT tra
 single-string `canon_index` storage (regressed compile), `allowed_ids` single-id fast path (no
 win), and two-level key-group tables (warm regression). The hot require graph remains exactly
 `yap`, `yap.plan`, `yap.spec`.
+
+## Cold-start performance audit gate and optional integrations (2026-12-28)
+
+`make perf-audit` (`tests/perf-audit.lua`) now guards cold-start compile/setup/plan performance
+offline and deterministically (~0.55s per run): it generates a 23-entry realistic fixture plus a
+300-local-dir scaling fixture, runs fresh headless Neovim children with isolated XDG and warm
+`vim.loader`, checks the hot require allowlist, and enforces generous absolute budgets plus
+large/small scaling ratios and `jit.off` microbench budgets (all overridable with
+`YAP_PERF_AUDIT_*`). Five repeated local runs measured: require `yap` 0.72–0.77ms, small compile
+0.34–0.42ms, small setup 0.68–0.84ms, large setup 4.93–5.23ms, large `run_plan` 3.67–3.97ms,
+warm `jit.off` compile 109–126µs; CI runs it after `make startup-audit`.
+
+Optional integrations were also added without changing default startup cost or require graph:
+
+- opt-in `confirm_ui = true` buffer confirmation for update/sync (lazy `internal.confirm_ui`; default
+  legacy `vim.fn.confirm` unchanged);
+- opt-in `yap.extras.rockspec` build function (lazy module; `luarocks make` via argv list, default
+  `deps_mode = "none"`, offline forces `none`);
+- experimental opt-in `startup_takeover = true` prototype (lazy `internal.startup_takeover`;
+  per-plugin `plugin/ -> ftdetect/ -> config -> after/plugin/` order; currently covers declared
+  specs only, so it remains opt-in and is not enabled by default).
+
+Default startup remains native `loadplugins`, with require graph `yap`, `yap.plan`, `yap.spec`
+and 238 tests passing.

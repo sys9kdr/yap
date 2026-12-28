@@ -149,7 +149,9 @@ It also installs missing plugins, supports `offline`, `force`, `force_pin` and
 modifications and untracked files alone on a same-revision update unless tracked files are
 missing, in which case it repairs the checkout. `names` must be an array of plugin-id strings;
 `update(opts)` is accepted for an option-only table, `update({})` is a no-op, and mixed
-name/option tables are rejected.
+name/option tables are rejected. An opt-in `confirm_ui = true` (setup or per call) replaces the
+legacy `vim.fn.confirm` prompt with a `vim.pack.update`-style confirmation buffer (`:write`
+accepts, `:quit` cancels, `]]`/`[[` navigate pending items); default behavior is unchanged.
 
 When yap itself was installed as a git clone (the documented layout), `update()`
 also fast-forwards yap's own checkout, but only from a clean tree on the default
@@ -395,6 +397,13 @@ after the pass can source more scripts. The VimEnter finalizer is a safety net f
 sequences that never source the hook (`loadplugins` disabled after `setup()`, or the directory
 missing from 'runtimepath'). If `loadplugins` is turned off after `setup()`, Neovim never sources
 native start packages; the finalizer still runs their `config` once.
+
+An experimental opt-in `startup_takeover = true` instead disables Neovim's native plugin pass during
+`init.lua` and lets yap source declared plugins itself in per-plugin
+`plugin/ -> ftdetect/ -> config -> after/plugin/` order (with `loadplugins`/plan rollback on setup
+failure). It currently covers yap-declared specs only; unmanaged `pack/*/start` packages and
+non-pack runtime plugin directories are not scanned in takeover mode, so it remains opt-in and
+does not change the default contract.
 
 ### Reload and startup trigger replay
 
@@ -661,9 +670,13 @@ Builds run only for managed plugins during `sync()`/`update()`, in the temporary
 replacement. An explicit build string (shell command, `:` Ex command, or `.lua` file resolved
 relative to the checkout), list, or function runs with the checkout as `cwd`; `.lua` files and
 functions receive the full spec-derived plugin table (with `dir` pointing at the temporary
-checkout) and a prepared 'runtimepath'. Shell build commands use `$SHELL`, then `'shell'`, then
-`sh` (with `/c` for `cmd.exe`). Omitted `build` auto-detects `build.lua` then `build/init.lua`;
-`build = false` or an empty list disables builds. Preparing a
+checkout, plus `offline` for the current operation) and a prepared 'runtimepath'. Shell build
+commands use `$SHELL`, then `'shell'`, then `sh` (with `/c` for `cmd.exe`). Omitted `build`
+auto-detects `build.lua` then `build/init.lua`; `build = false` or an empty list disables builds.
+Optional LuaRocks/rockspec support is not part of core: the opt-in `yap.extras.rockspec` module
+can be wired as a build function and runs `luarocks make` via argv list into a checkout-local tree
+(default `deps_mode = "none"`, offline forces `none`) before exporting modules under `lua/`.
+Preparing a
 `:` command sources the checkout's `plugin/`/`ftdetect/` files, then restores 'runtimepath' and
 unloads Lua modules loaded from the temporary checkout; other sourced side effects (commands,
 mappings, autocommands, globals, jobs) remain for the session. Local `dir`/`dev` checkouts never
@@ -710,7 +723,9 @@ The startup path should primarily consist of:
 - Allowing Neovim to handle native packages.
 
 The hot require path is limited to `yap`, `yap.spec` and `yap.plan` (enforced by the startup
-audit); cold modules such as installer, git, lock, manifest, diag and dispatch load lazily.
+audit); cold modules such as installer, git, lock, manifest, diag, dispatch and optional
+confirm_ui/rockspec/startup_takeover integrations load lazily. `make perf-audit` separately guards
+cold-start compile/setup/plan timings and scaling with generous offline budgets.
 
 ### Caching
 

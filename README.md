@@ -143,6 +143,9 @@ nothing, and mixed name/option tables are rejected. Returns:
 Useful options:
 
 - `force = true` — do not ask for confirmation.
+- `confirm_ui = true` — opt in to the buffer-based confirmation UI instead of `vim.fn.confirm`
+  (see [Optional confirmation UI](#optional-confirmation-ui)); `confirm = false` or `force = true`
+  still disables confirmation.
 - `offline = true` — never fetch.
 - `target = "lockfile"` — check out the revision already recorded in the lockfile. Restore an old
   lockfile (from version control) first, then run this to revert an update. This also skips the
@@ -206,6 +209,7 @@ and keeps the previous plan active; arbitrary side effects from hooks/plugins th
 require("yap").setup(specs, {
   pack_dir = vim.fs.joinpath(vim.fn.stdpath("data"), "site", "pack", "yap"),
   confirm = false,     -- ask before replacing installations (requires a UI)
+  confirm_ui = false,  -- opt-in buffer confirmation UI for update/sync (requires a UI)
   offline = false,     -- never touch the network
   force = false,       -- skip update confirmation
   dev = { path = "~/projects", patterns = { "my-org/" }, fallback = false },
@@ -215,11 +219,27 @@ require("yap").setup(specs, {
 `pack_dir` is the package root. Its parent layout must be `.../pack/<name>` so that yap can put
 the corresponding `site` directory on `packpath` for `:packadd`. `~` is expanded and the path is
 normalized; a relative `pack_dir` is made absolute when `setup()` runs, and `reload()` keeps that
-anchored root even if the working directory changes later. Literal `$`, commas, `#`, `%` and glob
-metacharacters in `pack_dir` are escaped when yap updates `packpath`/`runtimepath` and sources
-files; see [Loading model](#loading-model) for the remaining Neovim lookup limitations. The
-lockfile lives inside the package root (`<pack_dir>/yap-lock.json`): installations and lock always
-sit together.
+anchored root even if the working directory changes later. Literal `$`, commas, `#`, `%`,
+backticks and glob metacharacters in `pack_dir` are escaped when yap updates
+`packpath`/`runtimepath` and sources files; see [Loading model](#loading-model) for the remaining
+Neovim lookup limitations. The lockfile lives inside the package root (`<pack_dir>/yap-lock.json`):
+installations and lock always sit together.
+
+### Optional confirmation UI
+
+Set `confirm_ui = true` in `setup()` (or per call in `update(..., { confirm_ui = true })` /
+`sync({ confirm = true, confirm_ui = true })`) to opt in to a `vim.pack.update`-style confirmation
+buffer instead of the legacy `vim.fn.confirm` prompt. The buffer opens in a separate tabpage and
+shows pending updates/installs/relocations, revision before/after and labels, source, self-update
+details and failures. `:write` accepts, `:quit`/closing the window cancels, and `]]`/`[[` jump
+between item sections. `:Yap update!` still skips confirmation. With no UI attached it falls back
+to the existing auto-accept behavior; the default (without `confirm_ui`) is unchanged.
+
+`startup_takeover = true` is an **experimental** opt-in: during `init.lua` it disables Neovim's
+native plugin pass and lets yap source declared plugins in per-plugin order
+(`plugin/` -> `ftdetect/` -> `config` -> `after/plugin/`). It currently does not scan unmanaged
+`pack/*/start` packages or non-pack runtime plugin directories, so keep it off unless testing the
+prototype; default behavior and the startup require graph are unchanged.
 
 ## Specifications
 
@@ -305,6 +325,22 @@ files and then restores `runtimepath` and unloads Lua modules loaded from the te
 other side effects of sourced plugin code (commands, mappings, autocommands, globals, jobs) cannot
 be undone safely and remain for the current session. A failed build is reported in `failed`,
 leaves any previous installation intact, and does not stop other plugins in the same operation.
+
+Optional LuaRocks/rockspec support is deliberately decoupled from core and lives in
+`lua/yap/extras/rockspec.lua`; wire it explicitly on a managed plugin:
+
+```lua
+build = function(plugin)
+  require("yap.extras.rockspec").build(plugin)
+end
+```
+
+It discovers top-level `*.rockspec` files in `plugin.dir`, runs
+`luarocks make <rockspec> --tree .yap-rocks --deps-mode=<mode>` via `vim.system` with an argv list
+(`deps_mode` defaults to `none`; offline builds force `none`), and exports `share/lua/<ver>` /
+`lib/lua/<ver>` artifacts into `plugin.dir/lua` without overwriting existing files. Multiple
+rockspecs require `{ rockspec = "<basename>" }`; failures clean the temporary tree and preserve the
+previous install. The module is never required by core or normal startup.
 
 ### Identity and layout
 
@@ -492,6 +528,7 @@ make test-sequential                  # one process; same as `make test TEST_FLA
 make test TEST_FLAGS="--jobs 4"       # forward runner flags through make
 make lint                             # stylua --check + selene
 make static-audit                     # fast offline source checks (run before tests in CI)
+make perf-audit                       # cold-start compile/setup/plan performance audit
 
 nvim -l tests/run.lua                  # parallel workers by default
 nvim -l tests/run.lua --jobs 4         # limit worker count (or YAP_TEST_JOBS=4)
@@ -514,11 +551,13 @@ under a best-effort lock; stale locks are reclaimed via an atomic rename with in
 release only unlinks the lock it created, so concurrent runs do not corrupt or delete each other's lock.
 `YAP_TEST_WORKER_TIMEOUT_MS` overrides the per-worker timeout (default 300000 ms).
 
-Startup regressions are audited separately (CI runs it after the test suite):
+Startup and cold-start performance regressions are audited separately (CI runs both after the
+test suite):
 
 ```sh
 make startup-audit                    # require graph + smoke checks + warm --startuptime budgets
 YAP_STARTUP_AUDIT_RUNS=7 make startup-audit
+make perf-audit                       # fresh-process compile/setup/plan + warm jit.off budgets
 ```
 
 The audit builds a throwaway fixture under `/tmp/cache` with local eager and lazy plugin specs,
@@ -540,6 +579,11 @@ Budgets default to 3.0 ms wrapper self (`YAP_STARTUP_AUDIT_MAX_SELF_MS`), 100 ms
 set a threshold to `0` to disable that check. `YAP_STARTUP_AUDIT_RUNS` (default 5) and
 `YAP_STARTUP_AUDIT_WARMUPS` (default 2) control sampling, and `YAP_STARTUP_AUDIT_KEEP=1` preserves
 the temporary fixture for inspection.
+
+`make perf-audit` is a self-contained offline cold-start benchmark (~0.55s) that generates a
+realistic fixture and a 300-local-dir scaling fixture, runs fresh headless children with isolated
+XDG and warm `vim.loader`, checks the hot require allowlist, and enforces generous absolute
+budgets, scaling ratios and `jit.off` microbench budgets (overridable via `YAP_PERF_AUDIT_*`).
 
 ## License
 
