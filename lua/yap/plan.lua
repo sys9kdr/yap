@@ -925,6 +925,32 @@ local function build_plan(compiled, opts)
 		end
 		return manifest_cache and manifest_cache.plugins and manifest_cache.plugins[id] or nil
 	end
+	-- Manifest module/color arrays are optional (old manifests and local plugins fall back to filesystem checks).
+	-- Returns nil when the field is absent so callers can distinguish "unknown" from an authoritative empty list.
+	local manifest_field_sets = {}
+	local function manifest_entry_has(id, field, value)
+		local entry = get_manifest_entry(id)
+		if not entry then
+			return nil
+		end
+		local list = entry[field]
+		if type(list) ~= "table" then
+			return nil
+		end
+		local key = id .. "\0" .. field
+		local set = manifest_field_sets[key]
+		if not set then
+			set = {}
+			for i = 1, #list do
+				local item = list[i]
+				if type(item) == "string" then
+					set[item] = true
+				end
+			end
+			manifest_field_sets[key] = set
+		end
+		return set[value] == true
+	end
 
 	-- Startup phase tracking:
 	--   1. `vim.v.vim_did_init == 0`: inside init.lua (before load_plugins()).
@@ -1354,12 +1380,24 @@ local function build_plan(compiled, opts)
 	end
 
 	-- Colorscheme lookup needs the same directory choice as `find_plugin_dir`, but only when that directory actually
-	-- contains the requested color file. Probing the color file first avoids the separate directory stat on a hit
-	-- and avoids probing both file extensions after a missing install is already known.
+	-- contains the requested color file. Managed plugins use the manifest's precomputed color index when present;
+	-- old manifests and local/dev plugins fall back to probing the color file. Probing the color file first avoids
+	-- the separate directory stat on a hit and avoids probing both file extensions after a missing install.
 	---@param entry YapEntry
-	---@param suffix string
+	---@param id string?
+	---@param name string
 	---@return string?
-	local function find_color_dir(entry, suffix)
+	local function find_color_dir(entry, id, name)
+		if id and entry and not entry.local_plugin then
+			local has = manifest_entry_has(id, "colors", name)
+			if has ~= nil then
+				if not has then
+					return nil
+				end
+				return find_plugin_dir(entry)
+			end
+		end
+		local suffix = "/colors/" .. name
 		local function has_color(dir)
 			return uv.fs_stat(dir .. suffix .. ".lua") or uv.fs_stat(dir .. suffix .. ".vim")
 		end
@@ -2360,20 +2398,7 @@ local function build_plan(compiled, opts)
 		local rel = modname:gsub("%.", "/")
 		local is_windows = vim.fn.has("win32") == 1
 		-- Lower rank wins: Lua files before C libraries, native platform library extension first.
-		local function provides(id)
-			local r = loader.by_id[id]
-			local dir
-			if r and r.processed then
-				dir = hidden_pending_dir(id)
-				if not dir then
-					return nil
-				end
-			else
-				dir = find_plugin_dir(registry[id])
-				if not dir then
-					return nil
-				end
-			end
+		local function module_rank(dir)
 			local lua = dir .. "/lua/" .. rel
 			if uv.fs_stat(lua .. ".lua") or uv.fs_stat(lua .. "/init.lua") then
 				return 1
@@ -2383,6 +2408,34 @@ local function build_plan(compiled, opts)
 			end
 			if uv.fs_stat(lua .. (is_windows and ".so" or ".dll")) then
 				return 3
+			end
+			return nil
+		end
+		local function provides(id)
+			local entry = registry[id]
+			local r = loader.by_id[id]
+			local dir
+			if r and r.processed then
+				dir = hidden_pending_dir(id)
+				if not dir then
+					return nil
+				end
+			end
+			local from_manifest
+			if entry and not entry.local_plugin then
+				from_manifest = manifest_entry_has(id, "modules", modname)
+				if from_manifest == false then
+					return nil
+				end
+			end
+			if not dir then
+				dir = find_plugin_dir(entry)
+				if not dir then
+					return nil
+				end
+			end
+			if from_manifest == nil or from_manifest == true then
+				return module_rank(dir)
 			end
 			return nil
 		end
@@ -2688,13 +2741,12 @@ local function build_plan(compiled, opts)
 					return
 				end
 				local best_id, best_dir
-				local suffix = "/colors/" .. name
 				for id, entry in pairs(registry) do
 					if enabled_ok[id] and cond_ok[id] then
 						local r = loader.by_id[id]
 						local candidate = not (r and r.processed) or (before and (waits_for_finalizer(r) or r.native_start_pending))
 						if candidate then
-							local dir = find_color_dir(entry, suffix)
+							local dir = find_color_dir(entry, id, name)
 							if dir and (best_id == nil or id < best_id) then
 								best_id, best_dir = id, dir
 							end

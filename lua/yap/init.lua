@@ -51,6 +51,8 @@ local function install_opts(opts, pack_dir, lock_path)
 		target = opts.target,
 		self = opts.self,
 		dry_run = opts.dry_run == true,
+		lock_timeout_ms = opts.lock_timeout_ms,
+		lock_stale_ms = opts.lock_stale_ms,
 	}
 end
 

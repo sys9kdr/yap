@@ -521,6 +521,72 @@ test("installer: start/opt relocation and lockfile-target revert", function()
 	assert(yap.status().plugins[1].state == "ok", "lockfile was rewritten to the reverted revision")
 end)
 
+test("installer: operation lock serializes mutations, reclaims stale locks and releases on failure", function()
+	local repo = make_repo("oplock-demo", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-oplock"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local oplock = require("yap.internal.oplock")
+	local lock_path = oplock.lock_path(pack_dir)
+	local lockfile_path = vim.fs.joinpath(pack_dir, "yap-lock.json")
+	yap.setup({ { url = "file://" .. repo, name = "demo" } }, opts)
+
+	local handle, acquire_err = oplock.acquire(pack_dir, { timeout_ms = 50 })
+	assert(handle, tostring(acquire_err))
+	assert(
+		read(lock_path):match("^(%d+)") == tostring(vim.uv.os_getpid()),
+		"operation lock does not record pid: " .. read(lock_path)
+	)
+
+	-- Read-only status never waits for or takes the operation lock.
+	local status = yap.status()
+	assert(#status.plugins == 1 and status.plugins[1].state == "missing", vim.inspect(status))
+
+	-- A mutating operation reports a clear error while another process owns the lock.
+	local ok_sync, sync_err = pcall(yap.sync, { lock_timeout_ms = 40 })
+	assert(
+		not ok_sync and tostring(sync_err):find("operation lock", 1, true) and tostring(sync_err):find("timed out", 1, true),
+		tostring(sync_err)
+	)
+	assert(oplock.release(handle), "release failed")
+	assert(vim.uv.fs_stat(lock_path) == nil, "release left lock file behind")
+
+	local synced = yap.sync()
+	assert(#synced.installed == 1 and #synced.failed == 0, vim.inspect(synced))
+	assert(vim.uv.fs_stat(lock_path) == nil, "sync leaked operation lock")
+
+	local ok_update, update_err = pcall(yap.update, { "missing" }, { self = false })
+	assert(not ok_update and tostring(update_err):find("unknown plugin", 1, true), tostring(update_err))
+	assert(vim.uv.fs_stat(lock_path) == nil, "failed update leaked operation lock")
+
+	local saved_lock = read(lockfile_path)
+	write(lockfile_path, "{ broken")
+	local ok_clean, clean_err = pcall(yap.clean)
+	assert(not ok_clean and tostring(clean_err):find("invalid lockfile", 1, true), tostring(clean_err))
+	assert(vim.uv.fs_stat(lock_path) == nil, "failed clean leaked operation lock")
+	local ok_failed_sync, failed_sync_err = pcall(yap.sync)
+	assert(not ok_failed_sync and tostring(failed_sync_err):find("invalid lockfile", 1, true), tostring(failed_sync_err))
+	assert(vim.uv.fs_stat(lock_path) == nil, "failed sync leaked operation lock")
+	write(lockfile_path, saved_lock)
+
+	-- Dead-owner and age-stale locks are reclaimed.
+	write(lock_path, "999999999\nstale\n")
+	local reclaimed, reclaim_err = oplock.acquire(pack_dir, { timeout_ms = 100, stale_ms = 60000 })
+	assert(reclaimed, tostring(reclaim_err))
+	assert(oplock.release(reclaimed))
+	write(lock_path, "not-a-pid\n")
+	local old = os.time() - 120
+	vim.uv.fs_utime(lock_path, old, old)
+	local aged, aged_err = oplock.acquire(pack_dir, { timeout_ms = 100, stale_ms = 1000 })
+	assert(aged, tostring(aged_err))
+	assert(oplock.release(aged))
+
+	local ok_with, with_err = pcall(oplock.with_lock, pack_dir, { timeout_ms = 100 }, function()
+		error("boom", 0)
+	end)
+	assert(not ok_with and tostring(with_err):find("boom", 1, true), tostring(with_err))
+	assert(vim.uv.fs_stat(lock_path) == nil, "with_lock leaked lock on error")
+end)
+
 test("installer: sync preserves mismatched or unsatisfied lock entries", function()
 	local repo = make_repo("sync-lock-policy", {
 		{ tag = "v1.0.0", value = "one" },
@@ -2423,6 +2489,97 @@ test("startup: lazy vim colorscheme loads its plugin", function()
 			"assert(vim.g.vim_color_file == 1, 'colorscheme count ' .. tostring(vim.g.vim_color_file))",
 		}, "\n")
 	)
+end)
+
+test("startup: managed manifest module/colors indexes work and old manifests fall back", function()
+	local function make_managed_repo(label, files)
+		local repo = new_dir(label)
+		sh({ "git", "init", "-q", "-b", "main" }, repo)
+		sh({ "git", "config", "user.email", "yap@example.invalid" }, repo)
+		sh({ "git", "config", "user.name", "yap tests" }, repo)
+		for rel, content in pairs(files) do
+			write(vim.fs.joinpath(repo, rel), content)
+		end
+		sh({ "git", "add", "-A" }, repo)
+		sh({ "git", "commit", "-qm", "initial" }, repo)
+		return repo
+	end
+	local module_repo = make_managed_repo("manifest-module-src", {
+		["plugin/plugin.lua"] = "vim.g.manifest_module_plugin = (vim.g.manifest_module_plugin or 0) + 1\n",
+		["lua/managedauto.lua"] = "return { value = 'managed' }\n",
+		["lua/managedauto/sub.lua"] = "return { value = 'managed-sub' }\n",
+	})
+	local color_repo = make_managed_repo("manifest-color-src", {
+		["plugin/plugin.lua"] = "vim.g.manifest_color_plugin = (vim.g.manifest_color_plugin or 0) + 1\n",
+		["lua/blockedmanaged.lua"] = "return { value = 'blocked' }\n",
+		["colors/managedcolor.lua"] = "vim.g.manifest_color_file = (vim.g.manifest_color_file or 0) + 1\n",
+	})
+	local pack_dir = vim.fs.joinpath(new_dir("pack-manifest-index"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	local manifestlib = require("yap.internal.manifest")
+	local manifest_path = manifestlib.path(pack_dir)
+	local url_a = "file://" .. module_repo
+	local url_b = "file://" .. color_repo
+	yap.setup({
+		{ url = url_a, name = "managed-module", lazy = true },
+		{ url = url_b, name = "managed-color", lazy = true, module = false },
+	}, opts)
+	local synced = yap.sync()
+	assert(#synced.installed == 2 and #synced.failed == 0, vim.inspect(synced))
+	local manifest = vim.json.decode(read(manifest_path))
+	assert(
+		vim.deep_equal(manifest.plugins["managed-module"].modules, { "managedauto", "managedauto.sub" }),
+		vim.inspect(manifest.plugins["managed-module"])
+	)
+	assert(
+		vim.deep_equal(manifest.plugins["managed-color"].modules, { "blockedmanaged" }),
+		vim.inspect(manifest.plugins["managed-color"])
+	)
+	assert(
+		vim.deep_equal(manifest.plugins["managed-color"].colors, { "managedcolor" }),
+		vim.inspect(manifest.plugins["managed-color"])
+	)
+
+	local module_setup = ("yap.setup({ { url = %q, name = 'managed-module', lazy = true }, { url = %q, name = 'managed-color', lazy = true, module = false } }, { pack_dir = %q })"):format(
+		url_a,
+		url_b,
+		pack_dir
+	)
+	local module_body = table.concat({
+		"local blocked_ok, blocked_err = pcall(require, 'blockedmanaged')",
+		"assert(not blocked_ok and tostring(blocked_err):find('module = false', 1, true), tostring(blocked_err))",
+		"assert(vim.g.manifest_color_plugin == nil, 'module=false plugin loaded on blocked require')",
+		"local mod = require('managedauto')",
+		"assert(mod.value == 'managed', 'module value ' .. tostring(mod.value))",
+		"assert(vim.g.manifest_module_plugin == 1, 'module plugin count ' .. tostring(vim.g.manifest_module_plugin))",
+		"local sub = require('managedauto.sub')",
+		"assert(sub.value == 'managed-sub', 'submodule value ' .. tostring(sub.value))",
+		"assert(vim.g.manifest_module_plugin == 1, 'module plugin reloaded')",
+	}, "\n")
+	local color_pre = table.concat({
+		module_setup,
+		"local color_ok, color_err = pcall(vim.cmd, 'colorscheme managedcolor')",
+		"assert(color_ok, tostring(color_err))",
+	}, "\n")
+	local color_body = table.concat({
+		"assert(vim.g.manifest_color_plugin == 1, 'color plugin count ' .. tostring(vim.g.manifest_color_plugin))",
+		"assert(vim.g.manifest_color_file == 1, 'color file count ' .. tostring(vim.g.manifest_color_file))",
+	}, "\n")
+	local function run_index_children(label)
+		run_child(label .. "-module", module_setup, module_body)
+		run_child(label .. "-color", color_pre, color_body)
+	end
+	run_index_children("manifest-plan-index")
+
+	-- Remove the optional index fields to simulate an old version-1 manifest: fs fallback must still work.
+	local old_manifest = vim.deepcopy(manifest)
+	for _, id in ipairs({ "managed-module", "managed-color" }) do
+		old_manifest.plugins[id].modules = nil
+		old_manifest.plugins[id].colors = nil
+	end
+	write(manifest_path, vim.json.encode(old_manifest))
+	assert(manifestlib.read(pack_dir) ~= nil, "old-style manifest rewrite was rejected")
+	run_index_children("manifest-plan-old-fallback")
 end)
 
 test("startup: key triggers detach when another path loads the plugin", function()
@@ -4639,6 +4796,101 @@ test("startup: init and config failures warn but do not abort other plugins", fu
 			"assert(notes:find('config failed for failing%-hooks'), 'config warning missing: ' .. notes)",
 		}, "\n")
 	)
+end)
+
+test("manifest: inspect indexes modules and colors and read rejects unsafe entries", function()
+	local dir = new_dir("manifest-index")
+	write(vim.fs.joinpath(dir, "lua/root.lua"), "return 1\n")
+	write(vim.fs.joinpath(dir, "lua/root/init.lua"), "return 2\n")
+	write(vim.fs.joinpath(dir, "lua/pkg/init.lua"), "return 3\n")
+	write(vim.fs.joinpath(dir, "lua/pkg/sub.lua"), "return 4\n")
+	write(vim.fs.joinpath(dir, "lua/cmod.so"), "")
+	write(vim.fs.joinpath(dir, "lua/other.dll"), "")
+	write(vim.fs.joinpath(dir, "lua/.hidden.lua"), "return 5\n")
+	write(vim.fs.joinpath(dir, "colors/foo.lua"), "")
+	write(vim.fs.joinpath(dir, "colors/bar.vim"), "")
+	write(vim.fs.joinpath(dir, "colors/nested/baz.lua"), "")
+
+	local manifestlib = require("yap.internal.manifest")
+	local meta = manifestlib.inspect("demo", dir, "opt")
+	assert(
+		vim.deep_equal(meta.modules, { "cmod", "other", "pkg", "pkg.sub", "root" }),
+		"modules index mismatch: " .. vim.inspect(meta.modules)
+	)
+	assert(
+		vim.deep_equal(meta.colors, { "bar", "foo", "nested/baz" }),
+		"colors index mismatch: " .. vim.inspect(meta.colors)
+	)
+
+	local pack_dir = new_dir("manifest-index-pack")
+	local manifest_path = manifestlib.path(pack_dir)
+	local ok, err = manifestlib.write(pack_dir, { version = 1, plugins = { demo = meta } })
+	assert(ok, tostring(err))
+	local loaded = manifestlib.read(pack_dir)
+	assert(loaded and vim.deep_equal(loaded.plugins.demo.modules, meta.modules), "modules did not round-trip")
+	assert(loaded and vim.deep_equal(loaded.plugins.demo.colors, meta.colors), "colors did not round-trip")
+
+	-- Old manifests without the optional fields remain valid.
+	write(
+		manifest_path,
+		vim.json.encode({ version = 1, plugins = { demo = { kind = "opt", main = false, has_after_dir = false } } })
+	)
+	assert(manifestlib.read(pack_dir) ~= nil, "old manifest without modules/colors was rejected")
+
+	local base = { kind = "opt", main = false, has_after_dir = false }
+	local function rejects(field, value, label)
+		local entry = vim.deepcopy(base)
+		entry[field] = value
+		write(manifest_path, vim.json.encode({ version = 1, plugins = { demo = entry } }))
+		assert(manifestlib.read(pack_dir) == nil, label or ("unsafe manifest was accepted: " .. vim.inspect(entry)))
+	end
+	for _, value in ipairs({
+		"not-a-list",
+		{ "foo/bar" },
+		{ "foo\\bar" },
+		{ "foo..bar" },
+		{ ".foo" },
+		{ "foo." },
+		{ "" },
+		{ ".." },
+		{ "bad\nname" },
+	}) do
+		rejects("modules", value)
+	end
+	for _, value in ipairs({
+		"not-a-list",
+		{ "../evil" },
+		{ "/abs" },
+		{ "./foo" },
+		{ "foo//bar" },
+		{ "foo/" },
+		{ "foo\\bar" },
+		{ "C:evil" },
+		{ "" },
+		{ "bad\nname" },
+	}) do
+		rejects("colors", value)
+	end
+	write(
+		manifest_path,
+		'{"version":1,"plugins":{"demo":{"kind":"opt","main":false,"has_after_dir":false,"modules":{"2":"foo"}}}}'
+	)
+	assert(manifestlib.read(pack_dir) == nil, "non-dense modules array was accepted")
+	write(
+		manifest_path,
+		'{"version":1,"plugins":{"demo":{"kind":"opt","main":false,"has_after_dir":false,"colors":{"1":"foo","3":"bar"}}}}'
+	)
+	assert(manifestlib.read(pack_dir) == nil, "non-dense colors array was accepted")
+	write(
+		manifest_path,
+		vim.json.encode({
+			version = 1,
+			plugins = {
+				demo = { kind = "opt", main = false, has_after_dir = false, modules = vim.NIL, colors = vim.NIL },
+			},
+		})
+	)
+	assert(manifestlib.read(pack_dir) == nil, "null modules/colors were accepted")
 end)
 
 test("manifest: corrupt and invalid manifests fall back to runtime main and after/plugin discovery", function()
