@@ -141,6 +141,23 @@ local function git_rev(repo, ref)
 	return sh({ "git", "-C", repo, "rev-parse", ref }):gsub("%s+$", "")
 end
 
+--- A pid that has just exited, for temp-name fixtures that must be treated as dead on every host.
+local function dead_pid()
+	local exited = false
+	local handle = assert(vim.uv.spawn("sleep", { args = { "0" } }, function()
+		exited = true
+	end))
+	local pid = handle:get_pid()
+	assert(
+		vim.wait(2000, function()
+			return exited
+		end, 5),
+		"helper process did not exit"
+	)
+	handle:close()
+	return pid
+end
+
 --- Install a plugin through yap, then replace its directory with a blobless checkout of the locked tag,
 --- reproducing the state older yap created for network installs.
 local function make_partial_install(label)
@@ -5621,8 +5638,9 @@ test("installer: generated temp names and crash backups are handled without touc
 	write(vim.fs.joinpath(foreign_old, "marker"), "keep old")
 
 	-- Simulate a crash after old -> backup but before temp -> dest.
-	local backup = dir .. ".yap-old-999-1"
-	local temp = dir .. ".yap-tmp-999-2"
+	local dead = dead_pid()
+	local backup = dir .. ".yap-old-" .. dead .. "-1"
+	local temp = dir .. ".yap-tmp-" .. dead .. "-2"
 	write(vim.fs.joinpath(temp, "partial"), "incomplete")
 	vim.fn.rename(dir, backup)
 	yap.setup({ { url = "file://" .. repo, name = "demo", lazy = true } }, opts)
@@ -5651,8 +5669,9 @@ test("installer: clean_temps skips other live process temp and backup dirs", fun
 	local ok, err = pcall(function()
 		local live_tmp = dir .. ".yap-tmp-" .. pid .. "-1"
 		local live_old = dir .. ".yap-old-" .. pid .. "-1"
-		local dead_tmp = dir .. ".yap-tmp-999999-1"
-		local dead_old = dir .. ".yap-old-999999-1"
+		local dead = dead_pid()
+		local dead_tmp = dir .. ".yap-tmp-" .. dead .. "-1"
+		local dead_old = dir .. ".yap-old-" .. dead .. "-1"
 		local own_tmp = dir .. ".yap-tmp-" .. vim.uv.os_getpid() .. "-1"
 		local ghost = vim.fs.joinpath(pack_dir, "opt", "ghost")
 		local ghost_old = ghost .. ".yap-old-" .. pid .. "-1"
@@ -5701,8 +5720,9 @@ test("installer: update recovers crash backups with highest numeric suffix and p
 	yap.setup({ { url = url, name = "demo", lazy = true } }, opts)
 	assert(#yap.sync().installed == 1, "initial install failed")
 	local dir = vim.fs.joinpath(pack_dir, "opt", "demo")
-	local backup9 = dir .. ".yap-old-999-9"
-	local backup10 = dir .. ".yap-old-999-10"
+	local dead = dead_pid()
+	local backup9 = dir .. ".yap-old-" .. dead .. "-9"
+	local backup10 = dir .. ".yap-old-" .. dead .. "-10"
 	sh({ "cp", "-a", dir, backup9 })
 	sh({ "cp", "-a", dir, backup10 })
 	write(vim.fs.joinpath(backup9, "which"), "nine")
