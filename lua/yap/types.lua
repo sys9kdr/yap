@@ -206,6 +206,15 @@
 ---@field managed_native_start_ok? boolean
 ---@field managed_start_native_plugin_ok? boolean
 
+---@class YapStatusWarning
+---@field kind string Machine-readable warning kind (manifest-missing, manifest-invalid, manifest-stale, temp-leftover, backup-leftover, orphan-dir).
+---@field id? string Related plugin id, when applicable.
+---@field path? string Related filesystem path, when applicable.
+---@field message string Human-readable explanation.
+
+---@class YapCleanOpts
+---@field dry_run? boolean Report what would be removed without deleting anything or modifying lockfile/manifest.
+
 ---@class YapCompiled
 ---@field registry table<string, YapEntry>
 ---@field routes YapRoutes

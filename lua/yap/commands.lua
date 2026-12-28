@@ -227,6 +227,9 @@ local function notify_report(report, level)
 		if report.removed and #report.removed > 0 then
 			lines[#lines + 1] = ("removed %d: %s"):format(#report.removed, table.concat(report.removed, ", "))
 		end
+		if report.would_remove and #report.would_remove > 0 then
+			lines[#lines + 1] = ("would remove %d: %s"):format(#report.would_remove, table.concat(report.would_remove, ", "))
+		end
 		if report.updated and #report.updated > 0 then
 			local changed = {}
 			for _, item in ipairs(report.updated) do
@@ -253,7 +256,7 @@ local function notify_report(report, level)
 		level = vim.log.levels.WARN
 	end
 	if #lines == 0 then
-		lines[1] = "nothing to do"
+		lines[1] = report.dry_run and "dry run: nothing to remove" or "nothing to do"
 	end
 	vim.notify("yap: " .. table.concat(lines, "\n"), level)
 end
@@ -277,6 +280,21 @@ local function notify_status(status)
 	end
 	for _, item in ipairs(status.stale or {}) do
 		lines[#lines + 1] = ("%-24s %-8s stale (not declared)"):format(item.id, "lock")
+	end
+	local warnings = status.warnings or {}
+	for _, warning in ipairs(warnings) do
+		local line = ("warning [%s]"):format(tostring(warning.kind or "warning"))
+		local subject = warning.id or warning.path
+		if subject then
+			line = line .. " " .. tostring(subject)
+		end
+		if warning.message then
+			line = line .. ": " .. tostring(warning.message)
+		end
+		if warning.id and warning.path then
+			line = line .. " (" .. tostring(warning.path) .. ")"
+		end
+		lines[#lines + 1] = line
 	end
 	local self_info = status.self
 	if self_info then
@@ -309,6 +327,10 @@ local function notify_status(status)
 	if unmanaged > 0 then
 		summary_line = summary_line .. (", unmanaged %d"):format(unmanaged)
 	end
+	local warning_count = summary.warnings or #warnings
+	if warning_count > 0 then
+		summary_line = summary_line .. (", warnings %d"):format(warning_count)
+	end
 	lines[#lines + 1] = summary_line
 	vim.notify("yap status\n" .. table.concat(lines, "\n"), vim.log.levels.INFO)
 end
@@ -334,7 +356,7 @@ function M.dispatch(api, cmd)
 		end)
 	elseif sub == "sync" then
 		run(function()
-			local report = api.sync({ confirm = true })
+			local report = api.sync({ confirm = not cmd.bang, force = cmd.bang })
 			notify_report(report, vim.log.levels.INFO)
 		end)
 	elseif sub == "update" then
@@ -348,7 +370,7 @@ function M.dispatch(api, cmd)
 		end)
 	elseif sub == "clean" then
 		run(function()
-			local report = api.clean()
+			local report = api.clean({ dry_run = not cmd.bang })
 			notify_report(report, vim.log.levels.INFO)
 		end)
 	elseif sub == "reload" then
