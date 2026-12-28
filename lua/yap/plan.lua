@@ -872,12 +872,22 @@ local function copy_record(rec)
 end
 
 ---@param compiled YapCompiled
----@param opts? { pack_dir?: string, on_load?: fun(id: string, time_ms: number), on_fail?: fun(id: string, err: string), enabled_ok?: table<string, boolean>, cond_ok?: table<string, boolean>, loader?: YapLoader, packloadall_ran?: boolean }
+---@param opts? { pack_dir?: string, on_load?: fun(id: string, time_ms: number), on_fail?: fun(id: string, err: string), enabled_ok?: table<string, boolean>, cond_ok?: table<string, boolean>, loader?: YapLoader, packloadall_ran?: boolean, startup_takeover?: boolean }
 ---@return YapPlan
 local function build_plan(compiled, opts)
 	opts = opts or {}
 	local on_load = opts.on_load
 	local on_fail = opts.on_fail
+	-- EXPERIMENTAL opt-in (setup({ startup_takeover = true })): source eager plugins synchronously in per-plugin
+	-- order instead of relying on Neovim's native plugin/ and after/plugin/ pass. Default plans leave this false.
+	if opts.startup_takeover == true then
+		-- run_plan sources Neovim's runtime/filetype.lua before any takeover plugin dir joins 'runtimepath' (or it
+		-- already ran before a post-startup reload), so directories present on 'runtimepath' now get their ftdetect/
+		-- sourced there. Mark them so per-plugin loading does not source their ftdetect/ a second time.
+		for _, raw in ipairs(rtp_split(vim.o.runtimepath)) do
+			sourced_ftdetect[rtp_unescape(raw)] = true
+		end
+	end
 	local registry = compiled.registry
 	local routes = compiled.routes
 	local pack_dir = opts.pack_dir or (vim.fn.stdpath("data") .. "/site/pack/yap")
@@ -1890,6 +1900,29 @@ local function build_plan(compiled, opts)
 		end
 	end
 
+	local takeover_ctx
+	local function load_plugin_takeover(id, entry, r, start)
+		if not takeover_ctx then
+			takeover_ctx = {
+				find_dir = find_plugin_dir,
+				native_packadd = entry_managed_native_start_ok,
+				packadd_bang = function(rec, pkg, dir)
+					exec_packadd_tracked(rec, pkg, true, dir)
+				end,
+				prepend_rtp = prepend_plugin_rtp_tracked,
+				source_glob = source_glob,
+				source_ftdetect = source_ftdetect,
+				run_hooks = run_hooks,
+				source_after = source_after_plugin,
+				in_rtp = in_rtp,
+				reset_rtp_index = function()
+					rtp_index = nil
+				end,
+			}
+		end
+		return require("yap.internal.startup_takeover").load(id, entry, r, start, takeover_ctx)
+	end
+
 	---@param activate_only? boolean Pass 1 of a post-startup tree load: activate the dir, defer sourcing and hooks (see load_with_deps).
 	---@param immediate? boolean Source plugin/ now during init.lua (colorscheme trigger) instead of waiting for Neovim's plugin phase.
 	---@return boolean ok, { start: number?, dir: string? }? ctx
@@ -1913,6 +1946,10 @@ local function build_plan(compiled, opts)
 		end
 		if disable_modules_for_id then
 			disable_modules_for_id(id)
+		end
+
+		if opts.startup_takeover == true then
+			return load_plugin_takeover(id, entry, r, start)
 		end
 
 		local phase = current_phase()
@@ -2244,7 +2281,7 @@ local function build_plan(compiled, opts)
 		-- sources after/plugin (or runs plugin/ when activate_only). During `before`/`plugin_round`, sourcing is
 		-- handled by Neovim's startup phases.
 		local phase = current_phase()
-		local activate = (phase == "post" or phase == "after_round")
+		local activate = (phase == "post" or phase == "after_round") and not opts.startup_takeover
 		local finish_queue
 		local deferred_any = false
 
@@ -2559,6 +2596,12 @@ local function build_plan(compiled, opts)
 	end
 
 	local function run_plan()
+		if opts.startup_takeover and not vim.g.did_load_filetypes then
+			-- Source runtime/filetype.lua before any plugin dir joins 'runtimepath', matching lazy.nvim. Its
+			-- did_load_filetypes guard then keeps Neovim's later startup pass from re-sourcing ftdetect/ files that
+			-- takeover already sourced per plugin (and keeps ftdetect/ files of pre-existing rtp dirs single-source).
+			vim.cmd.source(vim.env.VIMRUNTIME .. "/filetype.lua")
+		end
 		current_gen = plan_generation + 1
 		plan_generation = current_gen
 		new_plan_groups = {}

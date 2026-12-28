@@ -20,6 +20,7 @@
 ---@field self_src? string Self-update remote override (tests).
 ---@field dev_root? string Default local dev checkout root.
 ---@field dev? YapDevOpts Dev checkout probing options.
+---@field startup_takeover? boolean EXPERIMENTAL: disable Neovim's native plugin pass and source plugins in per-plugin order.
 
 ---@class YapExtrasOpts
 ---@field use_command? boolean Register the `:Yap` user command (default true).

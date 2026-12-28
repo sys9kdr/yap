@@ -78,6 +78,26 @@ local function make_plugin_repo(label, script)
 	return dir
 end
 
+--- A git repository whose plugin/ and after/plugin/ scripts append marker..p / marker..a to `vim.g.takeover_seq`.
+local function make_marker_repo(label, marker)
+	local dir = new_dir(label)
+	sh({ "git", "init", "-q", "-b", "main" }, dir)
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, dir)
+	sh({ "git", "config", "user.name", "yap tests" }, dir)
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		("vim.g.takeover_seq = (vim.g.takeover_seq or '') .. %q\n"):format(marker .. "p")
+	)
+	write(
+		vim.fs.joinpath(dir, "after/plugin/plugin.lua"),
+		("vim.g.takeover_seq = (vim.g.takeover_seq or '') .. %q\n"):format(marker .. "a")
+	)
+	write(vim.fs.joinpath(dir, "lua/specialmanagedmod.lua"), ("return { value = %q }\n"):format(marker))
+	sh({ "git", "add", "-A" }, dir)
+	sh({ "git", "commit", "-qm", "initial" }, dir)
+	return dir
+end
+
 --- A local directory plugin (no git), for startup source-order tests.
 local function make_local_plugin(label, order)
 	local dir = new_dir(label)
@@ -1889,6 +1909,220 @@ test("startup: loadplugins off before setup keeps config after plugin/ and after
 			"assert(vim.g.config_at_setup == 'pac', 'config saw ' .. tostring(vim.g.config_at_setup))",
 			"assert(vim.g.config_did_enter == 0, 'config ran at VimEnter')",
 			"assert(vim.g.config_count == 1, 'config count ' .. tostring(vim.g.config_count))",
+		}, "\n")
+	)
+end)
+
+test("startup takeover: local eager plugins use per-plugin order, priority and dependency order", function()
+	local function order_dir(label, marker, priority, with_ftdetect)
+		local dir = new_dir(label)
+		write(
+			vim.fs.joinpath(dir, "plugin/plugin.lua"),
+			("vim.g.takeover_seq = (vim.g.takeover_seq or '') .. %q\n"):format(marker .. "p")
+		)
+		if with_ftdetect then
+			write(
+				vim.fs.joinpath(dir, "ftdetect/ft.lua"),
+				("vim.g.takeover_seq = (vim.g.takeover_seq or '') .. %q\n"):format(marker .. "f")
+			)
+		end
+		write(
+			vim.fs.joinpath(dir, "after/plugin/after.lua"),
+			("vim.g.takeover_seq = (vim.g.takeover_seq or '') .. %q\n"):format(marker .. "a")
+		)
+		return dir, priority
+	end
+	local dep = order_dir("takeover-local-dep", "D", nil, true)
+	local parent = order_dir("takeover-local-parent", "P", 70, true)
+	local high = order_dir("takeover-local-high", "H", 80, false)
+	local low = order_dir("takeover-local-low", "L", 10, false)
+	local disabled = order_dir("takeover-local-disabled", "X", nil, false)
+	local function config(marker)
+		return ("function() vim.g.takeover_seq = (vim.g.takeover_seq or '') .. %q; vim.g.takeover_config_did_enter = vim.v.vim_did_enter end"):format(
+			marker .. "c"
+		)
+	end
+	run_child(
+		"takeover-local-order",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'takeover-local-low', priority = 10, config = %s },"):format(low, config("L")),
+			("  { dir = %q, name = 'takeover-local-high', priority = 80, config = %s },"):format(high, config("H")),
+			("  { dir = %q, name = 'takeover-local-parent', priority = 70, dependencies = { { dir = %q, name = 'takeover-local-dep', config = %s } }, config = %s },"):format(
+				parent,
+				dep,
+				config("D"),
+				config("P")
+			),
+			("  { dir = %q, name = 'takeover-local-disabled', cond = false, config = %s },"):format(disabled, config("X")),
+			"}, { startup_takeover = true })",
+			"vim.g.takeover_after_setup = vim.g.takeover_seq",
+			"assert(vim.go.loadplugins == false, 'startup_takeover did not disable loadplugins')",
+			"local before_reload = vim.g.takeover_seq",
+			"yap.reload()",
+			"assert(vim.g.takeover_seq == before_reload, 'reload re-sourced eager plugins: ' .. tostring(vim.g.takeover_seq))",
+		}, "\n"),
+		table.concat({
+			"assert(",
+			"  vim.g.takeover_seq == 'HpHcHaDpDfDcDaPpPfPcPaLpLcLa',",
+			"  'takeover order ' .. tostring(vim.g.takeover_seq)",
+			")",
+			"assert(vim.g.takeover_after_setup == vim.g.takeover_seq, 'eager load did not finish inside setup()')",
+			"assert(vim.g.takeover_config_did_enter == 0, 'config ran at VimEnter')",
+			"assert(vim.g.takeover_seq:find('X', 1, true) == nil, 'disabled local plugin sourced')",
+		}, "\n")
+	)
+end)
+
+test("startup takeover: managed start packages use dependency order and skip disabled packages", function()
+	local dep_repo = make_marker_repo("takeover-managed-dep", "D")
+	local parent_repo = make_marker_repo("takeover-managed-parent", "P")
+	local disabled_repo = make_marker_repo("takeover-managed-disabled", "X")
+	local pack_dir = vim.fs.joinpath(new_dir("pack-takeover-managed"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({
+		{ url = "file://" .. dep_repo, name = "zdep" },
+		{ url = "file://" .. parent_repo, name = "aparent", dependencies = { "zdep" } },
+		{ url = "file://" .. disabled_repo, name = "disabled" },
+	}, opts)
+	local report = yap.sync()
+	assert(#report.installed == 3 and #report.failed == 0, vim.inspect(report))
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/zdep")) == 1, "dep not installed in start/")
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/aparent")) == 1, "parent not installed in start/")
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "start/disabled")) == 1, "disabled not installed in start/")
+
+	run_child(
+		"takeover-managed-order",
+		table.concat({
+			"yap.setup({",
+			("  { url = 'file://%s', name = 'aparent', dependencies = { 'zdep' }, config = function() vim.g.takeover_seq = (vim.g.takeover_seq or '') .. 'Pc' end },"):format(
+				parent_repo
+			),
+			("  { url = 'file://%s', name = 'zdep', config = function() vim.g.takeover_seq = (vim.g.takeover_seq or '') .. 'Dc' end },"):format(
+				dep_repo
+			),
+			("  { url = 'file://%s', name = 'disabled', cond = false, config = function() vim.g.takeover_disabled_config = true end },"):format(
+				disabled_repo
+			),
+			("}, { pack_dir = %q, startup_takeover = true })"):format(pack_dir),
+			"vim.g.takeover_after_setup = vim.g.takeover_seq",
+		}, "\n"),
+		table.concat({
+			"assert(",
+			"  vim.g.takeover_seq == 'DpDcDaPpPcPa',",
+			"  'managed takeover order ' .. tostring(vim.g.takeover_seq)",
+			")",
+			"assert(vim.g.takeover_after_setup == vim.g.takeover_seq, 'managed load did not finish inside setup()')",
+			"assert(vim.g.takeover_disabled_config == nil, 'disabled config ran')",
+			"assert(vim.go.loadplugins == false, 'loadplugins stayed on')",
+		}, "\n")
+	)
+end)
+
+test("startup takeover: lazy trigger and opts/config=true use per-plugin order", function()
+	local lazy_dir = new_dir("takeover-lazy-cmd")
+	write(
+		vim.fs.joinpath(lazy_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.takeover_lazy_seq = (vim.g.takeover_lazy_seq or '') .. 'p'",
+			"vim.api.nvim_create_user_command('TakeoverLazyCmd', function() vim.g.takeover_lazy_ran = true end, { force = true })",
+		}, "\n")
+	)
+	write(
+		vim.fs.joinpath(lazy_dir, "after/plugin/after.lua"),
+		"vim.g.takeover_lazy_seq = (vim.g.takeover_lazy_seq or '') .. 'a'\n"
+	)
+	local opts_dir = new_dir("takeover-opts-main")
+	write(vim.fs.joinpath(opts_dir, "plugin/plugin.lua"), "vim.g.takeover_opts_seq = 'p'\n")
+	write(
+		vim.fs.joinpath(opts_dir, "after/plugin/after.lua"),
+		"vim.g.takeover_opts_seq = vim.g.takeover_opts_seq .. 'a'\n"
+	)
+	write(
+		vim.fs.joinpath(opts_dir, "lua/optsmod.lua"),
+		"return { setup = function(opts) vim.g.takeover_opts_value = opts.value; vim.g.takeover_opts_saw = vim.g.takeover_opts_seq end }\n"
+	)
+	run_child(
+		"takeover-lazy-opts",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'takeover-lazy-cmd', cmd = 'TakeoverLazyCmd', config = function() vim.g.takeover_lazy_seq = (vim.g.takeover_lazy_seq or '') .. 'c'; vim.g.takeover_lazy_config_saw = vim.g.takeover_lazy_seq end },"):format(
+				lazy_dir
+			),
+			("  { dir = %q, name = 'optsmod', opts = { value = 'ok' } },"):format(opts_dir),
+			"}, { startup_takeover = true })",
+			"assert(vim.g.takeover_lazy_seq == nil, 'lazy plugin loaded at startup')",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.takeover_lazy_seq == nil, 'lazy plugin loaded before trigger')",
+			"assert(vim.g.takeover_opts_value == 'ok', 'config=true opts not passed: ' .. tostring(vim.g.takeover_opts_value))",
+			"assert(vim.g.takeover_opts_saw == 'p', 'opts config saw after/plugin: ' .. tostring(vim.g.takeover_opts_saw))",
+			"assert(vim.g.takeover_opts_seq == 'pa', 'opts plugin order ' .. tostring(vim.g.takeover_opts_seq))",
+			"vim.cmd('TakeoverLazyCmd')",
+			"assert(vim.g.takeover_lazy_ran == true, 'lazy command did not run')",
+			"assert(vim.g.takeover_lazy_seq == 'pca', 'lazy order ' .. tostring(vim.g.takeover_lazy_seq))",
+			"assert(vim.g.takeover_lazy_config_saw == 'pc', 'lazy config saw ' .. tostring(vim.g.takeover_lazy_config_saw))",
+		}, "\n")
+	)
+end)
+
+test("startup takeover: special-character local and managed paths load per plugin once", function()
+	local special_root = vim.fs.joinpath(new_dir("takeover-special-root"), "pack,weird$HOME[]{}")
+	local special_pack_dir = special_root .. "/pack/yap"
+	local repo = make_marker_repo("takeover-special-managed-src", "M")
+	yap.setup({
+		{ url = "file://" .. repo, name = "takeover-managed-special" },
+	}, setup_opts(special_pack_dir))
+	local report = yap.sync()
+	assert(#report.installed == 1 and #report.failed == 0, vim.inspect(report))
+
+	local local_dir = special_root .. "/local-plugin"
+	write(vim.fs.joinpath(local_dir, "plugin/plugin.lua"), "vim.g.takeover_seq = (vim.g.takeover_seq or '') .. 'Lp'\n")
+	write(
+		vim.fs.joinpath(local_dir, "after/plugin/after.lua"),
+		"vim.g.takeover_seq = (vim.g.takeover_seq or '') .. 'La'\n"
+	)
+	write(vim.fs.joinpath(local_dir, "lua/speciallocalmod.lua"), "return { value = 'local-ok' }\n")
+	run_child(
+		"takeover-special",
+		table.concat({
+			"yap.setup({",
+			("  { dir = %q, name = 'takeover-local-special', config = function() vim.g.takeover_seq = (vim.g.takeover_seq or '') .. 'Lc'; vim.g.takeover_local_mod = require('speciallocalmod').value end },"):format(
+				local_dir
+			),
+			("  { url = 'file://%s', name = 'takeover-managed-special', config = function() vim.g.takeover_seq = (vim.g.takeover_seq or '') .. 'Mc'; vim.g.takeover_managed_mod = require('specialmanagedmod').value end },"):format(
+				repo
+			),
+			("}, { pack_dir = %q, startup_takeover = true })"):format(special_pack_dir),
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.takeover_seq == 'LpLcLaMpMcMa', 'special order ' .. tostring(vim.g.takeover_seq))",
+			"assert(vim.g.takeover_local_mod == 'local-ok', 'local module ' .. tostring(vim.g.takeover_local_mod))",
+			"assert(vim.g.takeover_managed_mod == 'M', 'managed module ' .. tostring(vim.g.takeover_managed_mod))",
+		}, "\n")
+	)
+end)
+
+test("startup takeover: failed setup restores loadplugins and options", function()
+	local dir = new_dir("takeover-rollback")
+	local pack = vim.fs.joinpath(new_dir("pack-takeover-rollback"), "pack", "yap")
+	run_child(
+		"takeover-rollback",
+		"",
+		table.concat({
+			"local old_rtp = vim.o.runtimepath",
+			"local old_packpath = vim.o.packpath",
+			"local old_loadplugins = vim.go.loadplugins",
+			("local ok, err = pcall(yap.setup, { { dir = %q, name = 'takeover-bad', keys = { { '<F6>', rhs = '<Nop>', replace_keycodes = true } } } }, { pack_dir = %q, startup_takeover = true })"):format(
+				dir,
+				pack
+			),
+			"assert(not ok, 'late takeover plan failure accepted')",
+			"assert(tostring(err):find('load plan', 1, true), tostring(err))",
+			"assert(vim.go.loadplugins == old_loadplugins, 'failed takeover setup changed loadplugins')",
+			"assert(vim.o.runtimepath == old_rtp, 'failed takeover setup changed runtimepath')",
+			"assert(vim.o.packpath == old_packpath, 'failed takeover setup changed packpath')",
+			"assert(yap.get_compiled() == nil, 'failed takeover setup installed a plan')",
 		}, "\n")
 	)
 end)
