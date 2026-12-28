@@ -740,3 +740,45 @@ In this paired run yap is ~3.8% faster than lazy.nvim and ~27% faster than vim.p
 passes on the merged tree after configuring Git identity in the two self-update test clones
 (`46c3849`), which fixed the pre-existing GitHub Actions failure caused by runners having no
 global Git user identity.
+
+## Compile/plan hot-path second pass and event compatibility (2026-12-28)
+
+A follow-up round trimmed more interpreted Lua work on the compile/plan path: C substring checks
+replaced hot Lua character-class scans in path/option/package-name checks, already-clean local
+paths and trailing-slash normalization take fast paths, duplicate pre-pass control-byte scans and
+redundant whitespace parsing were removed, normalized trigger tables allocate lazily per present
+field, dependency-free specs skip `expand_dependencies` work, `build_plan` avoids copying route id
+lists when all ids stay active, and pure rollback helpers moved out of the per-plan closure.
+
+`KNOWN_EVENTS` was also reduced to the exact 144-event intersection of supported Neovim 0.12.6
+and 0.13.0 event lists. Events outside the intersection still validate through the running
+Neovim event list fallback with case-sensitive checks, so older/newer event names work without
+reintroducing the per-process `getcompletion` cost.
+
+Measurements (25-spec/26-entry fixture with local dirs, eager/lazy mix, events/`User` patterns,
+ft/cmd/keys/modes/`rhs=false`, modules/build/after/version/branch/tag/commit and a function
+trigger; fresh headless Neovim 0.13.0 children, isolated XDG, warm `vim.loader`, interleaved A/B
+against clean `ed10a9e`):
+
+| probe | baseline | candidate | delta |
+|---|---:|---:|---:|
+| compile-only fresh process incl. `require("yap.spec")`, n=60 | 1136.3µs | 1117.4µs | -22.6µs paired (-2.0%) |
+| compile call after module load, n=60 | 811.2µs | 727.8µs | -104.9µs paired (-12.9%) |
+| warm repeated compile, 5000 iters, JIT on | 136.5µs | 110.4µs | **-19.1%** |
+| warm repeated compile, 5000 iters, JIT off | 202.4µs | 170.6µs | **-15.7%** |
+| setup total, fresh process, n=60 | 3492.7µs | 3404.7µs | -83.8µs paired (-2.4%) |
+| setup after require, n=60 | 2806.5µs | 2706.0µs | -83.2µs paired (-3.0%) |
+| `build_plan` phase, fresh process, n=60 | 48.5µs | 46.5µs | -3.39µs paired (-7.0%) |
+| full startup wrapper self, n=40 | 1906.0µs | 1870.5µs | -25.5µs paired (-1.3%) |
+
+`run_plan`, `resolve_verdicts` and full startup total were host-noise dominated in this round and
+no win is claimed for them. Rejected ideas: plain-find replacements for ft glob detection and
+`<`/`>` canonical key checks (ties/slower interpreted), skipping `spec.name` control-byte
+validation (changes diagnostic precedence), sharing empty `after` tables (public-state mutation
+risk), and module-level event-name caches (boundary search already avoids allocation).
+
+The same integration also landed the issue #1 eager-config timing change (startup eager `config`
+now runs synchronously in `setup()` before native plugin sourcing/argv buffers) and ported the
+still-relevant hardening fixes from old PRs #2/#4; see `docs/design.md` for the updated contract.
+The full suite reached 227 tests with the startup require graph still `yap`, `yap.plan`,
+`yap.spec`.
