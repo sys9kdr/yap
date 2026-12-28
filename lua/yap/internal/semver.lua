@@ -23,7 +23,6 @@ local function is_version_token(s, i)
 		i = i + 1
 	end
 
-	local numeric = 0
 	local components = 0
 	local wildcard = false
 	while i <= n do
@@ -35,7 +34,6 @@ local function is_version_token(s, i)
 			repeat
 				i = i + 1
 			until not is_digit(s:byte(i))
-			numeric = numeric + 1
 			components = components + 1
 		elseif is_wildcard(b) then
 			wildcard = true
@@ -53,7 +51,7 @@ local function is_version_token(s, i)
 			break
 		end
 	end
-	if components == 0 or numeric > 3 then
+	if components == 0 or components > 3 then
 		return false
 	end
 
@@ -250,6 +248,15 @@ local function with_lower_prerelease(spec, range)
 	version = core:gsub("%.[%*x]", "") .. rest
 	local ok, parsed = pcall(vim.version.parse, version)
 	local want = ok and parsed and parsed.prerelease or nil
+	-- "<"/"<=" has no lower-bound prerelease (lower bound is 0.0.0), but a "<=" boundary
+	-- prerelease candidate itself must still match, so allow nil or the operand's prerelease.
+	local allow_nil = false
+	if lower:byte(1) == 60 then -- "<"
+		allow_nil = true
+		if lower:byte(2) ~= 61 then -- strict "<": operand prerelease is the excluded bound, not an allowed tag
+			want = nil
+		end
+	end
 
 	local wrapper = { from = range.from, to = range.to }
 	wrapper.has = function(_, candidate)
@@ -264,7 +271,8 @@ local function with_lower_prerelease(spec, range)
 		else
 			return false
 		end
-		if (version_obj.prerelease or nil) ~= want then
+		local candidate_prerelease = version_obj.prerelease or nil
+		if candidate_prerelease ~= want and not (allow_nil and candidate_prerelease == nil) then
 			return false
 		end
 		return range:has(version_obj)

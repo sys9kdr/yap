@@ -47,6 +47,14 @@ local function pack_dir(opts)
 	return assert(opts.pack_dir, "installer: opts.pack_dir is required")
 end
 
+---@param opts table
+---@return string
+local function lock_path(opts)
+	local path = opts.lock_path
+	assert(type(path) == "string" and path ~= "", "installer: opts.lock_path is required")
+	return path
+end
+
 ---@param entry table
 ---@param opts table
 ---@return string
@@ -616,7 +624,7 @@ end
 function M.sync(compiled, opts)
 	opts = opts or {}
 	local root = pack_dir(opts)
-	local lock = locklib.read(opts.lock_path)
+	local lock = locklib.read(lock_path(opts))
 	-- A missing or unreadable lockfile reads as an empty table, so nothing can be pending a write before an entry is
 	-- updated; the former `not exists(lock_path) and ...` could therefore never be true.
 	local lock_dirty = false
@@ -841,7 +849,7 @@ function M.sync(compiled, opts)
 		rebuild_manifest(root, broken, failures)
 	end
 	if lock_dirty then
-		write_lock(opts.lock_path, lock, failures)
+		write_lock(lock_path(opts), lock, failures)
 	end
 	if #installed > 0 then
 		require("yap.internal.diag").info(("installed %d plugin(s)"):format(#installed))
@@ -863,7 +871,7 @@ function M.update(compiled, names, opts)
 	opts = opts or {}
 	local root = pack_dir(opts)
 	local filter = name_filter(names)
-	local lock = locklib.read(opts.lock_path)
+	local lock = locklib.read(lock_path(opts))
 	local manifestlib = require("yap.internal.manifest")
 	local registry = compiled.registry
 	local selflib = require("yap.internal.self")
@@ -1089,7 +1097,7 @@ function M.update(compiled, names, opts)
 			rebuild_manifest(root, nil, failures)
 		end
 		if lock_dirty then
-			write_lock(opts.lock_path, lock, failures)
+			write_lock(lock_path(opts), lock, failures)
 		end
 		for _, f in ipairs(failures) do
 			require("yap.internal.diag").warn(("update failed for %s: %s"):format(f.id, f.err))
@@ -1121,7 +1129,7 @@ function M.update(compiled, names, opts)
 				rebuild_manifest(root, nil, failures)
 			end
 			if lock_dirty then
-				write_lock(opts.lock_path, lock, failures)
+				write_lock(lock_path(opts), lock, failures)
 			end
 			for _, f in ipairs(failures) do
 				require("yap.internal.diag").warn(("update failed for %s: %s"):format(f.id, f.err))
@@ -1202,7 +1210,7 @@ function M.update(compiled, names, opts)
 		rebuild_manifest(root, nil, failures)
 	end
 	if dirty or lock_dirty then
-		write_lock(opts.lock_path, lock, failures)
+		write_lock(lock_path(opts), lock, failures)
 	end
 	for _, f in ipairs(failures) do
 		require("yap.internal.diag").warn(("update failed for %s: %s"):format(f.id, f.err))
@@ -1223,7 +1231,7 @@ end
 ---@return table report
 function M.clean(compiled, opts)
 	local root = pack_dir(opts)
-	local lock = locklib.read(opts.lock_path)
+	local lock = locklib.read(lock_path(opts))
 	local wanted = {}
 	for id, entry in pairs(compiled.registry) do
 		if not entry.local_plugin then
@@ -1248,7 +1256,7 @@ function M.clean(compiled, opts)
 		end
 	end
 	if #removed > 0 then
-		write_lock(opts.lock_path, lock, failures)
+		write_lock(lock_path(opts), lock, failures)
 		rebuild_manifest(root, nil, failures)
 	end
 	for _, f in ipairs(failures) do
@@ -1262,7 +1270,7 @@ end
 ---@param opts table
 ---@return table
 function M.status(compiled, opts)
-	local lock = locklib.read(opts.lock_path)
+	local lock = locklib.read(lock_path(opts))
 	local plugins = {}
 	local missing, mismatch, unmanaged, errors = {}, {}, {}, {}
 	local wanted = {}

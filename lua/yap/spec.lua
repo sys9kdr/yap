@@ -637,7 +637,10 @@ local function add_to_route(route_map, keys, plugin_id)
 		if not route_map[key] then
 			route_map[key] = {}
 		end
-		table.insert(route_map[key], plugin_id)
+		-- A plugin declaring the same trigger twice still appears (and loads) once.
+		if not contains(route_map[key], plugin_id) then
+			table.insert(route_map[key], plugin_id)
+		end
 	end
 end
 
@@ -662,7 +665,9 @@ local function add_to_event_route(route_map, events, plugin_id)
 			variant = { pattern = ev.pattern, ids = {} }
 			table.insert(variants, variant)
 		end
-		table.insert(variant.ids, plugin_id)
+		if not contains(variant.ids, plugin_id) then
+			table.insert(variant.ids, plugin_id)
+		end
 	end
 end
 
@@ -1007,7 +1012,9 @@ local function warn_unsupported(spec, idx, spec_id, warned, notify)
 	if spec.silent == true then
 		return
 	end
-	if spec.optional ~= nil then
+	-- `optional = false` already matches yap (deps are always required); warning on it would also consume the
+	-- dedup slot and suppress a later real `optional = true` warning.
+	if spec.optional ~= nil and spec.optional ~= false then
 		report_unsupported("optional", idx, spec_id, warned, notify)
 	end
 	if spec["import"] ~= nil then
@@ -2520,6 +2527,7 @@ local function compile(specs, opts)
 			elseif
 				dev_may_match
 				and (spec.dev == nil or spec.dev == "")
+				and not is_local_src(resolved_src)
 				and matches_dev_pattern(dev_patterns, resolved_src)
 			then
 				-- A URL substring match acts like `dev = true` (`<dev_root>/<name>`) when the spec neither opts in nor out.

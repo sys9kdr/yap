@@ -443,6 +443,16 @@ end
 ---@param buf? integer
 ---@param defer? fun(fn: fun(), ids: string[])
 function M.keys(load, mode, lhs, ids, rhs, buf, defer)
+	if rhs == false then
+		-- false means "never load" (compile/plan already filter it out; this keeps a direct call from feeding false).
+		return
+	end
+	-- Capture before the load: config code may clobber v:count/v:register, and a deferred replay runs after the
+	-- pending operator/count/register state is gone.
+	local count = vim.v.count
+	local register = vim.v.register
+	local operator = vim.v.operator
+	local actual_mode = vim.api.nvim_get_mode().mode
 	if rhs == nil then
 		-- Delete the trigger before loading: after the load it would also delete the plugin's fresh map
 		-- (vim.keymap.del removes every map for this lhs in the mode). Other mode variants are separate maps
@@ -468,7 +478,29 @@ function M.keys(load, mode, lhs, ids, rhs, buf, defer)
 	if mode:sub(-1) == "a" then
 		lhs = lhs .. "<C-]>"
 	end
-	local feed = vim.api.nvim_replace_termcodes("<Ignore>" .. lhs, true, true, true)
+	-- A deferred replay runs outside the mapping callback, after the pending operator/count/register state is gone.
+	-- Prefix what the user typed before lhs: operator-pending needs register+count+operator; normal/visual need
+	-- register+count so the plugin's own map or declared rhs sees them. Insert/cmdline modes take no prefix.
+	local prefix = ""
+	if deferred_any and defer then
+		if actual_mode:sub(1, 2) == "no" then
+			if register ~= '"' then
+				prefix = '"' .. register
+			end
+			if count > 0 then
+				prefix = prefix .. count
+			end
+			prefix = prefix .. operator
+		elseif actual_mode:match("^[nvV\22]") then
+			if register ~= '"' then
+				prefix = '"' .. register
+			end
+			if count > 0 then
+				prefix = prefix .. count
+			end
+		end
+	end
+	local feed = vim.api.nvim_replace_termcodes("<Ignore>" .. prefix .. lhs, true, true, true)
 	-- During init.lua the plugin's files are sourced by Neovim's plugin phase after setup() returns; replaying the
 	-- key now would run the declared rhs before those files and their commands exist. Deferred replays run from the
 	-- startup hook outside a mapping callback, so execute them immediately instead of leaving them in typeahead past
@@ -513,7 +545,8 @@ local function owns_map(k, km, want)
 	if k.rhs ~= nil then
 		return km.callback == nil and normalize_rhs(km.rhs) == normalize_rhs(k.rhs) and km.desc == k.desc
 	end
-	return km.desc == k.desc
+	-- A nil desc must never match every desc-less user/plugin map on this lhs.
+	return k.desc ~= nil and km.desc == k.desc
 end
 
 ---@param installed table[]

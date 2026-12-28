@@ -65,7 +65,16 @@ local function option_has(value, path)
 		while pos <= n do
 			local comma = value:find(",", pos, true)
 			local stop = comma and comma - 1 or n
-			if stop - pos + 1 == plen and value:sub(pos, stop) == path then
+			-- Neovim accepts spaces around comma-separated option entries (`vim.o.packpath = "a, b"`), so compare
+			-- trimmed entries just like `vim.opt.*:get()` does.
+			local first, tail = pos, stop
+			while first <= tail and value:byte(first) == 32 do
+				first = first + 1
+			end
+			while tail >= first and value:byte(tail) == 32 do
+				tail = tail - 1
+			end
+			if tail - first + 1 == plen and value:sub(first, tail) == path then
 				return true
 			end
 			if not comma then
@@ -76,7 +85,15 @@ local function option_has(value, path)
 		return false
 	end
 	for _, raw in ipairs(plan_lib.rtp_split(value)) do
-		if plan_lib.rtp_unescape(raw) == path then
+		local entry = plan_lib.rtp_unescape(raw)
+		local first, tail = 1, #entry
+		while first <= tail and entry:byte(first) == 32 do
+			first = first + 1
+		end
+		while tail >= first and entry:byte(tail) == 32 do
+			tail = tail - 1
+		end
+		if entry:sub(first, tail) == path then
 			return true
 		end
 	end
@@ -198,7 +215,8 @@ end
 function M.setup(specs, opts)
 	opts = opts or {}
 	if type(opts) ~= "table" then
-		error("yap.setup: opts must be a table", 3)
+		-- Level 2 points at the direct caller of setup().
+		error("yap.setup: opts must be a table", 2)
 	end
 	local pack_dir = resolve_pack_dir(opts)
 	-- One location for everything yap owns: the lockfile sits in the pack root (Neovim only reads `<root>/start` and
@@ -297,10 +315,37 @@ end
 ---@param opts? { confirm?: boolean, offline?: boolean, force?: boolean, target?: "lockfile", force_pin?: boolean }
 ---@return table report
 function M.update(names, opts)
+	if names ~= nil and type(names) ~= "table" then
+		error("yap.update: names must be an array of plugin ids (or nil for all)", 0)
+	end
+	if type(names) == "table" and opts ~= nil then
+		for k, name in pairs(names) do
+			if type(k) ~= "number" or type(name) ~= "string" then
+				error("yap.update: pass plugin names as an array and opts as the second argument", 0)
+			end
+		end
+	end
 	if type(names) == "table" and opts == nil then
-		-- update(opts) convenience: a table without an array part is options.
-		if #names == 0 then
+		-- update(opts) convenience: a table with string keys is options, a pure array is names. An empty table is
+		-- names = {} (update nothing): reading it as opts would mean update-everything.
+		local has_string, has_array = false, false
+		for k in pairs(names) do
+			if type(k) == "string" then
+				has_string = true
+			else
+				has_array = true
+			end
+		end
+		if has_string and has_array then
+			error("yap.update: pass plugin names as an array and opts as the second argument", 0)
+		elseif has_string then
 			opts, names = names, nil
+		else
+			for _, name in pairs(names) do
+				if type(name) ~= "string" then
+					error("yap.update: names must be an array of plugin ids (or nil for all)", 0)
+				end
+			end
 		end
 	end
 	local state = require_setup("update")

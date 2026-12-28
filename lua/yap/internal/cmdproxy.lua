@@ -101,7 +101,10 @@ function M.defer(calls, cmd)
 				for _, call in ipairs(queued or {}) do
 					-- LuaLS sees `vim.cmd` as a callable table, not a function.
 					---@diagnostic disable-next-line: param-type-mismatch
-					pcall(vim.cmd, call)
+					local ok, err = pcall(vim.cmd, call)
+					if not ok then
+						require("yap.internal.diag").warn(("deferred command failed: %s"):format(tostring(err)))
+					end
 				end
 			end,
 		})

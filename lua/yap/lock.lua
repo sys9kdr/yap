@@ -106,7 +106,7 @@ function M.read(path)
 		end
 		error(("invalid lockfile %s: cannot read: %s"):format(path, tostring(read_err or "unreadable")), 0)
 	end
-	if raw == "" then
+	if raw:match("^%s*$") then
 		local empty = M.empty()
 		origins[empty] = { path = path, raw = raw }
 		return empty

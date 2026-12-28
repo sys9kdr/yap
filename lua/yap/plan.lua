@@ -1039,13 +1039,19 @@ local function build_plan(compiled, opts)
 					if not group_entry then
 						local rhs = entry.rhs
 						local is_static = type(rhs) == "string" and (rhs == "" or rhs:lower() == "<nop>")
+						local desc = entry.desc
+						if is_static and desc == nil then
+							-- Default desc even for the static map: a nil desc would make dispatch.clear match any
+							-- desc-less map on this lhs with the same rhs.
+							desc = "yap: load on key"
+						end
 						group_entry = {
 							lhs = lhs,
 							mode = entry.mode,
 							rhs = rhs,
 							is_static = is_static,
 							rhs_is_function = type(rhs) == "function",
-							desc = entry.desc,
+							desc = desc,
 							silent = entry.silent,
 							nowait = entry.nowait,
 							noremap = entry.noremap,

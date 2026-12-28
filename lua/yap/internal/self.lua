@@ -47,6 +47,9 @@ function M.detect(opts)
 		return nil
 	end
 	local src = opts.self_src
+	if src == "" then
+		src = nil
+	end
 	if not src then
 		local ok, res = pcall(git.ok, { "remote", "get-url", "origin" }, { cwd = dir })
 		src = ok and res ~= "" and res or nil
@@ -156,7 +159,16 @@ function M.state(dir)
 			return
 		end
 		out.remote_rev = remote.stdout
-		out.state = remote.stdout == head and "up-to-date" or "behind"
+		local remote_ref = "refs/remotes/origin/" .. def
+		if remote.stdout == head then
+			out.state = "up-to-date"
+		elseif git.run({ "merge-base", "--is-ancestor", "HEAD", remote_ref }, { cwd = dir }).code == 0 then
+			out.state = "behind"
+		elseif git.run({ "merge-base", "--is-ancestor", remote_ref, "HEAD" }, { cwd = dir }).code == 0 then
+			out.state = "ahead"
+		else
+			out.state = "diverged"
+		end
 	end)
 	if not ok then
 		out.state = "error"
@@ -175,7 +187,7 @@ function M.check(dir, opts)
 		return { state = "skipped-offline" }
 	end
 	local st = M.state(dir)
-	if st.state ~= "behind" and st.state ~= "up-to-date" then
+	if st.state ~= "behind" and st.state ~= "up-to-date" and st.state ~= "ahead" and st.state ~= "diverged" then
 		-- dirty / off-branch / error / no-remote-ref: never touch the checkout.
 		return { state = "skipped-" .. st.state, reason = st.error }
 	end

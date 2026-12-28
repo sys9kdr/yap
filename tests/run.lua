@@ -2524,8 +2524,9 @@ test("compile: dev paths, patterns and fallback select local or managed sources"
 		{ "author/other", dev_path = explicit },
 		{ "author/patterned" },
 		{ "author/missingdev", dev = true },
+		{ ".hidden/devpattern", name = "local-patterned" },
 	}, {
-		dev = { path = dev_root, patterns = { "author/patterned" }, fallback = true },
+		dev = { path = dev_root, patterns = { "author/patterned", "devpattern" }, fallback = true },
 	})
 	local dev = compiled.registry.devplugin
 	assert(dev.local_plugin == true and dev.dir == dev_plugin, "dev root: " .. vim.inspect(dev.dir))
@@ -2540,6 +2541,13 @@ test("compile: dev paths, patterns and fallback select local or managed sources"
 	local missing = compiled.registry.missingdev
 	assert(missing.local_plugin == false, "missing dev with fallback must stay managed")
 	assert(missing.src == "https://github.com/author/missingdev", "fallback src: " .. tostring(missing.src))
+	local local_patterned = compiled.registry["local-patterned"]
+	assert(
+		local_patterned.local_plugin == true
+			and local_patterned.src == ".hidden/devpattern"
+			and local_patterned.dir:sub(-#"/.hidden/devpattern") == "/.hidden/devpattern",
+		"dev.patterns rewrote a local source: " .. vim.inspect(local_patterned)
+	)
 end)
 
 test("installer: disabled verdicts skip sync/update and cond receives the plugin", function()
@@ -2642,6 +2650,22 @@ test("installer: build list runs shell steps and functions in order in the check
 	local dir = vim.fs.joinpath(pack_dir, "opt/build-list")
 	assert(read(vim.fs.joinpath(dir, "combined.txt")) == "one\ntwo", "build step order/output mismatch")
 	assert(vim.g.build_list_plugin and vim.g.build_list_plugin.name == "build-list", vim.inspect(vim.g.build_list_plugin))
+end)
+
+test("installer: build command killed by signal fails the install", function()
+	local repo = make_repo("build-signal", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-build-signal"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({ { url = "file://" .. repo, name = "build-signal", lazy = true, build = "kill -TERM $$" } }, opts)
+	local report = yap.sync()
+	assert(#report.failed == 1 and report.failed[1].id == "build-signal", vim.inspect(report))
+	local err = tostring(report.failed[1].err)
+	assert(err:find("signal 15", 1, true), "signal not reported: " .. err)
+	assert(vim.fn.isdirectory(vim.fs.joinpath(pack_dir, "opt/build-signal")) == 0, "signal-killed build was installed")
+	assert(
+		#vim.fn.glob(vim.fs.joinpath(pack_dir, "opt/build-signal.yap-tmp-*"), false, true) == 0,
+		"signal-killed build left a temporary checkout"
+	)
 end)
 
 test("installer: build functions see spec plugin fields and shell builds honor $SHELL", function()
@@ -3505,8 +3529,73 @@ test("startup: static nop and false key entries do not load the plugin", functio
 		table.concat({
 			"assert(vim.fn.maparg('<F7>', 'n') ~= '', 'static nop mapping missing')",
 			"assert(vim.fn.maparg('<F8>', 'n') == '', 'false key entry installed a map')",
+			"local static_map = vim.fn.maparg('<F7>', 'n', false, true)",
+			"assert(static_map.desc == 'yap: load on key', 'static nop desc ' .. tostring(static_map.desc))",
 			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<F7>', true, false, true), 'mx', false)",
 			"assert(vim.g.keys_static_loaded == nil, 'static nop loaded the plugin')",
+			"vim.api.nvim_set_keymap('n', '<F7>', '', { noremap = true })",
+			("yap.reload({ { dir = %q, name = 'keys-static' } })"):format(dir),
+			"assert(vim.fn.maparg('<F7>', 'n') ~= '', 'reload deleted a user map matching static nop')",
+		}, "\n")
+	)
+end)
+
+test("dispatch: clear ignores nil desc and keys ignores false rhs", function()
+	local dispatch = require("yap.internal.dispatch")
+	vim.api.nvim_set_keymap("n", "<F10>", "", { noremap = true })
+	local removed = dispatch.clear({ { mode = "n", lhs = "<F10>" } })
+	assert(removed == 0, "clear matched a nil-desc user map")
+	assert(vim.fn.maparg("<F10>", "n") ~= "", "clear deleted a nil-desc user map")
+	pcall(vim.keymap.del, "n", "<F10>")
+	local ok, err = pcall(dispatch.keys, function()
+		return false
+	end, "n", "<F11>", {}, false)
+	assert(ok, "dispatch.keys(false) errored: " .. tostring(err))
+end)
+
+test("startup: deferred key replay preserves count, register and operator", function()
+	local normal_dir = new_dir("deferred-key-normal")
+	write(
+		vim.fs.joinpath(normal_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.deferred_key_plugin = (vim.g.deferred_key_plugin or 0) + 1",
+			"vim.keymap.set('n', '<F9>', function() vim.g.deferred_key_count = vim.v.count; vim.g.deferred_key_reg = vim.v.register end)",
+		}, "\n")
+	)
+	local operator_dir = new_dir("deferred-key-operator")
+	write(
+		vim.fs.joinpath(operator_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.deferred_key_op_plugin = (vim.g.deferred_key_op_plugin or 0) + 1",
+			"vim.keymap.set('o', 'gc', 'iw')",
+		}, "\n")
+	)
+	local immediate_dir = new_dir("immediate-key-operator")
+	write(
+		vim.fs.joinpath(immediate_dir, "plugin/plugin.lua"),
+		table.concat({
+			"vim.g.immediate_key_op_plugin = (vim.g.immediate_key_op_plugin or 0) + 1",
+			"vim.keymap.set('o', 'gx', 'iw')",
+		}, "\n")
+	)
+	run_child(
+		"deferred-key-state",
+		table.concat({
+			("yap.setup({ { dir = %q, name = 'deferred-key-normal', keys = { '<F9>' } },"):format(normal_dir),
+			("  { dir = %q, name = 'deferred-key-operator', keys = { { 'gc', mode = 'o' } } },"):format(operator_dir),
+			("  { dir = %q, name = 'immediate-key-operator', keys = { { 'gx', mode = 'o' } } } } )"):format(immediate_dir),
+			"vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'hello world' })",
+			"vim.api.nvim_win_set_cursor(0, { 1, 0 })",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('\"a3<F9>', true, false, true), 'mx', false)",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('dgc', true, false, true), 'mx', false)",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.deferred_key_count == 3 and vim.g.deferred_key_reg == 'a', 'deferred count/register: ' .. tostring(vim.g.deferred_key_count) .. '/' .. tostring(vim.g.deferred_key_reg))",
+			"assert(vim.deep_equal(vim.api.nvim_buf_get_lines(0, 0, -1, false), { ' world' }), 'deferred operator: ' .. vim.inspect(vim.api.nvim_buf_get_lines(0, 0, -1, false)))",
+			"vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'alpha beta' })",
+			"vim.api.nvim_win_set_cursor(0, { 1, 0 })",
+			"vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('dgx', true, false, true), 'mx', false)",
+			"assert(vim.deep_equal(vim.api.nvim_buf_get_lines(0, 0, -1, false), { ' beta' }), 'immediate operator: ' .. vim.inspect(vim.api.nvim_buf_get_lines(0, 0, -1, false)))",
 		}, "\n")
 	)
 end)
@@ -4630,6 +4719,29 @@ test("lockfile: directory lock path errors before mutating installs", function()
 	)
 end)
 
+test("installer: requires a non-empty lock_path option", function()
+	local inst = require("yap.installer")
+	local compiled = { registry = {}, order = {} }
+	local cases = {
+		function()
+			return inst.status(compiled, { pack_dir = new_dir("lock-path-status") })
+		end,
+		function()
+			return inst.clean(compiled, { pack_dir = new_dir("lock-path-clean") })
+		end,
+		function()
+			return inst.sync(compiled, { pack_dir = new_dir("lock-path-sync") })
+		end,
+		function()
+			return inst.update(compiled, nil, { pack_dir = new_dir("lock-path-update") })
+		end,
+	}
+	for _, fn in ipairs(cases) do
+		local ok, err = pcall(fn)
+		assert(not ok and tostring(err):find("lock_path", 1, true), tostring(err))
+	end
+end)
+
 test("lockfile: missing version or plugins shape is normalized and sync repairs it", function()
 	local repo = make_repo("lock-shape", { { tag = "v1.0.0", value = "one" } })
 	local pack_dir = vim.fs.joinpath(new_dir("pack-lock-shape"), "pack", "yap")
@@ -4660,6 +4772,10 @@ test("lockfile: missing version or plugins shape is normalized and sync repairs 
 	write(lock_path, '{"version":1,"plugins":"bad"}')
 	parsed = locklib.read(lock_path)
 	assert(parsed.version == 1 and next(parsed.plugins) == nil, vim.inspect(parsed))
+
+	write(lock_path, " \n\t\n")
+	parsed = locklib.read(lock_path)
+	assert(parsed.version == 1 and next(parsed.plugins) == nil, "whitespace-only lockfile: " .. vim.inspect(parsed))
 
 	-- sync repairs lock metadata for an existing checkout and writes a valid version/plugins shape.
 	write(lock_path, '{"version":1}')
@@ -4952,6 +5068,8 @@ test("self: status reports up-to-date, behind, dirty, off-branch and no remote r
 	sh({ "git", "commit", "-qm", "one" }, upstream)
 	local clone = vim.fs.joinpath(new_dir("self-status-clone"), "checkout")
 	sh({ "git", "clone", "-q", upstream, clone })
+	sh({ "git", "config", "user.email", "yap@example.invalid" }, clone)
+	sh({ "git", "config", "user.name", "yap tests" }, clone)
 	local initial = git_rev(clone, "HEAD")
 
 	local inst = require("yap.installer")
@@ -4968,6 +5086,12 @@ test("self: status reports up-to-date, behind, dirty, off-branch and no remote r
 	assert(st and st.state == "up-to-date", vim.inspect(st))
 	assert(st.branch == "main" and st.default_branch == "main", vim.inspect(st))
 	assert(st.rev == initial and st.remote_rev == initial, vim.inspect(st))
+	local detected_empty = selfmod.detect({ self_dir = clone, self_src = "" })
+	local detected = selfmod.detect({ self_dir = clone })
+	assert(
+		detected_empty and detected and detected_empty.src == detected.src and detected_empty.src ~= "",
+		"empty self_src did not fall back to origin: " .. vim.inspect(detected_empty)
+	)
 
 	write(vim.fs.joinpath(upstream, "lua/yap/init.lua"), "return { two = true }\n")
 	sh({ "git", "commit", "-qam", "two" }, upstream)
@@ -4987,6 +5111,22 @@ test("self: status reports up-to-date, behind, dirty, off-branch and no remote r
 	assert(st.state == "off-branch", vim.inspect(st))
 	assert(st.branch == "feature" and st.default_branch == "main", vim.inspect(st))
 	sh({ "git", "checkout", "-q", "main" }, clone)
+
+	-- Local commits ahead of origin report "ahead"; diverged history reports "diverged".
+	sh({ "git", "reset", "-q", "--hard", "origin/main" }, clone)
+	write(vim.fs.joinpath(clone, "lua/yap/init.lua"), "return { local = true }\n")
+	sh({ "git", "commit", "-qam", "local" }, clone)
+	local ahead_head = git_rev(clone, "HEAD")
+	st = self_state(clone)
+	assert(st.state == "ahead", "ahead state: " .. vim.inspect(st))
+	local ahead_update = inst.update(compiled, nil, vim.tbl_extend("force", base, { self_dir = clone, force = true }))
+	assert(ahead_update.self and ahead_update.self.state == "skipped-ahead", vim.inspect(ahead_update.self))
+	assert(git_rev(clone, "HEAD") == ahead_head, "ahead update moved HEAD")
+	write(vim.fs.joinpath(upstream, "lua/yap/init.lua"), "return { three = true }\n")
+	sh({ "git", "commit", "-qam", "three" }, upstream)
+	sh({ "git", "fetch", "-q", "origin" }, clone)
+	st = self_state(clone)
+	assert(st.state == "diverged", "diverged state: " .. vim.inspect(st))
 
 	-- An origin with no fetched remote-tracking ref cannot be compared and is never fetched by status/update.
 	local noref = new_dir("self-status-noref")
@@ -5022,6 +5162,45 @@ test("self: status reports up-to-date, behind, dirty, off-branch and no remote r
 	local noorigin_opts = vim.tbl_extend("force", base, { self_dir = noorigin, force = true })
 	assert(inst.status(compiled, noorigin_opts).self == nil, "no-origin status self not nil")
 	assert(inst.update(compiled, nil, noorigin_opts).self == nil, "no-origin update self not nil")
+end)
+
+test("update: validates names/opts tables and update({}) is a no-op", function()
+	local repo = make_repo("update-args", { { tag = "v1.0.0", value = "one" } })
+	local pack_dir = vim.fs.joinpath(new_dir("pack-update-args"), "pack", "yap")
+	local opts = setup_opts(pack_dir)
+	yap.setup({ { url = "file://" .. repo, name = "demo" } }, opts)
+	assert(#yap.sync().installed == 1, "initial install failed")
+	local dir = vim.fs.joinpath(pack_dir, "start/demo")
+	local v1 = git_rev(dir, "HEAD")
+	write(vim.fs.joinpath(repo, "lua/demo.lua"), "return { v = 'two' }\n")
+	sh({ "git", "add", "-A" }, repo)
+	sh({ "git", "commit", "-qm", "two" }, repo)
+	local v2 = git_rev(repo, "HEAD")
+
+	local function fails(fn, needle)
+		local ok, err = pcall(fn)
+		assert(not ok and tostring(err):find(needle, 1, true), tostring(err))
+	end
+	fails(function()
+		return yap.update("demo")
+	end, "names must be")
+	fails(function()
+		return yap.update({ "demo", 2 })
+	end, "names must be")
+	fails(function()
+		return yap.update({ "demo", confirm = true })
+	end, "pass plugin names as an array")
+	fails(function()
+		return yap.update({ confirm = true }, { force = true })
+	end, "pass plugin names as an array")
+
+	local noop = yap.update({})
+	assert(#(noop.updated or {}) == 0 and #(noop.installed or {}) == 0, vim.inspect(noop))
+	assert(git_rev(dir, "HEAD") == v1, "update({}) advanced a plugin")
+
+	local updated = yap.update({ force = true, self = false })
+	assert(#updated.updated == 1 and updated.updated[1].id == "demo", vim.inspect(updated))
+	assert(git_rev(dir, "HEAD") == v2, "update(opts) did not update")
 end)
 
 test("update: self-update respects filters, offline mode and lockfile target", function()
@@ -6033,6 +6212,39 @@ test("setup: pack_dir is normalized and validated", function()
 	assert(not ok_layout and tostring(err_layout):find("pack_dir"), tostring(err_layout))
 end)
 
+test("setup: option_has tolerates spaces and escaped commas in packpath", function()
+	local saved_packpath = vim.o.packpath
+	local ok, err = pcall(function()
+		local plain = new_dir("option-has-plain")
+		local plain_pack = vim.fs.joinpath(plain, "pack", "yap")
+		vim.o.packpath = "/nonexistent, " .. plain .. " "
+		local before_plain = vim.o.packpath
+		yap.setup({ { "author/demo", name = "demo", lazy = true } }, { pack_dir = plain_pack })
+		assert(vim.o.packpath == before_plain, "spaces around packpath entry not recognized: " .. vim.o.packpath)
+
+		local special = new_dir("option,has-special")
+		local special_pack = vim.fs.joinpath(special, "pack", "yap")
+		local escaped = require("yap.plan").rtp_escape(special)
+		vim.o.packpath = "/nonexistent, " .. escaped .. " "
+		local before_special = vim.o.packpath
+		yap.setup({ { "author/demo2", name = "demo2", lazy = true } }, { pack_dir = special_pack })
+		assert(vim.o.packpath == before_special, "escaped comma with spaces not recognized: " .. vim.o.packpath)
+	end)
+	vim.o.packpath = saved_packpath
+	if not ok then
+		error(err, 0)
+	end
+end)
+
+test("setup: opts type error points at the direct caller", function()
+	local chunk = assert(
+		loadstring("local yap = ...\nlocal function inner()\n  yap.setup({}, 42)\nend\nreturn inner", "=setup-opts-level")
+	)
+	local inner = chunk(yap)
+	local ok, err = pcall(inner)
+	assert(not ok and tostring(err):find("setup%-opts%-level:3:", 1), tostring(err))
+end)
+
 test("setup: relative pack_dir is anchored and special-character pack_dir is escaped", function()
 	local repo = make_repo("pack-dir-relative-src", { { tag = "v1.0.0", value = "one" } })
 	local base = new_dir("pack-dir-relative")
@@ -6871,6 +7083,24 @@ test("semver: wildcard hyphen ranges, prerelease upper bounds and strict string 
 	end
 	assert(not caret:has(42) and not caret:has(nil), "non-version candidates should be false")
 	assert(caret:has(vim.version.parse("1.2.3")), "Version object candidate rejected")
+
+	-- Version tokens have at most three components, even when wildcards are involved.
+	for _, bad in ipairs({ "1.2.3.*", "1.2.*.*", "*.*.*.*" }) do
+		local ok = pcall(range, bad)
+		assert(not ok, "over-long wildcard range accepted: " .. bad)
+	end
+
+	-- "<" / "<=" have no lower-bound prerelease, so stable candidates below the bound match.
+	local strict_lt = range("<1.2.3-alpha")
+	assert(strict_lt:has("1.2.2"), "strict upper bound rejected stable version")
+	assert(
+		not strict_lt:has("1.2.3-alpha") and not strict_lt:has("1.2.2-alpha"),
+		"strict upper bound accepted prerelease"
+	)
+	local inclusive_le = range("<=1.2.3-alpha")
+	assert(inclusive_le:has("1.2.2"), "inclusive upper bound rejected stable version")
+	assert(inclusive_le:has("1.2.3-alpha"), "inclusive upper bound rejected its own prerelease")
+	assert(not inclusive_le:has("1.2.3-beta"), "inclusive upper bound accepted another prerelease")
 end)
 
 ---------------------------------------------------------------------------
@@ -7868,6 +8098,33 @@ test("startup: startup command proxy works with exists guards and :command witho
 	)
 end)
 
+test("startup: deferred command failures warn at VimEnter", function()
+	local dir = new_dir("cmd-proxy-fail")
+	write(
+		vim.fs.joinpath(dir, "plugin/plugin.lua"),
+		"vim.g.cb_proxy_fail_plugin = (vim.g.cb_proxy_fail_plugin or 0) + 1\n"
+	)
+	run_child(
+		"cmd-proxy-fail",
+		table.concat({
+			"_G.__yap_cmdproxy_warnings = {}",
+			"vim.notify = function(msg, level) table.insert(_G.__yap_cmdproxy_warnings, { msg = msg, level = level }) end",
+			("yap.setup({ { dir = %q, name = 'cb-proxy-fail', cmd = 'YapCbProxyFailMissing' } })"):format(dir),
+			"vim.cmd('YapCbProxyFailMissing arg')",
+		}, "\n"),
+		table.concat({
+			"assert(vim.g.cb_proxy_fail_plugin == 1, 'plugin count ' .. tostring(vim.g.cb_proxy_fail_plugin))",
+			"local found = false",
+			"for _, w in ipairs(_G.__yap_cmdproxy_warnings or {}) do",
+			"  if w.msg:find('deferred command failed', 1, true) and w.msg:find('YapCbProxyFailMissing', 1, true) and w.level == vim.log.levels.WARN then",
+			"    found = true",
+			"  end",
+			"end",
+			"assert(found, 'missing deferred command warning: ' .. vim.inspect(_G.__yap_cmdproxy_warnings))",
+		}, "\n")
+	)
+end)
+
 test("startup: shared command stub is removed before any route plugin sources files", function()
 	local a = new_dir("shared-stub-a")
 	write(
@@ -8458,6 +8715,53 @@ test("mainmod: get_main drains scandir handle on early match and detects C modul
 	assert(saw_nil, "scandir handle was not drained after early match")
 	assert(mainmod.get_main(dir, "cmain") == "cmain", "C .so module not detected")
 	assert(mainmod.get_main(dir, "dmain") == "dmain", "C .dll module not detected")
+
+	-- A hidden file named ".lua" yields an empty topname; it must not be treated as a module or hide a real one.
+	local empty_name = new_dir("mainmod-empty-name")
+	write(vim.fs.joinpath(empty_name, "lua/.lua"), "return {}\n")
+	write(vim.fs.joinpath(empty_name, "lua/foo.lua"), "return {}\n")
+	assert(mainmod.get_main(empty_name, "demo") == "foo", "empty topname hid the only real module")
+	local only_empty = new_dir("mainmod-only-empty")
+	write(vim.fs.joinpath(only_empty, "lua/.lua"), "return {}\n")
+	assert(mainmod.get_main(only_empty, "123") == nil, "empty topname returned as module name")
+end)
+
+test("compile: optional=false does not warn or consume the optional dedup slot", function()
+	local spec_lib = require("yap.spec")
+	local only_false = spec_lib.compile({ { "author/only-false", name = "only-false", optional = false } })
+	assert(#only_false.diagnostics == 0, "optional=false warned: " .. vim.inspect(only_false.diagnostics))
+
+	local compiled = spec_lib.compile({
+		{ "author/opt-false", name = "opt-false", optional = false },
+		{ "author/opt-true", name = "opt-true", optional = true },
+		{ "author/opt-true2", name = "opt-true2", optional = true },
+	})
+	local warnings = {}
+	for _, d in ipairs(compiled.diagnostics) do
+		if d.id == "yap-020" and d.detail and d.detail:find("'optional'", 1, true) then
+			warnings[#warnings + 1] = d
+		end
+	end
+	assert(#warnings == 1, "expected exactly one optional warning: " .. vim.inspect(compiled.diagnostics))
+	assert(warnings[1].detail:find("author/opt-true", 1, true), warnings[1].detail)
+end)
+
+test("compile: duplicate trigger declarations register each plugin once", function()
+	local compiled = yap.compile({
+		{
+			"author/dup-routes",
+			name = "dup-routes",
+			event = { "User YapDupEvent", "User YapDupEvent" },
+			ft = { "lua", "lua" },
+			cmd = { "YapDupCmd", "YapDupCmd" },
+			module = { "yapdupmod", "yapdupmod" },
+		},
+	})
+	assert(vim.deep_equal(compiled.routes.cmds.YapDupCmd, { "dup-routes" }), vim.inspect(compiled.routes.cmds))
+	assert(vim.deep_equal(compiled.routes.fts.lua, { "dup-routes" }), vim.inspect(compiled.routes.fts))
+	assert(vim.deep_equal(compiled.routes.modules.yapdupmod, { "dup-routes" }), vim.inspect(compiled.routes.modules))
+	local variants = compiled.routes.events.User or {}
+	assert(#variants == 1 and vim.deep_equal(variants[1].ids, { "dup-routes" }), vim.inspect(variants))
 end)
 
 test("compile: unsupported-only specs with dependencies drop cleanly without dangling deps", function()
