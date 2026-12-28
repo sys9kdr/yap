@@ -1,4 +1,4 @@
-.PHONY: test test-sequential lint static-audit startup-audit
+.PHONY: test test-sequential lint static-audit startup-audit perf-audit
 
 TEST_FLAGS ?=
 
@@ -17,3 +17,6 @@ static-audit:
 
 startup-audit:
 	nvim -l tests/startup-audit.lua
+
+perf-audit:
+	nvim -l tests/perf-audit.lua

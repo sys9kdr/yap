@@ -39,6 +39,8 @@ jobs:
         run: make test-sequential
       - name: Startup require/startuptime audit
         run: make startup-audit
+      - name: Cold-start compile/setup/plan performance audit
+        run: make perf-audit
 
   lint:
     runs-on: ubuntu-latest
