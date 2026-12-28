@@ -122,6 +122,7 @@
 ---@field silent? boolean
 ---@field after? string[]
 ---@field build? boolean|string|fun(plugin: YapPluginView)|(string|fun(plugin: YapPluginView))[]
+---@field offline? boolean Whether the current sync/update runs in yap's offline mode (build view).
 ---@field module? string|string[]|boolean
 ---@field data? any
 ---@field config? boolean|fun(plugin: YapPluginView, opts: any)

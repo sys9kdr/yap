@@ -503,9 +503,10 @@ end
 
 ---@param entry table
 ---@param temp string Fresh checkout the build must run in.
+---@param opts? table Installer options (exposes `offline` to build functions).
 ---@return boolean ok
 ---@return string? err
-local function run_build(entry, temp)
+local function run_build(entry, temp, opts)
 	-- Local checkouts are user-managed: compile warns when an explicit build is declared and the installer never runs
 	-- builds for them. Managed plugins with build = nil auto-detect lazy.nvim's build.lua / build/init.lua in the fresh
 	-- checkout; build = false (or an explicit empty list) disables that.
@@ -576,6 +577,7 @@ local function run_build(entry, temp)
 		silent = entry.silent,
 		after = entry.after,
 		build = entry.build,
+		offline = (opts and opts.offline) == true,
 		module = entry.module,
 		data = entry.data,
 		config = entry.spec and entry.spec.config,
@@ -751,7 +753,7 @@ function M.sync(compiled, opts)
 			failures[#failures + 1] = { id = entry.id, err = "preparation did not complete" }
 		elseif r.ok then
 			local prep = r.res
-			local build_ok, built, build_err = pcall(run_build, entry, prep.temp)
+			local build_ok, built, build_err = pcall(run_build, entry, prep.temp, opts)
 			if build_ok and built then
 				local swap_ok, swap_err = pcall(swap, prep.temp, M.install_path(entry, opts))
 				if swap_ok then
@@ -1149,7 +1151,7 @@ function M.update(compiled, names, opts)
 	local installed = {}
 	local dirty = false
 	for _, c in ipairs(changes) do
-		local built, build_err = run_build(c.entry, c.temp)
+		local built, build_err = run_build(c.entry, c.temp, opts)
 		if not built then
 			failures[#failures + 1] = { id = c.entry.id, err = "build failed: " .. tostring(build_err) }
 			rm(c.temp)
