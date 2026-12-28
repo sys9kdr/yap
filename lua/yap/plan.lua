@@ -39,10 +39,22 @@ end
 
 -- 'runtimepath' is a comma-separated option: a path containing a comma needs `\,`, and Neovim expands environment
 -- variables and wildcards in option entries, so literal `$` and glob metacharacters need a backslash as well.
+local function has_rtp_special(path)
+	return path:find("\\", 1, true)
+		or path:find(",", 1, true)
+		or path:find("[", 1, true)
+		or path:find("]", 1, true)
+		or path:find("{", 1, true)
+		or path:find("}", 1, true)
+		or path:find("*", 1, true)
+		or path:find("?", 1, true)
+		or path:find("$", 1, true)
+end
+
 ---@param path string
 ---@return string
 local function rtp_escape(path)
-	if not path:find("[\\,%[%]{}*?$]") then
+	if not has_rtp_special(path) then
 		return path
 	end
 	return (path:gsub("\\", "\\\\"):gsub("([,%[%]{}*?$])", "\\%1"))
@@ -317,7 +329,13 @@ local sourced_ftdetect = {}
 ---@param dir string
 ---@return boolean
 local function local_dir_native_runtime_ok(dir)
-	return not dir:find("[%$%[%]{}]")
+	return not (
+		dir:find("$", 1, true)
+		or dir:find("[", 1, true)
+		or dir:find("]", 1, true)
+		or dir:find("{", 1, true)
+		or dir:find("}", 1, true)
+	)
 end
 
 --- Managed packages are activated through `:packadd`/packpath, where Neovim inserts the package path into
@@ -334,7 +352,7 @@ end
 ---@param dir string
 ---@return boolean
 local function managed_start_native_plugin_ok(dir)
-	return not dir:find("[%$%[%]{}]")
+	return local_dir_native_runtime_ok(dir)
 end
 
 --- Compiled local entries carry their special-path verdict from spec.compile; annotated managed entries carry theirs
@@ -390,7 +408,16 @@ local function source_ftdetect(dir)
 	if sourced_ftdetect[dir] or not uv.fs_stat(dir .. "/ftdetect") then
 		return
 	end
-	if dir:find("[\\%[%]{}*?$]") then
+	if
+		dir:find("\\", 1, true)
+		or dir:find("[", 1, true)
+		or dir:find("]", 1, true)
+		or dir:find("{", 1, true)
+		or dir:find("}", 1, true)
+		or dir:find("*", 1, true)
+		or dir:find("?", 1, true)
+		or dir:find("$", 1, true)
+	then
 		require("yap.internal.plan_cold").source_ftdetect(dir, sourced_ftdetect)
 		return
 	end
@@ -776,6 +803,62 @@ local function copy_key_opts(base, buf)
 	return opts
 end
 
+local function copy_array(t)
+	local out = {}
+	for i = 1, #t do
+		out[i] = t[i]
+	end
+	return out
+end
+
+local function copy_map(t)
+	local out = {}
+	for k, v in pairs(t) do
+		out[k] = v
+	end
+	return out
+end
+
+local function restore_array_in_place(dst, src)
+	for i = #dst, 1, -1 do
+		dst[i] = nil
+	end
+	if src then
+		for i = 1, #src do
+			dst[i] = src[i]
+		end
+	end
+end
+
+local function restore_map_in_place(dst, src)
+	for k in pairs(dst) do
+		dst[k] = nil
+	end
+	if src then
+		for k, v in pairs(src) do
+			dst[k] = v
+		end
+	end
+end
+
+local function copy_record(rec)
+	local rcopy = {}
+	for k, v in pairs(rec) do
+		if k == "pending" and type(v) == "table" then
+			local pending = {}
+			for pk, pv in pairs(v) do
+				pending[pk] = pv
+			end
+			rcopy[k] = pending
+		elseif k == "rtp_added" and type(v) == "table" then
+			rcopy[k] = copy_array(v)
+		else
+			rcopy[k] = v
+		end
+	end
+	return rcopy
+end
+
 ---@param compiled YapCompiled
 ---@param opts? { pack_dir?: string, on_load?: fun(id: string, time_ms: number), on_fail?: fun(id: string, err: string), enabled_ok?: table<string, boolean>, cond_ok?: table<string, boolean>, loader?: YapLoader, packloadall_ran?: boolean }
 ---@return YapPlan
@@ -940,12 +1023,30 @@ local function build_plan(compiled, opts)
 	-- A disabled plugin must contribute no route at all: command stubs, autocmds, module preloads and key maps are
 	-- as absent as they are in lazy.nvim, not merely inert when the trigger fires (#103).
 	---@param ids string[]
+	---@param force_copy? boolean
 	---@return string[]
-	local function allowed_ids(ids)
-		local out = {}
-		for _, id in ipairs(ids) do
+	local function allowed_ids(ids, force_copy)
+		local out
+		for i = 1, #ids do
+			local id = ids[i]
 			if enabled_ok[id] and cond_ok[id] then
-				out[#out + 1] = id
+				if out then
+					out[#out + 1] = id
+				end
+			elseif not out then
+				out = {}
+				for j = 1, i - 1 do
+					out[j] = ids[j]
+				end
+			end
+		end
+		if not out then
+			if not force_copy then
+				return ids
+			end
+			out = {}
+			for i = 1, #ids do
+				out[i] = ids[i]
 			end
 		end
 		return out
@@ -957,7 +1058,7 @@ local function build_plan(compiled, opts)
 		for _, variant in ipairs(variants) do
 			local ids = allowed_ids(variant.ids)
 			if #ids > 0 then
-				kept[#kept + 1] = { pattern = variant.pattern, ids = ids }
+				kept[#kept + 1] = ids == variant.ids and variant or { pattern = variant.pattern, ids = ids }
 			end
 		end
 		if #kept > 0 then
@@ -1005,7 +1106,8 @@ local function build_plan(compiled, opts)
 	end
 	local module_routes = {}
 	for modname, ids in pairs(routes.modules or {}) do
-		local live = allowed_ids(ids)
+		-- Module routes are mutated as plugins load, so they always own a fresh id list.
+		local live = allowed_ids(ids, true)
 		if #live > 0 then
 			module_routes[modname] = live
 		end
@@ -1023,17 +1125,15 @@ local function build_plan(compiled, opts)
 		end
 		table.sort(lhs_names)
 		for _, lhs in ipairs(lhs_names) do
+			local canon
 			for _, entry in ipairs(routes.keys[lhs]) do
 				-- Only entries with at least one active plugin may choose the shared map's rhs/options; otherwise a
 				-- disabled plugin's declaration would leak onto the active plugin sharing the key.
-				local active_ids = {}
-				for _, id in ipairs(entry.ids) do
-					if enabled_ok[id] and cond_ok[id] then
-						active_ids[#active_ids + 1] = id
-					end
-				end
+				local active_ids = allowed_ids(entry.ids)
 				if #active_ids > 0 then
-					local canon = lhs:find("[<>]") and vim.api.nvim_replace_termcodes(lhs, true, true, true) or lhs
+					if canon == nil then
+						canon = lhs:find("[<>]") and vim.api.nvim_replace_termcodes(lhs, true, true, true) or lhs
+					end
 					local group_id = canon .. "\0" .. entry.mode .. "\0" .. (entry.ft and table.concat(entry.ft, "\0") or "")
 					local group_entry = key_groups[group_id]
 					if not group_entry then
@@ -3172,62 +3272,6 @@ local function build_plan(compiled, opts)
 				end,
 			})
 		end
-	end
-
-	local function copy_array(t)
-		local out = {}
-		for i = 1, #t do
-			out[i] = t[i]
-		end
-		return out
-	end
-
-	local function copy_map(t)
-		local out = {}
-		for k, v in pairs(t) do
-			out[k] = v
-		end
-		return out
-	end
-
-	local function restore_array_in_place(dst, src)
-		for i = #dst, 1, -1 do
-			dst[i] = nil
-		end
-		if src then
-			for i = 1, #src do
-				dst[i] = src[i]
-			end
-		end
-	end
-
-	local function restore_map_in_place(dst, src)
-		for k in pairs(dst) do
-			dst[k] = nil
-		end
-		if src then
-			for k, v in pairs(src) do
-				dst[k] = v
-			end
-		end
-	end
-
-	local function copy_record(rec)
-		local rcopy = {}
-		for k, v in pairs(rec) do
-			if k == "pending" and type(v) == "table" then
-				local pending = {}
-				for pk, pv in pairs(v) do
-					pending[pk] = pv
-				end
-				rcopy[k] = pending
-			elseif k == "rtp_added" and type(v) == "table" then
-				rcopy[k] = copy_array(v)
-			else
-				rcopy[k] = v
-			end
-		end
-		return rcopy
 	end
 
 	return function()

@@ -9342,6 +9342,34 @@ test("compile: event validation is skipped when Neovim event APIs are unavailabl
 	)
 end)
 
+test("compile: event fast path stays compatible with older Neovim event lists", function()
+	run_child(
+		"event-older-runtime",
+		"",
+		table.concat({
+			"local spec = require('yap.spec')",
+			"local saved_api, saved_fn = vim.api, vim.fn",
+			"local calls = 0",
+			"vim.api = setmetatable({ nvim_get_events = false }, { __index = saved_api })",
+			"vim.fn = setmetatable({ getcompletion = function(_, kind) calls = calls + 1; return { 'BufModifiedSet' } end }, { __index = saved_fn })",
+			"local function compile(event)",
+			"  return pcall(spec.compile, { { 'author/a', name = 'a', event = event } })",
+			"end",
+			"local ok_common, err_common = compile('BufReadPost')",
+			"assert(ok_common, tostring(err_common))",
+			"assert(calls == 0, 'common event queried the runtime event list')",
+			"local ok_missing, err_missing = compile('CmdAtom')",
+			"assert(not ok_missing, 'event missing from older runtime was accepted')",
+			"assert(tostring(err_missing):find('known Neovim event', 1, true), tostring(err_missing))",
+			"assert(calls == 1, 'runtime event fallback call count: ' .. calls)",
+			"local ok_old, err_old = compile('BufModifiedSet')",
+			"assert(ok_old, tostring(err_old))",
+			"assert(calls == 1, 'runtime event list was not cached: ' .. calls)",
+			"vim.api, vim.fn = saved_api, saved_fn",
+		}, "\n")
+	)
+end)
+
 test("compile: dev root slashes, dev='' patterns, pack_dir views, SCP remotes and silent diagnostics", function()
 	local spec_lib = require("yap.spec")
 	local dev_root = new_dir("dev-root-slash")

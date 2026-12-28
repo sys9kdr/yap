@@ -58,7 +58,19 @@ local function option_has(value, path)
 	if value == "" then
 		return false
 	end
-	if not path:find("[\\,%[%]{}*?$]") and not value:find("\\", 1, true) then
+	if
+		not (
+			path:find("\\", 1, true)
+			or path:find(",", 1, true)
+			or path:find("[", 1, true)
+			or path:find("]", 1, true)
+			or path:find("{", 1, true)
+			or path:find("}", 1, true)
+			or path:find("*", 1, true)
+			or path:find("?", 1, true)
+			or path:find("$", 1, true)
+		) and not value:find("\\", 1, true)
+	then
 		local n = #value
 		local plen = #path
 		local pos = 1
@@ -167,7 +179,11 @@ local function annotate(compiled, pack_dir)
 			local install_dir = base and (base .. entry.pack_kind .. "/" .. entry.pkg)
 				or vim.fs.joinpath(pack_dir, entry.pack_kind, entry.pkg)
 			entry.install_dir = install_dir
-			local special = install_dir:find("[%$%[%]{}]")
+			local special = install_dir:find("$", 1, true)
+				or install_dir:find("[", 1, true)
+				or install_dir:find("]", 1, true)
+				or install_dir:find("{", 1, true)
+				or install_dir:find("}", 1, true)
 			entry.managed_native_start_ok = not special and not install_dir:find(",", 1, true)
 			entry.managed_start_native_plugin_ok = not special
 		end

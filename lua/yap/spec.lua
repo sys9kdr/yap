@@ -188,13 +188,7 @@ local function derive_name(src)
 		-- Fast path for the common `owner/repo` or plain name: C pattern extraction and validation replace the
 		-- per-byte Lua loop. Any unusual character falls through to the exact-reason byte scan below.
 		local name = src:match("([^/:]+)$")
-		if
-			name
-			and name ~= "."
-			and name ~= ".."
-			and not name:find("[\\/%*%?%[%]{}%c%s]")
-			and not name:find(".yap-", 1, true)
-		then
+		if name and name ~= "." and name ~= ".." and not name:find("[^%w%-%._]") and not name:find(".yap-", 1, true) then
 			return name
 		end
 	end
@@ -260,8 +254,12 @@ local function invalid_pkg_name(name)
 	if name == "." or name == ".." then
 		return "must not be a relative path component"
 	end
-	-- Fast path for the common plain id: one C pattern scan replaces the per-byte Lua loop. Names containing any
-	-- classified byte fall through to the exact-reason loop below.
+	-- Fast path for the common plain id: a positive C pattern scan over the usual `[A-Za-z0-9._-]` alphabet avoids
+	-- the slower forbidden-byte class scan and per-byte Lua loop. Unusual (still allowed) or invalid characters fall
+	-- through to the exact checks below.
+	if not name:find("[^%w%-%._]") then
+		return reserved_name_reason(name)
+	end
 	if not name:find("[\\/%*%?%[%]{}%c%s]") then
 		return reserved_name_reason(name)
 	end
@@ -342,7 +340,10 @@ local function normalize_pack_dir(pack_dir, prefix)
 		error(prefix .. "pack_dir must be a non-empty string", 0)
 	end
 	local expanded = expand_home(pack_dir)
-	local normalized = vim.fs.normalize(expanded, { expand_env = false }):gsub("/+$", "")
+	local normalized = vim.fs.normalize(expanded, { expand_env = false })
+	if normalized:byte(-1) == 47 then -- "/"
+		normalized = normalized:gsub("/+$", "")
+	end
 	if normalized == "" then
 		error(prefix .. "pack_dir must be a directory", 0)
 	end
@@ -448,7 +449,10 @@ end
 
 local function resolve_src(src, dir, url)
 	if dir then
-		return expand_home(dir)
+		if dir:byte(1) == 126 then -- "~"
+			return expand_home(dir)
+		end
+		return dir
 	end
 	local remote = resolve_remote(src, url)
 	if remote then
@@ -463,20 +467,36 @@ end
 ---@param dir string
 ---@return boolean
 local function local_dir_native_runtime_ok(dir)
-	return not dir:find("[%$%[%]{}]")
+	-- Plain C substring searches avoid the much slower Lua char-class engine for the common clean path.
+	return not (
+		dir:find("$", 1, true)
+		or dir:find("[", 1, true)
+		or dir:find("]", 1, true)
+		or dir:find("{", 1, true)
+		or dir:find("}", 1, true)
+	)
 end
 
 --- Normalize a local checkout path for exact runtimepath use, preserving the filesystem root "/".
 ---@param path string
 ---@return string
 local function normalize_local_dir(path)
-	path = expand_home(path)
+	if path:byte(1) == 126 then -- "~"
+		path = expand_home(path)
+	end
 	if path:byte(1) == 47 then -- absolute Unix path
+		if path:byte(-1) ~= 47 then -- no trailing "/"
+			return path
+		end
 		local stripped = path:gsub("/+$", "")
 		return stripped == "" and "/" or stripped
 	end
 	-- fnamemodify(':p') makes a relative path absolute without expanding `$VAR`, backticks, or glob characters.
 	local expanded = vim.fn.fnamemodify(path, ":p")
+	local last = expanded:byte(-1)
+	if last ~= 47 and last ~= 92 then
+		return expanded
+	end
 	local stripped = expanded:gsub("[/\\]+$", "")
 	if stripped == "" and (expanded:byte(1) == 47 or expanded:byte(1) == 92) then
 		return "/"
@@ -566,13 +586,12 @@ local EVENT_ALIASES = {
 ---@param s string
 ---@return {event: string, pattern?: string}
 local function parse_event_string(s)
-	if not s:find("%s") then
-		return { event = EVENT_ALIASES[s] or s }
-	end
 	local ev, pat = s:match("^(%w+)%s+(.*)$")
-	ev = ev or s
-	pat = (pat and pat ~= "") and pat or nil
-	return { event = EVENT_ALIASES[ev] or ev, pattern = pat }
+	if ev then
+		pat = (pat and pat ~= "") and pat or nil
+		return { event = EVENT_ALIASES[ev] or ev, pattern = pat }
+	end
+	return { event = EVENT_ALIASES[s] or s }
 end
 
 --- Respect lazy.nvim's `{ event = ..., pattern = ... }` table as a one-item list: ipairs over a map-shaped table yields
@@ -634,12 +653,14 @@ end
 local function add_to_route(route_map, keys, plugin_id)
 	for i = 1, #keys do
 		local key = keys[i]
-		if not route_map[key] then
-			route_map[key] = {}
+		local ids = route_map[key]
+		if not ids then
+			ids = {}
+			route_map[key] = ids
 		end
 		-- A plugin declaring the same trigger twice still appears (and loads) once.
-		if not contains(route_map[key], plugin_id) then
-			table.insert(route_map[key], plugin_id)
+		if not contains(ids, plugin_id) then
+			ids[#ids + 1] = plugin_id
 		end
 	end
 end
@@ -663,10 +684,11 @@ local function add_to_event_route(route_map, events, plugin_id)
 		end
 		if not variant then
 			variant = { pattern = ev.pattern, ids = {} }
-			table.insert(variants, variant)
+			variants[#variants + 1] = variant
 		end
-		if not contains(variant.ids, plugin_id) then
-			table.insert(variant.ids, plugin_id)
+		local ids = variant.ids
+		if not contains(ids, plugin_id) then
+			ids[#ids + 1] = plugin_id
 		end
 	end
 end
@@ -1120,30 +1142,43 @@ local VALID_KEY_MODES = {
 	[""] = true,
 }
 
--- Canonical Neovim event names known to yap, stored as one constant string so the common path validates events with
--- a plain substring scan (sub-microsecond each) instead of materializing `getcompletion("", "event")` (~40-60µs per
--- fresh process on Neovim builds without `nvim_get_events`). An event absent here falls back to the running Neovim's
--- event list, so newer Neovim events still validate and case mismatches are rejected as before. `false` = no event
--- API (plain-Lua tests): validation is skipped rather than rejecting custom names.
+-- Canonical Neovim event names shared by every supported Neovim release (0.12+, intersection with current 0.13),
+-- stored as one constant string so the common path validates events with a plain substring scan (sub-microsecond
+-- each) instead of materializing `getcompletion("", "event")` (~40-60µs per fresh process on Neovim builds without
+-- `nvim_get_events`). An event absent here (newer or removed events, aliases, or case mismatches) falls back to the
+-- running Neovim's event list, so newer events still validate while older/future unsupported names are rejected.
+-- `false` = no event API (plain-Lua tests): validation is skipped rather than rejecting custom names.
 local KNOWN_EVENTS = [[
 |BufAdd|BufCreate|BufDelete|BufEnter|BufFilePost|BufFilePre|BufHidden|BufLeave|BufNew|BufNewFile|BufRead|BufReadCmd|
-|BufReadPost|BufReadPre|BufUnload|BufWinEnter|BufWinLeave|BufWipeout|BufWrite|BufWriteCmd|BufWritePost|BufWritePre|ChanClose|ChanInfo|
-|ChanOpen|CmdAtom|CmdUndefined|CmdlineChanged|CmdlineEnter|CmdlineLeave|CmdlineLeavePre|CmdwinEnter|CmdwinLeave|ColorScheme|ColorSchemePre|CompleteChanged|
+|BufReadPost|BufReadPre|BufUnload|BufWinEnter|BufWinLeave|BufWipeout|BufWrite|BufWriteCmd|BufWritePost|BufWritePre|ChanInfo|
+|ChanOpen|CmdUndefined|CmdlineChanged|CmdlineEnter|CmdlineLeave|CmdlineLeavePre|CmdwinEnter|CmdwinLeave|ColorScheme|ColorSchemePre|CompleteChanged|
 |CompleteDone|CompleteDonePre|CursorHold|CursorHoldI|CursorMoved|CursorMovedC|CursorMovedI|DiagnosticChanged|DiffUpdated|DirChanged|DirChangedPre|EncodingChanged|
 |ExitPre|FileAppendCmd|FileAppendPost|FileAppendPre|FileChangedRO|FileChangedShell|FileChangedShellPost|FileEncoding|FileReadCmd|FileReadPost|FileReadPre|FileType|
 |FileWriteCmd|FileWritePost|FileWritePre|FilterReadPost|FilterReadPre|FilterWritePost|FilterWritePre|FocusGained|FocusLost|FuncUndefined|GUIEnter|GUIFailed|
 |InsertChange|InsertCharPre|InsertEnter|InsertLeave|InsertLeavePre|LspAttach|LspDetach|LspNotify|LspProgress|LspRequest|LspTokenUpdate|MarkSet|
 |MenuPopup|ModeChanged|OptionSet|PackChanged|PackChangedPre|Progress|QuickFixCmdPost|QuickFixCmdPre|QuitPre|RecordingEnter|RecordingLeave|RemoteReply|
-|SafeState|SearchWrapped|SessionLoadPost|SessionLoadPre|SessionWritePost|SessionWritePre|ShellCmdPost|ShellFilterPost|Signal|SourceCmd|SourcePost|SourcePre|
-|SpellFileMissing|StdinReadPost|StdinReadPre|SwapExists|Syntax|TabClosed|TabClosedPre|TabEnter|TabLeave|TabMoved|TabNew|TabNewEntered|
-|TermChanged|TermClose|TermEnter|TermLeave|TermOpen|TermRequest|TermResponse|TextChanged|TextChangedI|TextChangedP|TextChangedT|TextPutPost|
-|TextPutPre|TextYankPost|UIEnter|UILeave|User|VimEnter|VimLeave|VimLeavePre|VimResized|VimResume|VimSuspend|WinClosed|
+|SafeState|SearchWrapped|SessionLoadPost|SessionLoadPre|SessionWritePost|ShellCmdPost|ShellFilterPost|Signal|SourceCmd|SourcePost|SourcePre|
+|SpellFileMissing|StdinReadPost|StdinReadPre|SwapExists|Syntax|TabClosed|TabClosedPre|TabEnter|TabLeave|TabNew|TabNewEntered|
+|TermChanged|TermClose|TermEnter|TermLeave|TermOpen|TermRequest|TermResponse|TextChanged|TextChangedI|TextChangedP|TextChangedT|TextYankPost|
+|UIEnter|UILeave|User|VimEnter|VimLeave|VimLeavePre|VimResized|VimResume|VimSuspend|WinClosed|
 |WinEnter|WinLeave|WinNew|WinNewPre|WinResized|WinScrolled|
 ]]
 local event_name_set
 local function is_known_event(name)
-	if KNOWN_EVENTS:find("|" .. name .. "|", 1, true) then
-		return true
+	if name ~= "" then
+		-- Search without building `"|" .. name .. "|"`; the delimiters still reject partial event names.
+		local start = 1
+		local len = #name
+		while true do
+			local at = KNOWN_EVENTS:find(name, start, true)
+			if not at then
+				break
+			end
+			if KNOWN_EVENTS:byte(at - 1) == 124 and KNOWN_EVENTS:byte(at + len) == 124 then
+				return true
+			end
+			start = at + 1
+		end
 	end
 	local names = event_name_set
 	if names == nil then
@@ -1223,11 +1258,22 @@ local function validate_trigger_values(idx, spec_id, event, ft_value, cmd_value,
 	-- Probed field by field instead of iterating TRIGGER_FIELDS: the iterator machinery is paid per triggered
 	-- spec and used by none of the four checks in the common case. Cache each type once per field.
 	local et, ft_t, cmd_t, keys_t = type(event), type(ft_value), type(cmd_value), type(keys_value)
-	local norm_event, norm_ft, norm_cmd, norm_keys
+	local norm_event, norm_ft, norm_cmd, norm_keys = EMPTY_TRIGGERS, EMPTY_TRIGGERS, EMPTY_TRIGGERS, EMPTY_TRIGGERS
 	if normalize then
-		norm_event, norm_ft, norm_cmd, norm_keys = {}, {}, {}, {}
-	else
-		norm_event, norm_ft, norm_cmd, norm_keys = EMPTY_TRIGGERS, EMPTY_TRIGGERS, EMPTY_TRIGGERS, EMPTY_TRIGGERS
+		-- Allocate only the normalized lists for trigger fields that are present; the common one-trigger spec would
+		-- otherwise allocate three unused empty tables.
+		if et ~= nil then
+			norm_event = {}
+		end
+		if ft_t ~= nil then
+			norm_ft = {}
+		end
+		if cmd_t ~= nil then
+			norm_cmd = {}
+		end
+		if keys_t ~= nil then
+			norm_keys = {}
+		end
 	end
 	if et == "string" then
 		local parsed = validate_event_string(idx, spec_id, "event", event, "must not be empty", "", "")
@@ -2187,27 +2233,23 @@ local function compile(specs, opts)
 				local src_str = type(raw_src) == "string" and raw_src or nil
 				local url_str = type(spec.url) == "string" and spec.url or nil
 				local dir_str = type(spec.dir) == "string" and spec.dir or nil
-				-- Validate control bytes before any path expansion so malformed paths like "~/a\0b" get a diagnostic.
-				local unsafe = (src_str and unsafe_text_reason(src_str))
-					or (url_str and unsafe_text_reason(url_str))
-					or (dir_str and unsafe_text_reason(dir_str))
-				if not unsafe then
-					local remote = (src_str or url_str) and resolve_remote(src_str, url_str) or nil
-					local resolved
-					if dir_str then
-						resolved = expand_home(dir_str)
-					else
-						resolved = remote
+				-- Paths are only resolved/expanded here; expand_home leaves control-byte paths untouched and the
+				-- main loop's validate_spec still rejects them before anything uses the resolved source.
+				local remote = (src_str or url_str) and resolve_remote(src_str, url_str) or nil
+				local resolved
+				if dir_str then
+					resolved = dir_str:byte(1) == 126 and expand_home(dir_str) or dir_str
+				else
+					resolved = remote
+				end
+				if resolved then
+					cached_src[spec] = resolved
+					if name then
+						spec_srcs[resolved] = name
 					end
-					if resolved then
-						cached_src[spec] = resolved
-						if name then
-							spec_srcs[resolved] = name
-						end
-					end
-					if remote then
-						cached_remote[spec] = remote
-					end
+				end
+				if remote then
+					cached_remote[spec] = remote
 				end
 			end
 		end
@@ -2372,7 +2414,9 @@ local function compile(specs, opts)
 
 	for pos, spec in ipairs(top_specs) do
 		local idx = top_idx[pos]
-		expand_dependencies(spec, "spec [" .. idx .. "]", idx)
+		if spec.dependencies ~= nil and spec.enabled ~= false and spec.cond ~= false then
+			expand_dependencies(spec, "spec [" .. idx .. "]", idx)
+		end
 		expanded[#expanded + 1] = spec
 		expanded_idx[#expanded] = idx
 	end
