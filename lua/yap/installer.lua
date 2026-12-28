@@ -894,9 +894,9 @@ function M.update(compiled, names, opts)
 	local lock_dirty = false
 	local manifest_dirty = false
 	clean_temps(opts)
-	-- yap itself, when installed as a git clone, is updated in place alongside the plugins (disable with `self = false`).
-	-- Skipped for `target = "lockfile"`: a revert run must not advance anything.
-	local self_entry = opts.self ~= false and opts.target ~= "lockfile" and selflib.detect(opts) or nil
+	-- yap itself, when installed as a git clone, is updated in place alongside the plugins only when the caller opts in
+	-- with `self = true` (default off). Skipped for `target = "lockfile"`: a revert run must not advance anything.
+	local self_entry = opts.self == true and opts.target ~= "lockfile" and selflib.detect(opts) or nil
 	if filter then
 		local unknown = {}
 		for id in pairs(filter) do
@@ -1392,7 +1392,8 @@ function M.status(compiled, opts)
 		return a.id < b.id
 	end)
 
-	-- yap itself as an ordinary checkout: report (offline) so `:Yap status` shows whether an update is pending.
+	-- yap itself as an ordinary checkout: report (offline) by default so `:Yap status` shows whether an update is pending.
+	-- Read-only, so this stays on unless the caller explicitly disables it with `self = false`.
 	local selflib = require("yap.internal.self")
 	local self_entry = opts.self ~= false and selflib.detect(opts) or nil
 	local self_state

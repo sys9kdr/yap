@@ -15,12 +15,11 @@
 ---@field force? boolean Update even when the resolved revision is unchanged.
 ---@field force_pin? boolean Update plugins declared with `pin = true` too.
 ---@field target? string `"lockfile"` checks out the recorded revision instead of the remote tip.
----@field self? boolean Set `false` to skip yap's self-update check.
+---@field self? boolean Opt in (`true`) to check and update yap's own checkout during update(); default false. status() still reports it unless explicitly false.
 ---@field self_dir? string Self-update checkout override (tests).
 ---@field self_src? string Self-update remote override (tests).
 ---@field dev_root? string Default local dev checkout root.
 ---@field dev? YapDevOpts Dev checkout probing options.
----@field startup_takeover? boolean EXPERIMENTAL: disable Neovim's native plugin pass and source plugins in per-plugin order.
 
 ---@class YapExtrasOpts
 ---@field use_command? boolean Register the `:Yap` user command (default true).
